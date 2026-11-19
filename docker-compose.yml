@@ -1,0 +1,67 @@
+# Quick start:
+#   cp .env.example .env    # fill in GitLab URL/token and model gateway settings
+#   docker compose --profile litellm up -d --build   # agent + bundled LiteLLM gateway
+#   docker compose up -d --build                     # agent only (existing gateway)
+#   docker compose --profile reviewer up -d --build  # also run the merge request reviewer
+#
+# One service = one deployment. To run more (different agent users, poll intervals,
+# projects or tasking directories), copy the `agent` service with its own env and config.
+
+services:
+  agent:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-python:3.12-slim}
+        EXTRA_APT_PACKAGES: ${EXTRA_APT_PACKAGES:-}
+    image: gitlab-agent:latest
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      AGENT_INSTANCE_ID: ${AGENT_INSTANCE_ID:-gitlab-agent-1}
+    volumes:
+      - ./config/agent.yaml:/etc/gitlab-agent/agent.yaml:ro
+      - ./tasking:/tasking:ro
+      - agent-data:/var/lib/gitlab-agent
+    depends_on:
+      litellm:
+        condition: service_started
+        required: false
+
+  reviewer:
+    profiles: ["reviewer"]
+    image: gitlab-agent:latest
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-python:3.12-slim}
+        EXTRA_APT_PACKAGES: ${EXTRA_APT_PACKAGES:-}
+    init: true
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      AGENT_INSTANCE_ID: ${REVIEWER_INSTANCE_ID:-gitlab-reviewer-1}
+    volumes:
+      - ./config/reviewer.yaml:/etc/gitlab-agent/agent.yaml:ro
+      - ./tasking-review:/tasking:ro
+      - reviewer-data:/var/lib/gitlab-agent
+    depends_on:
+      litellm:
+        condition: service_started
+        required: false
+
+  litellm:
+    profiles: ["litellm"]
+    image: ghcr.io/berriai/litellm:main-stable
+    restart: unless-stopped
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    env_file: .env
+    volumes:
+      - ./config/litellm.yaml:/app/config.yaml:ro
+    ports:
+      - "127.0.0.1:4000:4000"
+
+volumes:
+  agent-data:
+  reviewer-data:

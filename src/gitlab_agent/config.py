@@ -1,0 +1,263 @@
+"""Configuration loading.
+
+Configuration comes from a YAML file (default ``/etc/gitlab-agent/agent.yaml`` or
+``$GITLAB_AGENT_CONFIG``). Any string value may reference environment variables:
+
+    ${VAR}            -> value of VAR (error if unset)
+    ${VAR:-default}   -> value of VAR, or "default" if unset/empty
+
+If ``VAR`` is unset but ``VAR_FILE`` is set, the contents of that file are used
+(this is how Docker / Kubernetes secrets are mounted).
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+
+DEFAULT_CONFIG_PATH = "/etc/gitlab-agent/agent.yaml"
+
+_ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
+
+
+class ConfigError(Exception):
+    pass
+
+
+def _lookup_env(name: str) -> str | None:
+    value = os.environ.get(name)
+    if value not in (None, ""):
+        return value
+    file_path = os.environ.get(f"{name}_FILE")
+    if file_path:
+        try:
+            return Path(file_path).read_text().strip()
+        except OSError as exc:
+            raise ConfigError(f"{name}_FILE points to unreadable file {file_path}: {exc}") from exc
+    return None
+
+
+def _interpolate(value: Any) -> Any:
+    if isinstance(value, str):
+        def repl(match: re.Match[str]) -> str:
+            name, default = match.group(1), match.group(2)
+            resolved = _lookup_env(name)
+            if resolved is None:
+                if default is not None:
+                    return default
+                raise ConfigError(f"Environment variable ${{{name}}} is referenced in config but not set")
+            return resolved
+
+        return _ENV_PATTERN.sub(repl, value)
+    if isinstance(value, dict):
+        return {k: _interpolate(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_interpolate(v) for v in value]
+    return value
+
+
+class AgentSection(BaseModel):
+    # developer: work issues assigned to the agent and open merge requests.
+    # reviewer:  review open merge requests whose pipeline passed; approve when there are no concerns.
+    role: Literal["developer", "reviewer"] = "developer"
+    name: str = "gitlab-agent"
+    instance_id: str = Field(default_factory=lambda: os.environ.get("HOSTNAME", "local"))
+    workspace_dir: Path = Path("/var/lib/gitlab-agent/workspaces")
+    state_dir: Path = Path("/var/lib/gitlab-agent/state")
+    tasking_dir: Path = Path("/tasking")
+    git_author_name: str | None = None   # defaults to the GitLab user's name
+    git_author_email: str | None = None  # defaults to the GitLab user's (public/commit) email
+    post_status_comments: bool = True
+
+
+class GitLabSection(BaseModel):
+    url: str
+    token: SecretStr
+    ssl_verify: bool | str = True  # True/False or path to a CA bundle
+    timeout_seconds: int = 60
+
+    @field_validator("url")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        return v.rstrip("/")
+
+
+class PollSection(BaseModel):
+    interval_seconds: int = Field(default=300, ge=5)
+    max_concurrent_tasks: int = Field(default=1, ge=1)
+    shutdown_grace_seconds: int = 600
+
+
+class SelectionSection(BaseModel):
+    # Project IDs or full paths (group/project). Empty = any project the agent is assigned work in.
+    projects: list[str | int] = Field(default_factory=list)
+    required_labels: list[str] = Field(default_factory=list)
+    exclude_labels: list[str] = Field(default_factory=list)
+
+
+class LabelsSection(BaseModel):
+    in_progress: str = "agent::in-progress"
+    review: str = "agent::review"
+    failed: str = "agent::failed"
+    needs_info: str = "agent::needs-info"
+
+    def state_labels(self) -> list[str]:
+        return [self.in_progress, self.review, self.failed, self.needs_info]
+
+
+class SubmissionSection(BaseModel):
+    # merge_request: push a branch to the upstream project and open an MR there.
+    # pull_request:  push the branch to a fork owned by the agent user and open an MR
+    #                from the fork into upstream (GitHub-style "pull request" workflow).
+    mode: Literal["merge_request", "pull_request"] = "merge_request"
+    branch_prefix: str = "agent/"
+    target_branch: str | None = None  # None = project's default branch
+    draft: bool = True
+    remove_source_branch: bool = True
+    squash: bool = False
+    extra_labels: list[str] = Field(default_factory=list)
+    request_review_from_issue_author: bool = True
+    fork_namespace: str | None = None  # pull_request mode: namespace for forks (default: agent user)
+    fork_timeout_seconds: int = 300
+
+    @field_validator("branch_prefix")
+    @classmethod
+    def _prefix_ok(cls, v: str) -> str:
+        if not v or not re.fullmatch(r"[A-Za-z0-9._\-/]+", v) or v.startswith("/"):
+            raise ValueError("branch_prefix must be a non-empty, ref-safe string such as 'agent/'")
+        return v
+
+
+class LLMSection(BaseModel):
+    # Any OpenAI-compatible endpoint: LiteLLM proxy, vLLM, Ollama, OpenAI, Azure via LiteLLM...
+    base_url: str = "http://litellm:4000/v1"
+    api_key: SecretStr = SecretStr("sk-no-key")
+    model: str
+    temperature: float | None = None
+    max_tokens: int | None = None
+    timeout_seconds: int = 300
+    max_retries: int = 3
+    extra_headers: dict[str, str] = Field(default_factory=dict)
+    extra_body: dict[str, Any] = Field(default_factory=dict)
+    # Send per-task metadata (issue ref, agent instance) in the request body. LiteLLM uses
+    # `metadata` for spend tracking / logging; disable for backends that reject unknown fields.
+    send_metadata: bool = False
+    parallel_tool_calls: bool | None = None
+
+
+class RunnerSection(BaseModel):
+    max_iterations: int = 60
+    max_runtime_minutes: int = 45
+    command_timeout_seconds: int = 600
+    max_tool_output_chars: int = 20000
+    # When the conversation grows past this many characters, older tool outputs are elided.
+    max_context_chars: int = 400_000
+    allow_shell: bool = True
+    # Regexes; a run_command matching any of these is refused. The orchestrator owns all pushes.
+    denied_command_patterns: list[str] = Field(
+        default_factory=lambda: [
+            r"\bgit\s+push\b",
+            r"\bgit\s+remote\s+(add|set-url|rename)\b",
+            r"\bgit\s+config\b.*\b(credential|url\.|remote\.)",
+            r"/proc/\d+/environ",
+            r"/proc/self/environ",
+        ]
+    )
+    # Glob patterns the agent may not change; such changes are reverted before commit.
+    forbidden_paths: list[str] = Field(default_factory=list)
+    # Extra environment variables exposed to commands/scripts the agent runs.
+    command_env: dict[str, str] = Field(default_factory=dict)
+    # Names of host environment variables passed through to agent commands (secrets are scrubbed
+    # by default; list one here to deliberately expose it).
+    passthrough_env: list[str] = Field(default_factory=list)
+    keep_workspaces: bool = False
+    clone_depth: int | None = None  # None = full clone; set e.g. 50 for very large repositories
+
+
+class TaskingSection(BaseModel):
+    read_repo_instructions: bool = True
+    repo_instruction_files: list[str] = Field(
+        default_factory=lambda: ["AGENTS.md", ".gitlab-agent/instructions.md"]
+    )
+    max_issue_notes: int = 50
+
+
+class ReviewLabels(BaseModel):
+    # Applied to the merge request after a review. Set to "" to disable.
+    approved: str = "agent-review::approved"
+    concerns: str = "agent-review::concerns"
+
+
+class ReviewSection(BaseModel):
+    """Settings for ``agent.role: reviewer``.
+
+    Every open merge request visible to the agent user (narrowed by ``selection.*``) is
+    reviewed once per head commit, after the head commit's pipeline reaches one of
+    ``pipeline_statuses``. A new push gets a fresh review; an unchanged one is never
+    reviewed twice.
+    """
+
+    pipeline_statuses: list[str] = Field(default_factory=lambda: ["success"])
+    require_pipeline: bool = True       # False: also review MRs in projects without CI
+    skip_drafts: bool = False           # the developer agent opens drafts, so they're reviewed by default
+    skip_authors: list[str] = Field(default_factory=list)  # usernames; the agent's own MRs are always skipped
+    approve_when_clean: bool = True     # approve when the review raises nothing
+    unapprove_on_concerns: bool = True  # withdraw an earlier agent approval if a new commit raises concerns
+    # Posted in the approval note, e.g. ["@alice", "@platform/reviewers"], so humans get a mention notification.
+    mention_on_approve: list[str] = Field(default_factory=list)
+    # Usernames added as MR reviewers when the agent approves. "Reviewers changed" is a documented GitLab
+    # email notification, so this is the dependable way to hand off to a human. (GitLab Free: one reviewer.)
+    request_reviewers_on_approve: list[str] = Field(default_factory=list)
+    inline_comments: bool = True        # post line comments as diff discussions where possible
+    max_comments: int = 15
+    max_inline_diff_chars: int = 60_000  # larger diffs are read file-by-file through tools
+    max_iterations: int = 30
+    allow_shell: bool = False           # running code from an MR is risky; the pipeline already ran it
+    max_attempts: int = 3               # per head commit, before posting a "could not review" note
+    labels: ReviewLabels = Field(default_factory=ReviewLabels)
+
+
+class LoggingSection(BaseModel):
+    level: str = "INFO"
+    format: Literal["text", "json"] = "text"
+
+
+class Config(BaseModel):
+    agent: AgentSection = Field(default_factory=AgentSection)
+    gitlab: GitLabSection
+    poll: PollSection = Field(default_factory=PollSection)
+    selection: SelectionSection = Field(default_factory=SelectionSection)
+    labels: LabelsSection = Field(default_factory=LabelsSection)
+    submission: SubmissionSection = Field(default_factory=SubmissionSection)
+    llm: LLMSection
+    runner: RunnerSection = Field(default_factory=RunnerSection)
+    tasking: TaskingSection = Field(default_factory=TaskingSection)
+    review: ReviewSection = Field(default_factory=ReviewSection)
+    logging: LoggingSection = Field(default_factory=LoggingSection)
+
+    @model_validator(mode="after")
+    def _labels_distinct(self) -> "Config":
+        labels = self.labels.state_labels()
+        if len(set(labels)) != len(labels):
+            raise ValueError("labels.* values must be distinct")
+        return self
+
+
+def load_config(path: str | os.PathLike[str] | None = None) -> Config:
+    path = Path(path or os.environ.get("GITLAB_AGENT_CONFIG") or DEFAULT_CONFIG_PATH)
+    if not path.exists():
+        raise ConfigError(f"Config file not found: {path}")
+    raw = yaml.safe_load(path.read_text()) or {}
+    if not isinstance(raw, dict):
+        raise ConfigError(f"Config file {path} must contain a mapping at the top level")
+    try:
+        return Config.model_validate(_interpolate(raw))
+    except ConfigError:
+        raise
+    except Exception as exc:  # pydantic ValidationError -> friendly message
+        raise ConfigError(f"Invalid configuration in {path}:\n{exc}") from exc

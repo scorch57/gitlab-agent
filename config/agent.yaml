@@ -1,0 +1,81 @@
+# gitlab-agent configuration. ${VAR} / ${VAR:-default} read environment variables;
+# VAR_FILE is used when VAR is unset (Docker/Kubernetes secrets).
+
+agent:
+  name: gitlab-agent
+  instance_id: ${AGENT_INSTANCE_ID:-gitlab-agent}
+  workspace_dir: /var/lib/gitlab-agent/workspaces
+  state_dir: /var/lib/gitlab-agent/state
+  tasking_dir: /tasking
+  # git_author_name: "Agent Bot"          # default: the GitLab user's name
+  # git_author_email: "agent@example.com" # default: the GitLab user's commit/public email
+  post_status_comments: true
+
+gitlab:
+  url: ${GITLAB_URL}
+  token: ${GITLAB_TOKEN}
+  ssl_verify: true          # or a path to a CA bundle for internal CAs
+  timeout_seconds: 60
+
+poll:
+  interval_seconds: ${POLL_INTERVAL_SECONDS:-300}
+  max_concurrent_tasks: 1
+  shutdown_grace_seconds: 600
+
+selection:
+  projects: []              # e.g. ["platform/api", 42]; empty = every project with issues assigned to the agent
+  required_labels: []       # e.g. ["agent-ok"] to require an explicit opt-in label
+  exclude_labels: ["blocked"]
+
+labels:                     # state labels the agent manages on issues
+  in_progress: agent::in-progress
+  review: agent::review
+  failed: agent::failed
+  needs_info: agent::needs-info
+
+submission:
+  mode: ${SUBMISSION_MODE:-merge_request}   # merge_request | pull_request (fork-based)
+  branch_prefix: agent/
+  target_branch: null       # null = project default branch
+  draft: true
+  remove_source_branch: true
+  squash: false
+  extra_labels: ["ai-generated"]
+  request_review_from_issue_author: true
+  fork_namespace: null      # pull_request mode: group/user for forks (default: agent user)
+
+llm:
+  base_url: ${LLM_BASE_URL:-http://litellm:4000/v1}
+  api_key: ${LLM_API_KEY:-sk-no-key}
+  model: ${LLM_MODEL:-coding-agent}
+  temperature: null
+  max_tokens: 8192
+  timeout_seconds: 300
+  max_retries: 3
+  send_metadata: true       # LiteLLM: tag spend/logs with agent + issue
+  extra_headers: {}
+  extra_body: {}
+
+runner:
+  max_iterations: 60
+  max_runtime_minutes: 45
+  command_timeout_seconds: 600
+  max_tool_output_chars: 20000
+  allow_shell: true
+  forbidden_paths:          # changes here are discarded before commit
+    - ".gitlab-ci.yml"
+    - ".gitlab/ci/**"
+    - "CODEOWNERS"
+    - ".gitlab/CODEOWNERS"
+  command_env: {}
+  passthrough_env: []
+  keep_workspaces: false
+
+tasking:
+  read_repo_instructions: true
+  repo_instruction_files: ["AGENTS.md", ".gitlab-agent/instructions.md"]
+  max_issue_notes: 50
+
+logging:
+  level: INFO
+  format: text              # text | json

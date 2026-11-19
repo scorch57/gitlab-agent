@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gitlab-agent"
+version = "0.1.0"
+description = "Autonomous coding agent that works GitLab issues assigned to it and submits changes only via branches + merge requests."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "python-gitlab>=4.4",
+    "openai>=1.40",
+    "pydantic>=2.6",
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+gitlab-agent = "gitlab_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

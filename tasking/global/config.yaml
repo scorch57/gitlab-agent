@@ -1,0 +1,7 @@
+# Global per-task overrides. All keys are optional; see tasking/README.md.
+# model: coding-agent
+# max_iterations: 60
+# disabled_tools: []
+# env: {}
+# setup: []
+# verify: []

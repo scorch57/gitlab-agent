@@ -1,0 +1,196 @@
+"""Command-line entry point: ``gitlab-agent <command>``."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+import time
+from pathlib import Path
+
+from . import __version__
+from .config import Config, ConfigError, load_config
+from .logging_setup import setup_logging
+
+log = logging.getLogger("gitlab_agent")
+
+
+def cmd_run(cfg: Config, _args: argparse.Namespace) -> int:
+    from .app import build_app
+
+    build_app(cfg).service.run_forever()
+    return 0
+
+
+def cmd_once(cfg: Config, _args: argparse.Namespace) -> int:
+    from .app import build_app
+
+    outcomes = build_app(cfg).service.run_once()
+    for o in outcomes:
+        print(json.dumps({"item": o.issue_ref, "status": o.status, "mr_url": o.mr_url, "detail": o.detail[-500:]}))
+    return 1 if any(o.status == "failed" for o in outcomes) else 0
+
+
+def cmd_process(cfg: Config, args: argparse.Namespace) -> int:
+    from .app import build_app
+
+    app = build_app(cfg)
+    item = app.load_item(args.project, args.iid)
+    outcome = app.worker.process(item, dry_run=args.dry_run)
+    out = {"item": outcome.issue_ref, "status": outcome.status, "mr_url": outcome.mr_url,
+           "workspace": str(outcome.workspace) if outcome.workspace else None, "detail": outcome.detail[-2000:]}
+    if getattr(outcome, "review", None):
+        out["review"] = outcome.review
+    print(json.dumps(out, indent=2))
+    return 0 if outcome.status not in ("failed",) else 1
+
+
+def cmd_check(cfg: Config, args: argparse.Namespace) -> int:
+    from .forge.gitlab import GitLabForge
+    from .llm import LLMClient
+
+    ok = True
+    detail = (f"submission mode {cfg.submission.mode}" if cfg.agent.role == "developer"
+              else f"approve when clean: {cfg.review.approve_when_clean}; pipeline statuses {cfg.review.pipeline_statuses}")
+    print(f"Config OK. Role: {cfg.agent.role}; {detail}; poll every {cfg.poll.interval_seconds}s")
+    for name, path in (("workspace_dir", cfg.agent.workspace_dir), ("state_dir", cfg.agent.state_dir)):
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            probe = path / ".write-test"
+            probe.write_text("ok")
+            probe.unlink()
+            print(f"  {name}: {path} (writable)")
+        except OSError as exc:
+            ok = False
+            print(f"  {name}: {path} NOT WRITABLE: {exc}")
+    print(f"  tasking_dir: {cfg.agent.tasking_dir} ({'present' if cfg.agent.tasking_dir.is_dir() else 'missing - only built-in behaviour'})")
+    try:
+        me = GitLabForge(cfg).whoami()
+        print(f"GitLab OK: authenticated as @{me.username} (id {me.id}) on {cfg.gitlab.url}")
+    except Exception as exc:
+        ok = False
+        print(f"GitLab FAILED: {type(exc).__name__}: {exc}")
+    if not args.skip_llm:
+        try:
+            reply = LLMClient(cfg.llm).ping()
+            print(f"Model gateway OK: {cfg.llm.base_url} model={cfg.llm.model} replied {reply[:40]!r}")
+        except Exception as exc:
+            ok = False
+            print(f"Model gateway FAILED: {type(exc).__name__}: {exc}")
+    return 0 if ok else 1
+
+
+def cmd_show_tasking(cfg: Config, args: argparse.Namespace) -> int:
+    from .agent.prompts import build_system_prompt, build_task_message
+    from .agent.tools import builtin_tools, tasking_tools
+    from .forge.base import Issue
+    from .tasking import resolve_tasking
+
+    labels = [l for l in (args.labels or "").split(",") if l]
+    if cfg.agent.role == "reviewer":
+        return _show_review_tasking(cfg, args, labels)
+    issue = Issue(project_id=0, project_path=args.project, iid=args.iid, title=args.title or "(title)",
+                  description="(description)", labels=labels, web_url="", author_id=0, author_username="someone")
+    tasking_dir = Path(args.tasking_dir) if args.tasking_dir else cfg.agent.tasking_dir
+    t = resolve_tasking(tasking_dir, issue, Path(args.repo) if args.repo else None,
+                        cfg.tasking.repo_instruction_files)
+    names = [x.name for x in builtin_tools(cfg.runner.allow_shell, [])] + [x.name for x in tasking_tools(t)]
+    names = [n for n in names if n not in t.disabled_tools]
+    print(f"Layers: {t.describe()}")
+    print(f"Model override: {t.model or '(default ' + cfg.llm.model + ')'}")
+    print(f"Tools: {', '.join(names)}")
+    print(f"Setup: {t.setup}\nVerify: {t.verify}\nEnv: {sorted(t.env)}")
+    if args.prompt:
+        print("\n===== SYSTEM PROMPT =====\n" + build_system_prompt(
+            agent_name=cfg.agent.name, issue=issue, branch="agent/x", target_branch="main",
+            request_kind="merge request", tasking=t))
+        print("===== TASK MESSAGE =====\n" + build_task_message(issue, t, names))
+    return 0
+
+
+def _show_review_tasking(cfg: Config, args: argparse.Namespace, labels: list[str]) -> int:
+    from .agent import merge_tools
+    from .agent.tools import readonly_tools
+    from .forge.base import MergeRequest
+    from .review.diff import parse_diff
+    from .review.prompts import build_review_system_prompt, build_review_task_message
+    from .review.tools import SUBMIT_REVIEW, SUBMIT_REVIEW_TOOL, review_tools
+    from .tasking import resolve_tasking
+
+    mr = MergeRequest(project_id=0, project_path=args.project, iid=args.iid, title=args.title or "(title)",
+                      description="(description)", labels=labels, web_url="", author_id=0, author_username="someone",
+                      source_branch="feature", target_branch="main", sha="0" * 40)
+    tasking_dir = Path(args.tasking_dir) if args.tasking_dir else cfg.agent.tasking_dir
+    t = resolve_tasking(tasking_dir, mr, Path(args.repo) if args.repo else None, cfg.tasking.repo_instruction_files)
+    tools = merge_tools(readonly_tools(cfg.review.allow_shell, []) + review_tools() + [SUBMIT_REVIEW_TOOL], t,
+                        {SUBMIT_REVIEW})
+    print(f"Role: reviewer\nLayers: {t.describe()}")
+    print(f"Model override: {t.model or '(default ' + cfg.llm.model + ')'}")
+    print(f"Max comments: {t.max_comments or cfg.review.max_comments}")
+    print(f"Tools: {', '.join(tools)}")
+    if args.prompt:
+        print("\n===== SYSTEM PROMPT =====\n" + build_review_system_prompt(
+            agent_name=cfg.agent.name, mr=mr, max_comments=t.max_comments or cfg.review.max_comments, tasking=t))
+        print("===== TASK MESSAGE =====\n" + build_review_task_message(mr, parse_diff(""), 1000, "agent"))
+    return 0
+
+
+def cmd_healthcheck(cfg: Config, args: argparse.Namespace) -> int:
+    from .state import StateStore
+
+    hb = StateStore(cfg.agent.state_dir).read_heartbeat()
+    if not hb:
+        print("unhealthy: no heartbeat yet")
+        return 1
+    age = time.time() - hb["ts"]
+    limit = args.max_age or max(120, 3 * min(cfg.poll.interval_seconds, 30) + 60)
+    if age > limit:
+        print(f"unhealthy: heartbeat is {age:.0f}s old (limit {limit}s)")
+        return 1
+    print(f"healthy: heartbeat {age:.0f}s ago, cycle {hb.get('cycle')}, active {hb.get('active')}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="gitlab-agent", description=__doc__)
+    parser.add_argument("-c", "--config", help="Path to agent.yaml (default $GITLAB_AGENT_CONFIG or /etc/gitlab-agent/agent.yaml)")
+    parser.add_argument("--version", action="version", version=__version__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("run", help="Run the polling loop forever")
+    sub.add_parser("once", help="Poll once, work any eligible issues, then exit")
+    p = sub.add_parser("process", help="Work one item now: an issue (developer) or merge request (reviewer)")
+    p.add_argument("project", help="Project ID or full path")
+    p.add_argument("iid", type=int, help="Issue IID (developer) or merge request IID (reviewer)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="Run the agent but don't label, comment, push, open a request or approve")
+    p = sub.add_parser("check", help="Validate config and connectivity to GitLab and the model gateway")
+    p.add_argument("--skip-llm", action="store_true")
+    p = sub.add_parser("show-tasking", help="Show which tasking layers, tools and prompt apply to an issue")
+    p.add_argument("--project", required=True, help="Full project path, e.g. group/project")
+    p.add_argument("--iid", type=int, default=1)
+    p.add_argument("--labels", help="Comma-separated issue labels")
+    p.add_argument("--title")
+    p.add_argument("--repo", help="Local checkout to read repository instructions from")
+    p.add_argument("--tasking-dir", help="Override agent.tasking_dir (preview a local tasking directory)")
+    p.add_argument("--prompt", action="store_true", help="Print the assembled prompts")
+    p = sub.add_parser("healthcheck", help="Exit non-zero if the loop's heartbeat is stale (for Docker HEALTHCHECK)")
+    p.add_argument("--max-age", type=int)
+
+    args = parser.parse_args(argv)
+    try:
+        cfg = load_config(args.config)
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
+    setup_logging(cfg.logging.level, cfg.logging.format)
+    handlers = {
+        "run": cmd_run, "once": cmd_once, "process": cmd_process, "check": cmd_check,
+        "show-tasking": cmd_show_tasking, "healthcheck": cmd_healthcheck,
+    }
+    return handlers[args.command](cfg, args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

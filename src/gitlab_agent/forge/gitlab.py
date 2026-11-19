@@ -1,0 +1,345 @@
+"""GitLab implementation of the Forge interface (python-gitlab)."""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any
+
+import gitlab
+from gitlab.exceptions import GitlabGetError
+
+from ..config import Config
+from .base import (
+    AgentUser,
+    ChangeRequest,
+    ChangeRequestSpec,
+    Issue,
+    MergeRequest,
+    Note,
+    Pipeline,
+    PushTarget,
+    RepoInfo,
+)
+
+log = logging.getLogger(__name__)
+
+
+class ForgeError(Exception):
+    pass
+
+
+def _project_path_from_issue(obj: Any, sep: str = "#", url_part: str = "/-/issues/") -> str:
+    refs = getattr(obj, "references", None) or {}
+    full = refs.get("full") if isinstance(refs, dict) else None
+    if full and sep in full:
+        return full.rsplit(sep, 1)[0]
+    # Fallback: derive from web_url  https://host/group/project/-/issues/12
+    web_url: str = getattr(obj, "web_url", "")
+    if url_part in web_url:
+        path = web_url.split(url_part)[0]
+        return path.split("://", 1)[-1].split("/", 1)[-1]
+    return str(obj.project_id)
+
+
+class _ReviewMixin:
+    gl: gitlab.Gitlab
+    config: Config
+
+    def _mr(self, mr: MergeRequest) -> Any:
+        return self.gl.projects.get(mr.project_id, lazy=True).mergerequests.get(mr.iid, lazy=True)
+
+    def _to_mr(self, obj: Any) -> MergeRequest:
+        author = getattr(obj, "author", None) or {}
+        pipe = getattr(obj, "head_pipeline", None) or None
+        pipeline = None
+        if isinstance(pipe, dict) and pipe.get("id"):
+            pipeline = Pipeline(id=int(pipe["id"]), status=str(pipe.get("status", "")), sha=str(pipe.get("sha", "")),
+                                web_url=str(pipe.get("web_url", "")))
+        draft = getattr(obj, "draft", None)
+        if draft is None:
+            draft = getattr(obj, "work_in_progress", False)
+        return MergeRequest(
+            project_id=int(obj.project_id),
+            project_path=_project_path_from_issue(obj, "!", "/-/merge_requests/"),
+            iid=int(obj.iid),
+            title=obj.title or "",
+            description=getattr(obj, "description", None) or "",
+            labels=list(getattr(obj, "labels", []) or []),
+            web_url=getattr(obj, "web_url", ""),
+            author_id=int(author.get("id", 0) or 0),
+            author_username=author.get("username", ""),
+            source_branch=obj.source_branch,
+            target_branch=obj.target_branch,
+            sha=getattr(obj, "sha", "") or "",
+            draft=bool(draft),
+            source_project_id=getattr(obj, "source_project_id", None),
+            updated_at=getattr(obj, "updated_at", "") or "",
+            head_pipeline=pipeline,
+            diff_refs=getattr(obj, "diff_refs", None) or None,
+        )
+
+    def list_open_merge_requests(self) -> list[MergeRequest]:
+        selected = self.config.selection.projects
+        objs: list[Any] = []
+        if selected:
+            for ref in selected:
+                objs += list(self.gl.projects.get(ref, lazy=True).mergerequests.list(
+                    state="opened", iterator=True, order_by="updated_at", sort="desc"))
+        else:
+            # scope=all: every open MR the agent user can see.
+            objs = list(self.gl.mergerequests.list(
+                scope="all", state="opened", iterator=True, order_by="updated_at", sort="desc"))
+        return [self._to_mr(o) for o in objs]
+
+    def get_merge_request(self, project: str | int, iid: int) -> MergeRequest:
+        return self._to_mr(self.gl.projects.get(project, lazy=True).mergerequests.get(iid))
+
+    def load_mr_notes(self, mr: MergeRequest) -> list[Note]:
+        notes = []
+        for n in self._mr(mr).notes.list(iterator=True, sort="asc", order_by="created_at"):
+            if getattr(n, "system", False):
+                continue
+            author = getattr(n, "author", None) or {}
+            notes.append(Note(author_username=author.get("username", ""), body=n.body or "", created_at=n.created_at))
+        return notes
+
+    def comment_mr(self, mr: MergeRequest, body: str) -> None:
+        self._mr(mr).notes.create({"body": body})
+
+    def create_mr_discussion(self, mr: MergeRequest, body: str, position: dict[str, Any]) -> None:
+        self._mr(mr).discussions.create({"body": body, "position": position})
+
+    def approve_mr(self, mr: MergeRequest, sha: str) -> None:
+        # Passing sha makes GitLab reject the approval if the MR moved on since we reviewed it.
+        self._mr(mr).approve(sha=sha)
+
+    def unapprove_mr(self, mr: MergeRequest) -> None:
+        self._mr(mr).unapprove()
+
+    def mr_approved_by(self, mr: MergeRequest) -> list[int]:
+        approvals = self._mr(mr).approvals.get()
+        return [int(a["user"]["id"]) for a in (getattr(approvals, "approved_by", None) or []) if a.get("user")]
+
+    def add_mr_reviewers(self, mr: MergeRequest, usernames: list[str]) -> list[str]:
+        """Add users as reviewers (keeping existing ones). Returns the usernames that were added."""
+        obj = self.gl.projects.get(mr.project_id, lazy=True).mergerequests.get(mr.iid)
+        existing = [int(r["id"]) for r in (getattr(obj, "reviewers", None) or [])]
+        added, ids = [], list(existing)
+        for name in usernames:
+            name = name.lstrip("@")
+            users = self.gl.users.list(username=name)
+            if not users:
+                log.warning("Reviewer %s not found", name)
+                continue
+            if users[0].id not in ids:
+                ids.append(users[0].id)
+                added.append(name)
+        if added:
+            self.gl.projects.get(mr.project_id, lazy=True).mergerequests.update(mr.iid, {"reviewer_ids": ids})
+        return added
+
+    def update_mr_labels(self, mr: MergeRequest, add: list[str], remove: list[str]) -> None:
+        data: dict[str, str] = {}
+        if add:
+            data["add_labels"] = ",".join(add)
+        if remove:
+            data["remove_labels"] = ",".join(remove)
+        if data:
+            self.gl.projects.get(mr.project_id, lazy=True).mergerequests.update(mr.iid, data)
+
+
+class GitLabForge(_ReviewMixin):
+    def __init__(self, config: Config, client: gitlab.Gitlab | None = None):
+        self.config = config
+        self.gl = client or gitlab.Gitlab(
+            config.gitlab.url,
+            private_token=config.gitlab.token.get_secret_value(),
+            ssl_verify=config.gitlab.ssl_verify,
+            timeout=config.gitlab.timeout_seconds,
+            retry_transient_errors=True,
+        )
+        self._me: AgentUser | None = None
+        self._project_cache: dict[int, Any] = {}
+
+    # ------------------------------------------------------------------ identity
+    def whoami(self) -> AgentUser:
+        if self._me is None:
+            self.gl.auth()
+            u = self.gl.user
+            email = getattr(u, "commit_email", None) or getattr(u, "public_email", None) or getattr(u, "email", None)
+            self._me = AgentUser(id=u.id, username=u.username, name=u.name, email=email)
+        return self._me
+
+    def git_credentials(self) -> tuple[str, str] | None:
+        # GitLab accepts any username with a PAT/project token as the password; "oauth2" is conventional.
+        return ("oauth2", self.config.gitlab.token.get_secret_value())
+
+    # ------------------------------------------------------------------ issues
+    def _to_issue(self, obj: Any) -> Issue:
+        author = getattr(obj, "author", None) or {}
+        return Issue(
+            project_id=int(obj.project_id),
+            project_path=_project_path_from_issue(obj),
+            iid=int(obj.iid),
+            title=obj.title or "",
+            description=getattr(obj, "description", None) or "",
+            labels=list(getattr(obj, "labels", []) or []),
+            web_url=getattr(obj, "web_url", ""),
+            author_id=int(author.get("id", 0) or 0),
+            author_username=author.get("username", ""),
+            updated_at=getattr(obj, "updated_at", "") or "",
+        )
+
+    def list_assigned_issues(self) -> list[Issue]:
+        me = self.whoami()
+        issues: list[Issue] = []
+        selected = self.config.selection.projects
+        if selected:
+            for ref in selected:
+                project = self.gl.projects.get(ref, lazy=True)
+                for obj in project.issues.list(
+                    assignee_id=me.id, state="opened", iterator=True, order_by="created_at", sort="asc"
+                ):
+                    issues.append(self._to_issue(obj))
+        else:
+            for obj in self.gl.issues.list(
+                scope="assigned_to_me", state="opened", iterator=True, order_by="created_at", sort="asc"
+            ):
+                issues.append(self._to_issue(obj))
+        return issues
+
+    def get_issue(self, project: str | int, iid: int) -> Issue:
+        obj = self.gl.projects.get(project, lazy=True).issues.get(iid)
+        return self._to_issue(obj)
+
+    def load_notes(self, issue: Issue, limit: int) -> list[Note]:
+        lazy_issue = self.gl.projects.get(issue.project_id, lazy=True).issues.get(issue.iid, lazy=True)
+        notes: list[Note] = []
+        for n in lazy_issue.notes.list(iterator=True, sort="asc", order_by="created_at"):
+            if getattr(n, "system", False):
+                continue
+            author = getattr(n, "author", None) or {}
+            notes.append(
+                Note(author_username=author.get("username", ""), body=n.body or "", created_at=n.created_at)
+            )
+        return notes[-limit:] if limit else notes
+
+    def update_labels(self, issue: Issue, add: list[str], remove: list[str]) -> None:
+        data: dict[str, str] = {}
+        if add:
+            data["add_labels"] = ",".join(add)
+        if remove:
+            data["remove_labels"] = ",".join(remove)
+        if not data:
+            return
+        self.gl.projects.get(issue.project_id, lazy=True).issues.update(issue.iid, data)
+        issue.labels = [l for l in issue.labels if l not in remove] + [l for l in add if l not in issue.labels]
+
+    def comment(self, issue: Issue, body: str) -> None:
+        self.gl.projects.get(issue.project_id, lazy=True).issues.get(issue.iid, lazy=True).notes.create(
+            {"body": body}
+        )
+
+    # ------------------------------------------------------------------ repos
+    def _project(self, project_id: int) -> Any:
+        if project_id not in self._project_cache:
+            self._project_cache[project_id] = self.gl.projects.get(project_id)
+        return self._project_cache[project_id]
+
+    def get_repo(self, project_id: int) -> RepoInfo:
+        p = self._project(project_id)
+        if not getattr(p, "default_branch", None):
+            raise ForgeError(f"Project {p.path_with_namespace} has no default branch (empty repository?)")
+        return RepoInfo(
+            project_id=p.id,
+            path_with_namespace=p.path_with_namespace,
+            clone_url=p.http_url_to_repo,
+            default_branch=p.default_branch,
+        )
+
+    def prepare_push_target(self, repo: RepoInfo, mode: str) -> PushTarget:
+        if mode == "merge_request":
+            return PushTarget(repo.project_id, repo.path_with_namespace, repo.clone_url, is_fork=False)
+        if mode != "pull_request":
+            raise ForgeError(f"Unknown submission mode {mode!r}")
+        fork = self._ensure_fork(repo)
+        return PushTarget(fork.id, fork.path_with_namespace, fork.http_url_to_repo, is_fork=True)
+
+    def _ensure_fork(self, repo: RepoInfo) -> Any:
+        me = self.whoami()
+        namespace = self.config.submission.fork_namespace or me.username
+        upstream = self.gl.projects.get(repo.project_id, lazy=True)
+        for f in upstream.forks.list(owned=True, iterator=True):
+            ns = (getattr(f, "namespace", None) or {}).get("full_path")
+            if ns == namespace:
+                log.debug("Using existing fork %s", f.path_with_namespace)
+                return self.gl.projects.get(f.id)
+        log.info("Creating fork of %s in namespace %s", repo.path_with_namespace, namespace)
+        created = upstream.forks.create({"namespace_path": namespace})
+        fork_id = created.id if hasattr(created, "id") else created["id"]
+        deadline = time.monotonic() + self.config.submission.fork_timeout_seconds
+        while True:
+            fork = self.gl.projects.get(fork_id)
+            status = getattr(fork, "import_status", "finished")
+            if status in ("finished", "none", None):
+                return fork
+            if status == "failed":
+                raise ForgeError(f"Fork creation failed for {repo.path_with_namespace}")
+            if time.monotonic() > deadline:
+                raise ForgeError(f"Timed out waiting for fork of {repo.path_with_namespace}")
+            time.sleep(3)
+
+    # ------------------------------------------------------------------ change requests
+    def find_open_change_request(self, repo: RepoInfo, source_branch: str) -> ChangeRequest | None:
+        me = self.whoami()
+        upstream = self.gl.projects.get(repo.project_id, lazy=True)
+        for mr in upstream.mergerequests.list(
+            state="opened", source_branch=source_branch, author_id=me.id, iterator=True
+        ):
+            return ChangeRequest(
+                iid=mr.iid, web_url=mr.web_url, source_branch=mr.source_branch,
+                target_branch=mr.target_branch, created=False,
+            )
+        return None
+
+    def create_change_request(
+        self, repo: RepoInfo, push_target: PushTarget, spec: ChangeRequestSpec
+    ) -> ChangeRequest:
+        title = spec.title
+        if spec.draft and not title.lower().startswith(("draft:", "[draft]")):
+            title = f"Draft: {title}"
+        data: dict[str, Any] = {
+            "source_branch": spec.source_branch,
+            "target_branch": spec.target_branch,
+            "title": title,
+            "description": spec.description,
+            "remove_source_branch": spec.remove_source_branch,
+            "squash": spec.squash,
+        }
+        if spec.labels:
+            data["labels"] = ",".join(spec.labels)
+        if spec.reviewer_ids:
+            data["reviewer_ids"] = spec.reviewer_ids
+        if push_target.is_fork:
+            data["target_project_id"] = repo.project_id
+        source_project = self.gl.projects.get(push_target.project_id, lazy=True)
+        try:
+            mr = source_project.mergerequests.create(data)
+        except gitlab.exceptions.GitlabCreateError as exc:
+            # Reviewer assignment may be unavailable (tier/permissions); retry without it.
+            if "reviewer" in str(exc).lower() and "reviewer_ids" in data:
+                data.pop("reviewer_ids")
+                mr = source_project.mergerequests.create(data)
+            else:
+                raise
+        return ChangeRequest(
+            iid=mr.iid, web_url=mr.web_url, source_branch=mr.source_branch, target_branch=mr.target_branch
+        )
+
+
+def check_connectivity(forge: GitLabForge) -> AgentUser:
+    try:
+        return forge.whoami()
+    except GitlabGetError as exc:  # pragma: no cover - network specific
+        raise ForgeError(f"Unable to authenticate to GitLab: {exc}") from exc

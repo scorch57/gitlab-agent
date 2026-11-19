@@ -1,0 +1,7 @@
+# Example project-level overrides (this directory only applies to example-group/example-project).
+setup:
+  - "if [ -f requirements.txt ]; then pip install --user -q -r requirements.txt; fi"
+verify:
+  - "if [ -d tests ]; then python -m pytest -q; fi"
+env:
+  PYTHONDONTWRITEBYTECODE: "1"

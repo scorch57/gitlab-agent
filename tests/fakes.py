@@ -1,0 +1,410 @@
+"""HTTP fakes: a minimal GitLab REST API and an OpenAI-compatible model gateway.
+
+They let the end-to-end tests drive the real python-gitlab and openai clients over HTTP.
+Repositories are local bare git repos, so pushes really happen and can be inspected.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import re
+import tempfile
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import parse_qs, unquote, urlsplit
+
+
+# The container test hands repos to the container's user, and host git must still read them.
+# upload-pack only honours safe.directory from global config, hence a dedicated global config file.
+_GITCONFIG = Path(tempfile.gettempdir()) / "gitlab-agent-fakes.gitconfig"
+_GITCONFIG.write_text("[safe]\n\tdirectory = *\n")
+_GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": str(_GITCONFIG)}
+
+
+def git(*args: str, cwd: Path | str | None = None) -> str:
+    proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, env=_GIT_ENV)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def make_bare_repo(root: Path, name: str, files: dict[str, str]) -> Path:
+    bare = root / f"{name}.git"
+    git("init", "--bare", "-b", "main", str(bare))
+    work = root / f"{name}-seed"
+    git("init", "-b", "main", str(work))
+    for rel, content in files.items():
+        p = work / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+    git("add", "-A", cwd=work)
+    git("-c", "user.name=seed", "-c", "user.email=seed@x", "commit", "-m", "init", cwd=work)
+    git("push", str(bare), "main", cwd=work)
+    return bare
+
+
+class _Server:
+    def __init__(self, handler_cls: type[BaseHTTPRequestHandler]):
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        self.httpd.app = self  # type: ignore[attr-defined]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class _JSONHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args: Any) -> None:  # quiet
+        pass
+
+    def _send(self, status: int, body: Any) -> None:
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self) -> dict[str, Any]:
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
+        if not raw:
+            return {}
+        if "json" in (self.headers.get("Content-Type") or ""):
+            return json.loads(raw)
+        return {k: v[0] for k, v in parse_qs(raw.decode()).items()}
+
+
+# ============================================================================ GitLab
+class FakeGitLab(_Server):
+    def __init__(self, tmp: Path):
+        self.tmp = tmp
+        self.user = {"id": 99, "username": "agent-bot", "name": "Agent Bot", "email": "agent@example.com"}
+        self.alice = {"id": 7, "username": "alice", "name": "Alice", "email": "alice@example.com"}
+        # token -> user; unknown tokens authenticate as the default developer agent user
+        self.tokens: dict[str, dict[str, Any]] = {}
+        self.projects: dict[int, dict[str, Any]] = {}
+        self.issues: dict[tuple[int, int], dict[str, Any]] = {}
+        self.notes: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        self.mrs: list[dict[str, Any]] = []
+        self.requests: list[tuple[str, str]] = []
+        self.auth_headers: set[str] = set()
+        self._ids = itertools.count(1000)
+        self.lock = threading.Lock()
+        super().__init__(_GitLabHandler)
+
+    # ------------------------------------------------------------- seeding helpers
+    def add_project(self, pid: int, path: str, bare: Path, *, forked_from: int | None = None) -> dict[str, Any]:
+        ns = path.rsplit("/", 1)[0]
+        p = {
+            "id": pid, "path_with_namespace": path, "path": path.rsplit("/", 1)[1],
+            "http_url_to_repo": str(bare), "default_branch": "main",
+            "namespace": {"full_path": ns}, "web_url": f"{self.url}/{path}",
+            "import_status": "finished",
+        }
+        if forked_from:
+            p["forked_from_project"] = {"id": forked_from}
+        self.projects[pid] = p
+        return p
+
+    def add_issue(self, pid: int, iid: int, title: str, description: str = "", labels: list[str] | None = None,
+                  assigned: bool = True, author_id: int = 7) -> dict[str, Any]:
+        path = self.projects[pid]["path_with_namespace"]
+        issue = {
+            "id": next(self._ids), "iid": iid, "project_id": pid, "title": title, "description": description,
+            "state": "opened", "labels": labels or [], "web_url": f"{self.url}/{path}/-/issues/{iid}",
+            "author": {"id": author_id, "username": "alice"}, "updated_at": "2026-01-01T00:00:00Z",
+            "references": {"full": f"{path}#{iid}"},
+            "assignees": [self.user] if assigned else [],
+        }
+        self.issues[(pid, iid)] = issue
+        self.notes[(pid, iid)] = [
+            {"id": 1, "body": "added label", "system": True, "author": {"username": "alice"}, "created_at": "t0"},
+        ]
+        return issue
+
+    def project_by_ref(self, ref: str) -> dict[str, Any] | None:
+        ref = unquote(ref)
+        if ref.isdigit():
+            return self.projects.get(int(ref))
+        return next((p for p in self.projects.values() if p["path_with_namespace"] == ref), None)
+
+    def user_for(self, token: str) -> dict[str, Any]:
+        return self.tokens.get(token, self.user)
+
+    # ------------------------------------------------------------- merge requests
+    def create_mr(self, source_pid: int, target_pid: int, data: dict[str, Any], author: dict[str, Any]) -> dict[str, Any]:
+        iid = len([m for m in self.mrs if m["target_project_id"] == target_pid]) + 1
+        tp = self.projects[target_pid]
+        mr = {
+            "id": next(self._ids), "iid": iid, "project_id": target_pid, "state": "opened",
+            "source_project_id": source_pid, "target_project_id": target_pid,
+            "title": data.get("title", ""), "description": data.get("description", ""),
+            "source_branch": data["source_branch"], "target_branch": data.get("target_branch", "main"),
+            "labels": [l for l in str(data.get("labels", "")).split(",") if l],
+            "reviewer_ids": data.get("reviewer_ids", []),
+            "remove_source_branch": data.get("remove_source_branch"),
+            "author": {"id": author["id"], "username": author["username"]},
+            "references": {"full": f"{tp['path_with_namespace']}!{iid}"},
+            "web_url": f"{self.url}/{tp['path_with_namespace']}/-/merge_requests/{iid}",
+            "updated_at": "2026-01-01T00:00:00Z",
+            "head_pipeline": None, "notes": [], "discussions": [], "approved_by": [],
+        }
+        mr["draft"] = mr["title"].lower().startswith("draft:")
+        self.refresh_mr(mr)
+        self.mrs.append(mr)
+        return mr
+
+    def refresh_mr(self, mr: dict[str, Any]) -> None:
+        """Mirror the source branch into refs/merge-requests/<iid>/head and recompute sha/diff_refs."""
+        src = self.projects[mr["source_project_id"]]["http_url_to_repo"]
+        tgt = self.projects[mr["target_project_id"]]["http_url_to_repo"]
+        ref = f"refs/merge-requests/{mr['iid']}/head"
+        git("fetch", "-q", src, f"+refs/heads/{mr['source_branch']}:{ref}", cwd=tgt)
+        head = git("rev-parse", ref, cwd=tgt)
+        start = git("rev-parse", f"refs/heads/{mr['target_branch']}", cwd=tgt)
+        base = git("merge-base", start, head, cwd=tgt)
+        if mr.get("sha") != head:
+            mr["head_pipeline"] = None
+        mr["sha"] = head
+        mr["diff_refs"] = {"base_sha": base, "start_sha": start, "head_sha": head}
+
+    def set_pipeline(self, mr: dict[str, Any], status: str, sha: str | None = None) -> None:
+        mr["head_pipeline"] = {"id": next(self._ids), "status": status, "sha": sha or mr["sha"],
+                               "web_url": f"{self.url}/pipelines/1"}
+
+    def mr(self, target_pid: int, iid: int) -> dict[str, Any]:
+        return next(m for m in self.mrs if m["target_project_id"] == target_pid and m["iid"] == iid)
+
+    def comments(self, pid: int, iid: int) -> list[str]:
+        return [n["body"] for n in self.notes[(pid, iid)] if not n.get("system")]
+
+
+class _GitLabHandler(_JSONHandler):
+    @property
+    def app(self) -> FakeGitLab:
+        return self.server.app  # type: ignore[attr-defined]
+
+    def _route(self, method: str) -> None:
+        app = self.app
+        url = urlsplit(self.path)
+        q = {k: v[0] for k, v in parse_qs(url.query).items()}
+        parts = url.path.split("/")[3:]  # strip '', 'api', 'v4'
+        app.requests.append((method, url.path))
+        app.auth_headers.add(self.headers.get("PRIVATE-TOKEN", ""))
+        self.me = app.user_for(self.headers.get("PRIVATE-TOKEN", ""))
+        body = self._body() if method in ("POST", "PUT") else {}
+        with app.lock:
+            status, resp = self._dispatch(method, parts, q, body)
+        self._send(status, resp)
+
+    def _dispatch(self, method: str, parts: list[str], q: dict[str, str], body: dict[str, Any]) -> tuple[int, Any]:
+        app = self.app
+        me = self.me
+        if parts == ["user"]:
+            return 200, me
+        if parts == ["users"] and method == "GET":
+            everyone = [app.user, app.alice, *app.tokens.values()]
+            return 200, [u for u in everyone if u["username"] == q.get("username")][:1]
+        if parts == ["merge_requests"] and method == "GET":
+            assert q.get("scope") == "all"
+            return 200, [self._mr_summary(m) for m in app.mrs if m["state"] == "opened"]
+        if parts == ["issues"] and method == "GET":
+            assert q.get("scope") == "assigned_to_me"
+            return 200, [i for i in app.issues.values() if i["state"] == "opened" and i["assignees"]]
+        if not parts or parts[0] != "projects" or len(parts) < 2:
+            return 404, {"message": "404 Not Found"}
+        project = app.project_by_ref(parts[1])
+        if project is None:
+            return 404, {"message": "404 Project Not Found"}
+        pid, rest = project["id"], parts[2:]
+
+        if not rest and method == "GET":
+            return 200, project
+        if rest == ["issues"] and method == "GET":
+            return 200, [i for (p, _), i in app.issues.items() if p == pid and i["assignees"]
+                         and str(app.user["id"]) == q.get("assignee_id", str(app.user["id"]))]
+        if len(rest) >= 2 and rest[0] == "issues":
+            issue = app.issues.get((pid, int(rest[1])))
+            if issue is None:
+                return 404, {"message": "404 Issue Not Found"}
+            if len(rest) == 2 and method == "GET":
+                return 200, issue
+            if len(rest) == 2 and method == "PUT":
+                for l in filter(None, str(body.get("remove_labels", "")).split(",")):
+                    if l in issue["labels"]:
+                        issue["labels"].remove(l)
+                for l in filter(None, str(body.get("add_labels", "")).split(",")):
+                    if l not in issue["labels"]:
+                        issue["labels"].append(l)
+                return 200, issue
+            if rest[2:] == ["notes"]:
+                notes = app.notes[(pid, issue["iid"])]
+                if method == "GET":
+                    return 200, notes
+                note = {"id": len(notes) + 1, "body": body["body"], "system": False,
+                        "author": {"username": app.user["username"]}, "created_at": "now"}
+                notes.append(note)
+                return 201, note
+        if rest == ["forks"] and method == "GET":
+            return 200, [p for p in app.projects.values() if p.get("forked_from_project", {}).get("id") == pid]
+        if rest == ["fork"] and method == "POST":
+            ns = body.get("namespace_path") or app.user["username"]
+            fork_path = f"{ns}/{project['path']}"
+            fork_bare = Path(app.tmp) / f"fork-{project['path']}.git"
+            subprocess.run(["git", "clone", "--bare", "-q", project["http_url_to_repo"], str(fork_bare)], check=True)
+            fork = app.add_project(next(app._ids), fork_path, fork_bare, forked_from=pid)
+            return 201, fork
+        if rest == ["merge_requests"]:
+            if method == "GET":
+                return 200, [m for m in app.mrs if m["target_project_id"] == pid and m["state"] == "opened"
+                             and (not q.get("source_branch") or m["source_branch"] == q["source_branch"])]
+            target_pid = int(body.get("target_project_id") or pid)
+            mr = app.create_mr(pid, target_pid, body, me)
+            return 201, mr
+        if len(rest) >= 2 and rest[0] == "merge_requests":
+            mr = next((m for m in app.mrs if m["target_project_id"] == pid and m["iid"] == int(rest[1])), None)
+            if mr is None:
+                return 404, {"message": "404 Merge Request Not Found"}
+            sub = rest[2:]
+            if not sub and method == "GET":
+                users = {u["id"]: u for u in [app.user, app.alice, *app.tokens.values()]}
+                return 200, {**mr, "reviewers": [users.get(i, {"id": i}) for i in mr["reviewer_ids"]]}
+            if not sub and method == "PUT":
+                if "reviewer_ids" in body:
+                    mr["reviewer_ids"] = [int(i) for i in body["reviewer_ids"]]
+                for l in filter(None, str(body.get("remove_labels", "")).split(",")):
+                    if l in mr["labels"]:
+                        mr["labels"].remove(l)
+                for l in filter(None, str(body.get("add_labels", "")).split(",")):
+                    if l not in mr["labels"]:
+                        mr["labels"].append(l)
+                return 200, mr
+            if sub == ["notes"]:
+                if method == "GET":
+                    return 200, mr["notes"]
+                note = {"id": len(mr["notes"]) + 1, "body": body["body"], "system": False,
+                        "author": {"id": me["id"], "username": me["username"]}, "created_at": "now"}
+                mr["notes"].append(note)
+                return 201, note
+            if sub == ["discussions"] and method == "POST":
+                err = self._check_position(mr, body.get("position") or {})
+                if err:
+                    return 400, {"message": err}
+                d = {"id": f"d{len(mr['discussions']) + 1}", "notes": [{"body": body["body"], "author": me,
+                                                                         "position": body["position"]}]}
+                mr["discussions"].append(d)
+                return 201, d
+            if sub == ["approve"] and method == "POST":
+                if body.get("sha") and body["sha"] != mr["sha"]:
+                    return 409, {"message": "SHA does not match HEAD of source branch"}
+                if mr["author"]["id"] == me["id"]:
+                    return 401, {"message": "401 Unauthorized"}
+                if me["id"] not in mr["approved_by"]:
+                    mr["approved_by"].append(me["id"])
+                return 201, {"id": mr["id"], "iid": mr["iid"], "approved_by": [{"user": {"id": u}} for u in mr["approved_by"]]}
+            if sub == ["unapprove"] and method == "POST":
+                if me["id"] not in mr["approved_by"]:
+                    return 404, {"message": "404 Not Found"}
+                mr["approved_by"].remove(me["id"])
+                return 201, {}
+            if sub == ["approvals"] and method == "GET":
+                return 200, {"id": mr["id"], "iid": mr["iid"],
+                             "approved_by": [{"user": {"id": u}} for u in mr["approved_by"]]}
+        return 404, {"message": f"no route {method} {'/'.join(parts)}"}
+
+    @staticmethod
+    def _mr_summary(mr: dict[str, Any]) -> dict[str, Any]:
+        # The list endpoint doesn't include pipeline/diff details, like real GitLab.
+        return {k: v for k, v in mr.items() if k not in ("head_pipeline", "diff_refs", "notes", "discussions",
+                                                          "approved_by")}
+
+    def _check_position(self, mr: dict[str, Any], pos: dict[str, Any]) -> str | None:
+        """Reject positions GitLab would reject: wrong shas, or a line outside the diff hunks."""
+        refs = mr["diff_refs"]
+        if any(pos.get(k) != refs[k] for k in ("base_sha", "start_sha", "head_sha")):
+            return "position shas do not match the merge request diff"
+        tgt = self.app.projects[mr["target_project_id"]]["http_url_to_repo"]
+        diff = git("diff", refs["base_sha"], refs["head_sha"], "--", pos.get("new_path", ""), cwd=tgt)
+        line = int(pos.get("new_line") or 0)
+        for start, count in re.findall(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", diff, re.M):
+            start, count = int(start), int(count or 1)
+            if start <= line < start + count:
+                return None
+        return "line_code can't be blank (line is not part of the diff)"
+
+    def do_GET(self) -> None:
+        self._route("GET")
+
+    def do_POST(self) -> None:
+        self._route("POST")
+
+    def do_PUT(self) -> None:
+        self._route("PUT")
+
+
+# ============================================================================ model gateway
+Step = list[tuple[str, dict[str, Any]]] | str | Callable[[dict[str, Any]], Any]
+
+
+class FakeLLM(_Server):
+    """OpenAI-compatible /v1/chat/completions that replays a script of tool calls.
+
+    Each script step is a list of (tool_name, arguments) tuples, a plain string (assistant
+    text, no tool calls), or a callable(request_json) returning either.
+    """
+
+    def __init__(self, script: list[Step]):
+        self.script = list(script)
+        self.requests: list[dict[str, Any]] = []
+        self.headers: list[dict[str, str]] = []
+        self._calls = itertools.count(1)
+        super().__init__(_LLMHandler)
+
+    def next_response(self, req: dict[str, Any]) -> dict[str, Any]:
+        step: Any = self.script.pop(0) if self.script else "I'm done."
+        if callable(step):
+            step = step(req)
+        if isinstance(step, str):
+            message = {"role": "assistant", "content": step}
+            finish = "stop"
+        else:
+            message = {"role": "assistant", "content": None, "tool_calls": [
+                {"id": f"call_{next(self._calls)}", "type": "function",
+                 "function": {"name": name, "arguments": json.dumps(args)}}
+                for name, args in step
+            ]}
+            finish = "tool_calls"
+        return {
+            "id": "chatcmpl-test", "object": "chat.completion", "created": 0, "model": req.get("model"),
+            "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+        }
+
+    def tool_results(self) -> list[str]:
+        """Contents of tool messages the agent sent back, from the final request."""
+        if not self.requests:
+            return []
+        return [m["content"] for m in self.requests[-1]["messages"] if m["role"] == "tool"]
+
+
+class _LLMHandler(_JSONHandler):
+    def do_POST(self) -> None:
+        app: FakeLLM = self.server.app  # type: ignore[attr-defined]
+        if not self.path.endswith("/chat/completions"):
+            return self._send(404, {"error": "not found"})
+        req = self._body()
+        app.requests.append(req)
+        app.headers.append(dict(self.headers))
+        self._send(200, app.next_response(req))

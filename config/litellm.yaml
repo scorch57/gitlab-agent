@@ -1,0 +1,24 @@
+# Example LiteLLM proxy config. The agent asks for `coding-agent`; map that alias to
+# whichever provider/model you use. See https://docs.litellm.ai/docs/proxy/configs
+model_list:
+  - model_name: coding-agent
+    litellm_params:
+      model: anthropic/claude-sonnet-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+  # Alternatives - uncomment one and point `coding-agent` at it (or set LLM_MODEL):
+  # - model_name: coding-agent
+  #   litellm_params:
+  #     model: openai/gpt-4.1
+  #     api_key: os.environ/OPENAI_API_KEY
+  # - model_name: coding-agent
+  #   litellm_params:
+  #     model: ollama_chat/qwen2.5-coder:32b
+  #     api_base: http://ollama:11434
+
+litellm_settings:
+  drop_params: true          # drop params a provider doesn't support instead of erroring
+  request_timeout: 600
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

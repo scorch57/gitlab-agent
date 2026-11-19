@@ -1,0 +1,4 @@
+# Reviewer overrides. Supported here: model, temperature, max_iterations, max_comments,
+# disabled_tools, env. (setup/verify are ignored by the reviewer: it never runs MR code itself.)
+# model: coding-agent-review
+# max_comments: 10

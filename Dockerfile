@@ -1,0 +1,60 @@
+# Build:  docker build -t gitlab-agent .
+# Mirror:  docker build --build-arg BASE_IMAGE=registry.internal/python:3.12-slim -t gitlab-agent .
+#
+# The agent runs the target repository's own build/test commands, so the image needs
+# whatever toolchains your projects use. Add Debian packages with EXTRA_APT_PACKAGES
+# (e.g. "nodejs npm golang") or build your own image FROM this one.
+
+ARG BASE_IMAGE=python:3.12-slim
+FROM ${BASE_IMAGE}
+
+ARG INSTALL_SYSTEM_PACKAGES=true
+ARG EXTRA_APT_PACKAGES=""
+RUN if [ "$INSTALL_SYSTEM_PACKAGES" = "true" ]; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends git ripgrep ca-certificates curl jq make $EXTRA_APT_PACKAGES \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
+
+# Extra CA certificates (internal GitLab, model gateway, TLS-inspecting proxy): drop
+# PEM files named *.crt into ./certs before building.
+COPY certs/ /usr/local/share/ca-certificates/
+RUN if command -v update-ca-certificates >/dev/null; then update-ca-certificates >/dev/null; fi
+
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
+    PIP_CERT=/etc/ssl/certs/ca-certificates.crt \
+    GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    GITLAB_AGENT_CONFIG=/etc/gitlab-agent/agent.yaml \
+    PATH=/opt/gitlab-agent/venv/bin:$PATH
+
+# A virtualenv keeps the agent's dependencies separate from whatever the target
+# repositories install, and works on python:*-slim as well as distro Python bases.
+WORKDIR /opt/gitlab-agent
+COPY pyproject.toml README.md ./
+COPY src ./src
+RUN python3 -m venv /opt/gitlab-agent/venv && pip install .
+
+# Unprivileged runtime user. Workspaces and state live on a volume.
+RUN useradd --create-home --uid 10001 --shell /bin/bash agent \
+    && mkdir -p /var/lib/gitlab-agent/workspaces /var/lib/gitlab-agent/state /etc/gitlab-agent /tasking \
+    && chown -R agent:agent /var/lib/gitlab-agent
+
+# Defaults baked in; mount your own over these paths in production.
+COPY config/agent.yaml /etc/gitlab-agent/agent.yaml
+COPY tasking /tasking
+
+USER agent
+WORKDIR /home/agent
+VOLUME ["/var/lib/gitlab-agent"]
+
+HEALTHCHECK --interval=60s --timeout=15s --start-period=90s --retries=3 \
+    CMD ["gitlab-agent", "healthcheck"]
+
+# Run with `--init` (or `init: true` in compose) so child processes started by the agent are reaped.
+ENTRYPOINT ["gitlab-agent"]
+CMD ["run"]

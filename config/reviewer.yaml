@@ -1,0 +1,65 @@
+# Reviewer deployment: a cursory automated review of every open merge request visible to the
+# reviewer's GitLab user, once per head commit, after that commit's pipeline succeeds.
+# No concerns -> approve (and optionally @mention humans). Concerns -> comments, no approval.
+
+agent:
+  role: reviewer
+  name: gitlab-reviewer
+  instance_id: ${AGENT_INSTANCE_ID:-gitlab-reviewer}
+  workspace_dir: /var/lib/gitlab-agent/workspaces
+  state_dir: /var/lib/gitlab-agent/state
+  tasking_dir: /tasking
+
+gitlab:
+  url: ${GITLAB_URL}
+  token: ${REVIEWER_GITLAB_TOKEN}   # a separate user from the developer agent (GitLab won't let authors approve)
+  ssl_verify: true
+
+poll:
+  interval_seconds: ${REVIEW_POLL_INTERVAL_SECONDS:-120}
+  max_concurrent_tasks: 2
+
+selection:
+  projects: []              # empty = every open MR the reviewer can see; list projects to narrow it
+  required_labels: []
+  exclude_labels: ["skip-agent-review"]
+
+review:
+  pipeline_statuses: ["success"]
+  require_pipeline: true
+  skip_drafts: false        # the developer agent opens drafts; keep false to review them
+  skip_authors: []          # e.g. ["renovate-bot"]
+  approve_when_clean: true
+  unapprove_on_concerns: true
+  # Hand-off to humans after an approval. GitLab's own approval email isn't guaranteed to reach a
+  # specific person, so use one or both of these:
+  request_reviewers_on_approve: []   # e.g. ["alice"] -> added as MR reviewer ("review requested" email)
+  mention_on_approve: []             # e.g. ["@alice", "@platform/reviewers"] -> mention notification
+  inline_comments: true
+  max_comments: 15
+  max_inline_diff_chars: 60000
+  max_iterations: 30
+  allow_shell: false
+  max_attempts: 3
+  labels:
+    approved: agent-review::approved
+    concerns: agent-review::concerns
+
+llm:
+  base_url: ${LLM_BASE_URL:-http://litellm:4000/v1}
+  api_key: ${LLM_API_KEY:-sk-no-key}
+  model: ${REVIEW_LLM_MODEL:-coding-agent}
+  max_tokens: 8192
+  send_metadata: true
+
+runner:
+  max_runtime_minutes: 20
+  max_tool_output_chars: 20000
+
+tasking:
+  read_repo_instructions: true
+  repo_instruction_files: ["AGENTS.md", ".gitlab-agent/review.md"]
+
+logging:
+  level: INFO
+  format: text

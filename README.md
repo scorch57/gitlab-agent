@@ -1,0 +1,300 @@
+# gitlab-agent
+
+Autonomous agents for self-managed or SaaS GitLab. Each runs as a long-lived container
+under its own GitLab user and polls every *N* seconds. A deployment has one of two roles:
+
+* **developer** (default): works issues assigned to its user in a fresh clone and submits
+  the result **only** as a branch plus a merge request for human review. It never pushes to
+  an existing branch.
+* **reviewer**: does a cursory first-pass review of every open merge request it can see,
+  once per head commit, after that commit's pipeline succeeds. If it finds nothing to raise,
+  it **approves** and hands off to a human; otherwise it comments and doesn't approve. It is
+  read-only and can never push. See [Reviewer role](#reviewer-role).
+
+Models are reached through any OpenAI-compatible gateway. [LiteLLM](https://docs.litellm.ai/)
+is the reference setup and is bundled as an optional compose service.
+
+```
+            ┌──────────────── every poll.interval_seconds ────────────────┐
+            ▼                                                             │
+  list issues assigned to agent user ──► eligible? (labels, projects) ──► claim
+                                                                          │  label agent::in-progress
+                                                                          ▼
+   fresh clone ─► branch agent/<iid>-<slug> ─► tasking layers + setup ─► agent loop (LLM + tools)
+                                                                          │
+              ┌─────────────── finish ──────────────┬──── give_up ────────┤
+              ▼                                      ▼                     ▼ error / limits
+   verify cmds ─► revert forbidden paths      agent::needs-info       agent::failed
+   ─► commit ─► push branch ─► open MR        + questions comment     + error comment
+   ─► agent::review + link comment
+```
+
+## Quick start
+
+```bash
+cp .env.example .env            # GitLab URL + agent token, gateway URL/key/model
+docker compose --profile litellm up -d --build    # agent + bundled LiteLLM
+# or, with an existing gateway:
+docker compose up -d --build
+docker compose --profile reviewer up -d --build   # add the merge request reviewer
+docker compose exec agent gitlab-agent check      # verifies GitLab auth + gateway
+docker compose logs -f agent
+```
+
+Assign an issue to the agent's GitLab user. Within one poll interval it gets the
+`agent::in-progress` label, and when the work is done a draft MR appears that says
+`Closes <issue>`.
+
+## GitLab setup for the agent identity
+
+1. **Create a dedicated user** (for example `coding-agent`). Give it the **Developer** role on
+   the projects or groups it should work in. In `pull_request` mode it only needs Reporter on
+   upstream, plus somewhere to fork into.
+2. **Create a personal access token** for it with the scopes `api`, `read_repository` and
+   `write_repository`. Put it in `GITLAB_TOKEN`, or mount it as a file and set `GITLAB_TOKEN_FILE`.
+3. **Protect your branches.** Make sure `main`/`release/*` only allow merges by Maintainers.
+   This is the authoritative guardrail, because the agent's code-level guardrails can't
+   override server-side rules. For defence in depth you can also add a push rule restricting
+   the agent user to branch names matching `^agent/`.
+4. Labels (`agent::in-progress`, `agent::review`, `agent::failed`, `agent::needs-info`) are
+   created automatically the first time they're applied. On Premium/Ultimate the `::` makes
+   them mutually exclusive scoped labels.
+
+## Issue lifecycle
+
+| Label | Meaning | How a human moves it on |
+|---|---|---|
+| *(none)* | Eligible, if assigned and matching `selection` | – |
+| `agent::in-progress` | Claimed, being worked | – |
+| `agent::review` | MR opened, waiting for review | Review/merge the MR |
+| `agent::needs-info` | Agent gave up and posted questions, or made no changes | Answer, then remove the label to retry |
+| `agent::failed` | Error, iteration/time limit, or verification failed | Fix the cause, then remove the label to retry |
+
+Labels are the source of truth for task state. The only local state is a small claims file
+in the data volume: if the container is killed mid-task, it uses that file on the next start
+to release its own claims and retry them.
+
+## Submission modes (`submission.mode`)
+
+* **`merge_request`** (default): push `agent/<iid>-<slug>` to the upstream project and open
+  an MR there.
+* **`pull_request`**: fork-based, the GitHub-style "pull request" flow. The agent pushes to a
+  fork in its own namespace (or `submission.fork_namespace`), creating the fork if needed, then
+  opens an MR from the fork into upstream. Use this when the agent shouldn't have write
+  access to upstream at all.
+
+In both modes the MR is a draft by default, closes the issue, requests review from the issue
+author, and gets `submission.extra_labels`.
+
+## Tasking directory: prompts, instructions, scripts and tools
+
+Everything an operator uses to steer tasks lives in one mounted directory (`/tasking` in the
+container, `./tasking` in this repo), layered from general to specific:
+
+```
+tasking/
+  global/                                    every task
+  projects/<group>__<project>/               one project
+  labels/<label>/                            issues with that label
+  projects/<group>__<project>/issues/<iid>/  one specific issue
+     ├── prompt.md            appended to the system prompt
+     ├── instructions/*.md    appended in order
+     ├── scripts/*            each becomes a tool: script_<name>
+     ├── tools/*.py           Python tools via @gitlab_agent.sdk.tool
+     └── config.yaml          model, temperature, max_iterations, disabled_tools,
+                              env, setup (pre-run cmds), verify (must pass on finish)
+```
+
+See [`tasking/README.md`](tasking/README.md) for details and precedence rules. To preview what
+a given issue would get:
+
+```bash
+gitlab-agent show-tasking --project group/project --iid 12 --labels bug,backend --prompt
+```
+
+Target repositories can also carry `AGENTS.md` or `.gitlab-agent/instructions.md`. These are
+included as lower-priority "repository guidance".
+
+## Model gateway
+
+The agent speaks the OpenAI Chat Completions API with tool calling. Point it at the gateway:
+
+```yaml
+llm:
+  base_url: http://litellm:4000/v1   # LiteLLM proxy / vLLM / Ollama / OpenAI ...
+  api_key: ${LLM_API_KEY}            # LiteLLM master or virtual key
+  model: coding-agent                # a model alias defined in the gateway
+  send_metadata: true                # LiteLLM: tags spend/logs with agent + issue ref
+```
+
+`config/litellm.yaml` maps `coding-agent` to a real provider. A tasking layer can switch the
+model per project or label (`model: coding-agent-large` in its `config.yaml`). Turn
+`send_metadata` off for backends that reject unknown request fields.
+
+## Reviewer role
+
+A second deployment of the same image with `agent.role: reviewer`. Use `config/reviewer.yaml`
+and the `tasking-review/` directory; in compose, run `docker compose --profile reviewer up -d`.
+
+**What gets reviewed.** On each poll it lists every open MR visible to the reviewer user
+(`scope=all`), or only those in `selection.projects`. An MR is reviewed when all of these hold:
+
+* its head pipeline ran **for the current head commit** and has a status in
+  `review.pipeline_statuses` (default `success`). Running, failed, missing or stale pipelines
+  wait.
+* this agent hasn't already reviewed that head commit.
+* it isn't authored by the reviewer itself or by anyone in `review.skip_authors`, and it
+  passes the label filters (`selection.exclude_labels` defaults to `skip-agent-review`).
+  Drafts are included by default (`review.skip_drafts`) because the developer agent opens drafts.
+
+An MR that hasn't changed is never reviewed twice; a new push gets a fresh review once its
+pipeline is green. The record lives in GitLab: each review note carries a hidden
+`<!-- gitlab-agent-review sha=… -->` marker. Only markers in notes written by the reviewer
+user count, and a local cache avoids re-reading notes every poll. So a redeployed reviewer with
+empty storage won't re-review anything, and nobody can suppress a review by pasting a marker.
+
+**What it does.**
+1. Clones the target project read-only, fetches `refs/merge-requests/<iid>/head` (this works for
+   forks) and checks out the exact commit the pipeline passed.
+2. Gives the model read-only tools (`read_file`, `search`, `list_files`, `list_changed_files`,
+   `get_mr_diff`). There is no shell by default (`review.allow_shell`); the pipeline already ran the code.
+3. The model calls `submit_review(summary, comments[], general_concerns[])`.
+4. Line comments become inline diff discussions when the line is in the diff. Otherwise they're
+   listed in the summary note.
+5. **No comments and no general concerns → approve** (`review.approve_when_clean`). The approval
+   is pinned to the reviewed commit, so GitLab rejects it if the MR moved on mid-review. Then the
+   agent hands off to humans; see below.
+6. **Any concern → no approval.** It withdraws an approval it gave an earlier commit
+   (`review.unapprove_on_concerns`).
+7. Posts a summary note and sets `agent-review::approved` or `agent-review::concerns`.
+
+The approval rule is enforced in code, not left to the model's wording. A run that ends any
+other way (iteration limit, gateway error, the model never calling `submit_review`) never
+approves. It's retried on later polls up to `review.max_attempts` times per commit, after which
+the agent posts a "couldn't complete, needs a fully human review" note.
+
+**Handing off to a human after approval.** GitLab can send an email when an MR is approved,
+but which people receive it isn't documented clearly and depends on their notification
+settings. For a dependable hand-off, set one or both of these:
+
+* `review.request_reviewers_on_approve: ["alice"]` adds those users as MR reviewers. "Reviewers
+  changed" is a standard GitLab email notification. GitLab Free allows one reviewer per MR.
+* `review.mention_on_approve: ["@alice", "@group/reviewers"]` @mentions them in the approval note.
+
+**Set up the reviewer's GitLab user.** Use a separate user from the developer agent: GitLab
+doesn't let authors approve their own MRs, and the reviewer skips its own MRs anyway. It needs a
+token with `api` and `read_repository`, and membership that makes it an eligible approver under
+your approval rules. If you use required approval rules, decide whether the agent should count
+toward them or only add a non-required approval before a human's.
+
+**Cost.** Each poll makes one list call, plus one detail call per MR that isn't already known to
+be reviewed. Notes are read only once the pipeline is green. Narrow `selection.projects` on large
+instances, because `scope=all` includes every public and internal project the user can see.
+
+## Configuration
+
+`config/agent.yaml` is a fully commented example. Any value can use `${VAR}` or
+`${VAR:-default}`, and `VAR_FILE` works for secrets. Key settings:
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `poll.interval_seconds` | 300 | How often to check for work (per deployment) |
+| `poll.max_concurrent_tasks` | 1 | Issues worked in parallel |
+| `selection.projects` / `required_labels` / `exclude_labels` | – | Which assigned issues are eligible |
+| `submission.mode` | `merge_request` | `merge_request` or `pull_request` (fork) |
+| `submission.branch_prefix` | `agent/` | The only namespace the agent may push to |
+| `runner.max_iterations` / `max_runtime_minutes` | 60 / 45 | Per-task limits |
+| `runner.forbidden_paths` | `.gitlab-ci.yml`, CODEOWNERS… (example) | Changes here are discarded before commit |
+| `runner.denied_command_patterns` | push/remote/credential regexes | Shell commands the agent may not run |
+| `runner.passthrough_env` / `command_env` | – | Deliberately expose env vars to agent commands |
+
+To run **several deployments** (different agent users, intervals, projects or tasking
+directories), run more containers, each with its own `.env`/config. Use one container per
+agent identity, or partition them with `selection.projects`, so two loops never claim the
+same issue.
+
+## Guardrails and security model
+
+The model never gets a direct path to change a remote:
+
+* **No credentials in the sandbox.** Clones store remotes without credentials. Only the
+  orchestrator's own git calls get the token, through a `GIT_ASKPASS` helper. Commands the
+  model runs get an environment with tokens and keys scrubbed out.
+* **The orchestrator owns all pushes.** `run_command` refuses `git push`, remote changes and
+  credential config. The orchestrator pushes an explicit refspec,
+  `HEAD:refs/heads/agent/<iid>-<slug>`, to an explicit URL, after checking the branch prefix,
+  that HEAD is still on the agent branch, and that history descends from the base commit. A
+  `pre-push` hook adds a second line of defence.
+* **Protected paths.** `runner.forbidden_paths` changes are reverted and flagged in the MR, so
+  the agent can't, for example, edit CI to exfiltrate CI secrets.
+* **Prompt-injection hygiene.** Issue text, comments and repo files are framed as untrusted
+  data. Operator instructions outrank repository guidance, and repository scripts are never
+  auto-registered as tools.
+* **Human review.** Output is always a (draft) MR that a human merges.
+
+Limits to be aware of: commands the model runs execute as the same OS user as the agent
+process inside the container. A determined model could, in principle, find the token in
+process memory. Treat the agent user as you would a junior contributor: least-privilege
+project membership, protected branches, and a token you can revoke. If you need hard
+isolation, run tasks in a separate sandbox (gVisor, Kata, or a per-task container). The
+`ToolContext.run` method is the single place to add that.
+
+## CLI
+
+```
+gitlab-agent run                         # the polling loop (container default)
+gitlab-agent once                        # one poll, work eligible issues, exit (cron/CI style)
+gitlab-agent process <project> <iid> [--dry-run]   # work one issue (developer) or review one MR (reviewer) now;
+                                                   # dry-run = no labels/comments/push/approval
+gitlab-agent check [--skip-llm]          # validate config, dirs, GitLab auth, gateway
+gitlab-agent show-tasking --project p --iid n [--labels a,b] [--prompt] [--tasking-dir DIR]
+gitlab-agent healthcheck                 # used by Docker HEALTHCHECK (heartbeat freshness)
+```
+
+Each run's full transcript (messages, tool calls, results) is written as JSONL under
+`<state_dir>/runs/<project>/<iid>/` for audit.
+
+## Container notes
+
+* `BASE_IMAGE` is a build argument, so you can point it at an internal registry mirror.
+* The agent runs your projects' build and test tools, so add them with
+  `--build-arg EXTRA_APT_PACKAGES="nodejs npm golang"` or build `FROM gitlab-agent`.
+* Put internal or proxy CA certificates (`*.crt`) in `certs/` before building. git, pip,
+  python-gitlab and the gateway client all trust them.
+* Run with `--init` (`init: true` in compose) so processes started by agent commands are reaped.
+* `/var/lib/gitlab-agent` holds workspaces, transcripts and the heartbeat. Mount a volume.
+
+## Development
+
+```bash
+pip install -e ".[dev]"
+pytest                                   # unit + end-to-end tests (fake GitLab + fake gateway over HTTP)
+docker build -t gitlab-agent:test . && python3 scripts/container_e2e.py gitlab-agent:test
+```
+
+The end-to-end tests drive the real `python-gitlab` and `openai` clients against HTTP fakes,
+with real git pushes into local bare repositories. `scripts/container_e2e.py` runs the built
+image in loop mode twice. First the developer completes an assigned issue; then, once that MR's
+pipeline is marked green, a reviewer container with its own user and config approves it.
+
+### Layout
+
+```
+src/gitlab_agent/
+  cli.py            commands
+  config.py         YAML + env interpolation + validation
+  service.py        polling loop, eligibility, crash recovery, heartbeat
+  app.py            wires components for the configured role
+  sources.py        developer work source (assigned issues)
+  worker.py         one issue: claim → clone → agent → commit → push → MR → labels/comments
+  review/           reviewer role: source (ready MRs), worker (review → comments → approve),
+                    diff parser + inline positions, prompts, read-only tools
+  git_ops.py        workspace + push guardrails
+  llm.py            OpenAI-compatible gateway client
+  tasking.py        tasking-directory layer resolution
+  forge/            Forge interface + GitLab implementation (add others here)
+  agent/loop.py     role-agnostic tool-calling loop + developer role (verify-on-finish)
+  agent/prompts.py  system/task prompt assembly
+  agent/tools/      built-in tools, script/Python tool loaders
+  sdk.py            import surface for operator-written tools
+```

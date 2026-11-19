@@ -1,0 +1,298 @@
+"""The tool-calling agent loop.
+
+``AgentRunner.run_loop`` is the role-agnostic engine: it talks to the model gateway,
+executes tools and hands *control tools* (``finish``, ``give_up``, ``submit_review`` ...)
+to the calling role, which decides when the run is done. ``AgentRunner.run`` is the
+developer role built on top of it; the reviewer role lives in ``gitlab_agent.review``.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from ..config import RunnerSection
+from ..forge.base import Issue
+from ..llm import LLMClient, ToolCall
+from ..tasking import TaskingContext
+from .prompts import build_system_prompt, build_task_message
+from .tools import FINISH, GIVE_UP, Tool, ToolContext, ToolError, builtin_tools, tasking_tools
+from .tools.base import scrubbed_env, truncate
+
+log = logging.getLogger(__name__)
+
+COMPLETED = "completed"
+GAVE_UP = "gave_up"
+EXHAUSTED = "exhausted"
+VERIFY_FAILED = "verify_failed"
+ERROR = "error"
+DONE = "done"            # run_loop: a control tool ended the run
+TEXT_ONLY = "text_only"  # run_loop: the model kept answering in text without calling a control tool
+
+
+@dataclass
+class Control:
+    """What a control-tool handler returns: the tool message, and whether the run is over."""
+
+    output: str
+    done: bool
+
+
+@dataclass
+class LoopResult:
+    status: str
+    iterations: int = 0
+    usage: dict[str, int] = field(default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0})
+    detail: str = ""
+    last_text: str = ""
+
+
+@dataclass
+class AgentResult:
+    status: str
+    summary: str = ""
+    commit_message: str = ""
+    mr_title: str | None = None
+    questions: list[str] = field(default_factory=list)
+    iterations: int = 0
+    usage: dict[str, int] = field(default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0})
+    detail: str = ""
+
+
+class Transcript:
+    def __init__(self, path: Path | None):
+        self.path = path
+        if path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+
+    def write(self, kind: str, data: Any) -> None:
+        if not self.path:
+            return
+        with self.path.open("a") as fh:
+            fh.write(json.dumps({"ts": time.time(), "kind": kind, "data": data}, default=str) + "\n")
+
+
+def merge_tools(base: list[Tool], tasking: TaskingContext, control_names: set[str]) -> dict[str, Tool]:
+    """Built-in tools + tasking tools, minus disabled ones. Control tools can't be replaced or disabled."""
+    tools: dict[str, Tool] = {t.name: t for t in base}
+    for t in tasking_tools(tasking):
+        if t.name in control_names:
+            log.warning("Tool %s from %s cannot replace a control tool; skipped", t.name, t.source)
+            continue
+        tools[t.name] = t
+    for name in tasking.disabled_tools:
+        if name not in control_names:
+            tools.pop(name, None)
+    return tools
+
+
+class AgentRunner:
+    def __init__(self, llm: LLMClient, runner: RunnerSection, agent_name: str, instance_id: str = ""):
+        self.llm = llm
+        self.cfg = runner
+        self.agent_name = agent_name
+        self.instance_id = instance_id
+
+    # ------------------------------------------------------------------ helpers
+    def make_context(self, workspace: Path, item: Any, tasking: TaskingContext) -> ToolContext:
+        return ToolContext(
+            workspace=workspace,
+            issue=item,
+            env=scrubbed_env(self.cfg.passthrough_env, {**self.cfg.command_env, **tasking.env}),
+            command_timeout=self.cfg.command_timeout_seconds,
+            max_output_chars=self.cfg.max_tool_output_chars,
+        )
+
+    def _compact(self, messages: list[dict[str, Any]]) -> None:
+        total = sum(len(str(m.get("content") or "")) for m in messages)
+        if total <= self.cfg.max_context_chars:
+            return
+        # Elide the oldest tool outputs first, keeping the system prompt, task and recent turns intact.
+        for m in messages[2:-8]:
+            if m.get("role") == "tool" and not str(m.get("content", "")).startswith("[elided"):
+                total -= len(m["content"])
+                m["content"] = "[elided to save context; re-run the tool if you need this output again]"
+                total += len(m["content"])
+                if total <= self.cfg.max_context_chars:
+                    return
+
+    def _invoke(self, t: Tool, ctx: ToolContext, args: dict[str, Any]) -> str:
+        try:
+            out = t.handler(ctx, **args)
+            return truncate(str(out), self.cfg.max_tool_output_chars)
+        except ToolError as exc:
+            return f"Error: {exc}"
+        except TypeError as exc:
+            return f"Error: invalid arguments for {t.name}: {exc}"
+        except Exception as exc:  # tool bugs shouldn't kill the run
+            log.exception("Tool %s raised", t.name)
+            return f"Error: {type(exc).__name__}: {exc}"
+
+    # ------------------------------------------------------------------ engine
+    def run_loop(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: dict[str, Tool],
+        controls: dict[str, Callable[[ToolCall], Control]],
+        ctx: ToolContext,
+        transcript: Transcript,
+        max_iterations: int,
+        model: str | None = None,
+        temperature: float | None = None,
+        metadata: dict[str, Any] | None = None,
+        user: str | None = None,
+        nudge: str = "Continue using the tools, and call a completion tool when you are done.",
+        max_nudges: int = 2,
+    ) -> LoopResult:
+        schemas = [t.schema() for t in tools.values()]
+        for m in messages:
+            transcript.write("message", m)
+        result = LoopResult(status=EXHAUSTED)
+        deadline = time.monotonic() + self.cfg.max_runtime_minutes * 60
+        nudges = 0
+
+        for iteration in range(1, max_iterations + 1):
+            result.iterations = iteration
+            if time.monotonic() > deadline:
+                result.detail = f"Runtime limit of {self.cfg.max_runtime_minutes} minutes reached"
+                break
+            self._compact(messages)
+            try:
+                turn = self.llm.chat(messages, schemas, model=model, temperature=temperature,
+                                     metadata=metadata, user=user)
+            except Exception as exc:
+                log.exception("Model gateway call failed")
+                result.status, result.detail = ERROR, f"Model gateway error: {type(exc).__name__}: {exc}"
+                transcript.write("error", result.detail)
+                return result
+            for k, v in turn.usage.items():
+                result.usage[k] = result.usage.get(k, 0) + v
+            messages.append(turn.as_message())
+            transcript.write("message", turn.as_message())
+
+            if not turn.tool_calls:
+                nudges += 1
+                result.last_text = (turn.content or "").strip()
+                if nudges > max_nudges:
+                    result.status = TEXT_ONLY
+                    break
+                messages.append({"role": "user", "content": nudge})
+                continue
+            nudges = 0
+
+            done = False
+            for call in turn.tool_calls:
+                if done:
+                    output = "Skipped: the run is already complete."
+                elif call.parse_error:
+                    output = f"Error: {call.parse_error}. Raw arguments: {call.raw_arguments[:500]}"
+                elif call.name in controls:
+                    try:
+                        ctl = controls[call.name](call)
+                    except Exception as exc:
+                        log.exception("Control tool %s raised", call.name)
+                        ctl = Control(f"Error: {type(exc).__name__}: {exc}", False)
+                    output, done = ctl.output, ctl.done
+                elif call.name not in tools:
+                    output = f"Error: unknown tool {call.name!r}. Available: {', '.join(tools)}"
+                else:
+                    output = self._invoke(tools[call.name], ctx, call.arguments)
+                tool_msg = {"role": "tool", "tool_call_id": call.id, "content": output}
+                messages.append(tool_msg)
+                transcript.write("message", {**tool_msg, "name": call.name})
+            if done:
+                result.status = DONE
+                break
+        else:
+            result.detail = f"Iteration limit of {max_iterations} reached"
+        transcript.write("loop_result", result.__dict__)
+        return result
+
+    # ------------------------------------------------------------------ developer role
+    def _run_verify(self, ctx: ToolContext, commands: list[str]) -> tuple[bool, str]:
+        reports = []
+        for cmd in commands:
+            res = ctx.run(cmd)
+            reports.append(f"$ {cmd}\n{res.render()}")
+            if res.exit_code != 0:
+                return False, "\n\n".join(reports)
+        return True, "\n\n".join(reports)
+
+    def run(
+        self,
+        *,
+        issue: Issue,
+        workspace: Path,
+        branch: str,
+        target_branch: str,
+        request_kind: str,
+        tasking: TaskingContext,
+        transcript_path: Path | None = None,
+        has_changes: Callable[[], bool] | None = None,
+    ) -> AgentResult:
+        transcript = Transcript(transcript_path)
+        tools = merge_tools(builtin_tools(self.cfg.allow_shell, self.cfg.denied_command_patterns), tasking,
+                            {FINISH, GIVE_UP})
+        ctx = self.make_context(workspace, issue, tasking)
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": build_system_prompt(
+                agent_name=self.agent_name, issue=issue, branch=branch, target_branch=target_branch,
+                request_kind=request_kind, tasking=tasking)},
+            {"role": "user", "content": build_task_message(issue, tasking, list(tools))},
+        ]
+        transcript.write("start", {"role": "developer", "item": issue.ref, "tools": list(tools),
+                                   "tasking": tasking.describe()})
+
+        result = AgentResult(status=EXHAUSTED)
+        verify_left = [tasking.max_verify_attempts]
+
+        def on_give_up(call: ToolCall) -> Control:
+            result.status = GAVE_UP
+            result.detail = str(call.arguments.get("reason", "")).strip()
+            result.questions = [str(q) for q in call.arguments.get("questions") or []]
+            return Control("Acknowledged.", True)
+
+        def on_finish(call: ToolCall) -> Control:
+            ok, report = True, ""
+            if tasking.verify:
+                ok, report = self._run_verify(ctx, tasking.verify)
+                transcript.write("verify", {"ok": ok, "report": report})
+            if ok:
+                result.status = COMPLETED
+                result.summary = str(call.arguments.get("summary", "")).strip()
+                result.commit_message = str(call.arguments.get("commit_message", "")).strip()
+                result.mr_title = call.arguments.get("mr_title") or None
+                return Control("Accepted. The orchestrator will commit and open the request.", True)
+            if verify_left[0] > 0:
+                verify_left[0] -= 1
+                return Control("Verification failed, so the task is not finished. Fix the problems and call "
+                               f"`finish` again.\n\n{truncate(report, self.cfg.max_tool_output_chars)}", False)
+            result.status, result.detail = VERIFY_FAILED, report
+            return Control("Verification failed and no attempts remain.", True)
+
+        loop = self.run_loop(
+            messages=messages, tools=tools, controls={FINISH: on_finish, GIVE_UP: on_give_up}, ctx=ctx,
+            transcript=transcript, max_iterations=tasking.max_iterations or self.cfg.max_iterations,
+            model=tasking.model, temperature=tasking.temperature,
+            metadata={"agent": self.agent_name, "role": "developer", "instance": self.instance_id,
+                      "issue": issue.ref, "tags": [self.agent_name, issue.project_path]},
+            user=f"{self.agent_name}:{issue.ref}",
+            nudge="Continue working using the tools. When the work is complete call `finish`; "
+                  "if you cannot complete it call `give_up`.",
+        )
+        result.iterations, result.usage = loop.iterations, loop.usage
+        if loop.status in (EXHAUSTED, ERROR):
+            result.status, result.detail = loop.status, loop.detail
+        elif loop.status == TEXT_ONLY:
+            changed = bool(has_changes and has_changes())
+            result.status = COMPLETED if changed else GAVE_UP
+            result.summary = result.detail = loop.last_text
+            if changed:
+                result.commit_message = f"Resolve {issue.ref}: {issue.title}"
+        transcript.write("result", result.__dict__)
+        return result
