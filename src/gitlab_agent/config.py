@@ -157,6 +157,17 @@ class RunnerSection(BaseModel):
     max_tool_output_chars: int = 20000
     # When the conversation grows past this many characters, older tool outputs are elided.
     max_context_chars: int = 400_000
+    # Tell the model how much budget is left when it has used these fractions of max_iterations.
+    budget_warning_fractions: list[float] = Field(default_factory=lambda: [0.75, 0.9])
+    # The same tool call with the same result this many times -> warn the model; at the stop
+    # threshold the round ends as "stuck" (with a hand-off note) instead of burning the budget.
+    repeat_warning_threshold: int = 3
+    repeat_stop_threshold: int = 5
+    # Warn when this many tool calls in a row returned errors.
+    consecutive_error_warning: int = 6
+    # When a round runs out of budget or gets stuck, ask the model for a short hand-off note
+    # (what it found, what's left). It's posted for humans and given to the next attempt.
+    handoff_on_exhaustion: bool = True
     allow_shell: bool = True
     # Regexes; a run_command matching any of these is refused. The orchestrator owns all pushes.
     denied_command_patterns: list[str] = Field(
@@ -213,6 +224,9 @@ class FollowUpSection(BaseModel):
     resolve_addressed_threads: bool = True
     ignore_comment_authors: list[str] = Field(default_factory=list)  # e.g. bots whose comments need no action
     max_attempts: int = 3                # per MR head commit, when a round errors or hits limits
+    # When a round runs out of budget but its changes make more verify commands pass than before,
+    # push them as a work-in-progress commit so the next round starts from the improved state.
+    push_partial_progress: bool = True
 
 
 class ReviewLabels(BaseModel):

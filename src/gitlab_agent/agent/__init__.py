@@ -4,6 +4,7 @@ from .loop import (
     ERROR,
     EXHAUSTED,
     GAVE_UP,
+    STUCK,
     TEXT_ONLY,
     VERIFY_FAILED,
     AgentResult,
@@ -16,5 +17,5 @@ from .loop import (
 
 __all__ = [
     "AgentRunner", "AgentResult", "Control", "LoopResult", "Transcript", "merge_tools",
-    "COMPLETED", "GAVE_UP", "EXHAUSTED", "VERIFY_FAILED", "ERROR", "DONE", "TEXT_ONLY",
+    "COMPLETED", "GAVE_UP", "EXHAUSTED", "VERIFY_FAILED", "ERROR", "DONE", "TEXT_ONLY", "STUCK",
 ]

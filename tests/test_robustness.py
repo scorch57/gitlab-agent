@@ -1,0 +1,167 @@
+"""Guard rails that came out of real runs: loops, skipped verification, cut-off output, lost progress."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from gitlab_agent.agent.tools.builtin import _not_found_hint, condense_output
+
+from .fakes import git
+from .test_followup import BRANCH, BUGGY, agent_mr, head
+
+HANDOFF = "Found: add() subtracts. Changed: nothing useful. Next: replace `a - b` with `a + b` in calc.py."
+
+
+def tasking_verify(tmp_path: Path, *commands: str) -> None:
+    layer = tmp_path / "tasking" / "projects" / "group__demo"
+    layer.mkdir(parents=True, exist_ok=True)
+    (layer / "config.yaml").write_text("verify:\n" + "".join(f"  - {c!r}\n" for c in commands))
+
+
+def steers(llm, needle: str) -> int:
+    return sum(1 for m in llm.requests[-1]["messages"] if m["role"] == "user" and needle in (m["content"] or ""))
+
+
+# ----------------------------------------------------------------------------- the MR !2 edit loop
+def test_repeated_identical_failing_edit_is_warned_then_stopped_with_handoff(build, gitlab, tmp_path):
+    agent_mr(gitlab, tmp_path)
+    bad_edit = ("edit_file", {"path": "calc.py", "old_string": "use zeroize::Zeroize;", "new_string": ""})
+    script = [[("read_file", {"path": "calc.py"})]] + [[bad_edit]] * 5 + [HANDOFF]
+    script += [[("finish", {"summary": "done", "pipeline_assessment": "not_applicable"})]]
+    service, *_, llm = build(script)
+
+    (outcome,) = service.run_once()
+    assert outcome.status == "retry" and "Stuck" in outcome.detail
+    assert len(llm.requests) == 7                       # 6 working turns + 1 hand-off; no 60-turn burn
+    msgs = llm.requests[5]["messages"]
+    assert any(m["role"] == "user" and "identical `edit_file` call 3 times" in m["content"] for m in msgs)
+    assert any("nothing similar was found" in (m.get("content") or "") for m in msgs if m["role"] == "tool")
+    assert llm.requests[6]["tool_choice"] == "none"     # hand-off call can't run tools
+
+    (outcome,) = service.run_once()                     # next attempt starts from the notes
+    assert "Notes from the previous attempt" in llm.requests[7]["messages"][1]["content"]
+    assert HANDOFF in llm.requests[7]["messages"][1]["content"]
+
+
+def test_edit_hints_say_when_change_is_done_or_show_closest_lines():
+    src = 'fn a() {\n    .field("bytes", &["REDACTED; {}", self.len()])\n}\n'
+    assert "already in the file (line 2)" in _not_found_hint(src, '.field("x")', '.field("bytes", &["REDACTED; {}", self.len()])')
+    hint = _not_found_hint(src, '.field("bytes", &["REDACTED; {}"])', "x")
+    assert "closest match (lines 2-2)" in hint and 'self.len()' in hint
+
+
+def test_run_checks_condenses_build_noise():
+    out = condense_output("   Compiling a v1\n    Checking b v2\nerror[E0308]: mismatched types\n  --> src/x.rs:3:5")
+    assert out.startswith("error[E0308]") and "Compiling" not in out
+
+
+# ----------------------------------------------------------------------------- the issue #2 verify gap
+def test_stopping_without_finish_still_requires_verification(build, gitlab, tmp_path):
+    tasking_verify(tmp_path, "python3 -m py_compile calc.py")
+    gitlab.add_issue(1, 1, "Add calc")
+    script = [[("write_file", {"path": "calc.py", "content": "def add(a, b):\n    return format!(?:{?})\n"})],
+              "", "", ""]                               # the model goes silent instead of calling finish
+    service, *_, llm = build(script)
+    (outcome,) = service.run_once()
+    assert outcome.status == "failed"
+    assert not gitlab.mrs                               # no merge request for code that doesn't compile
+    assert "agent::failed" in gitlab.issues[(1, 1)]["labels"]
+    assert "stopped without calling `finish`" in gitlab.comments(1, 1)[-1]
+
+
+def test_stopping_without_finish_with_passing_checks_still_opens_mr(build, gitlab, tmp_path):
+    tasking_verify(tmp_path, "python3 -m py_compile calc.py")
+    gitlab.add_issue(1, 1, "Add calc")
+    service, *_ = build([[("write_file", {"path": "calc.py", "content": "def add(a, b):\n    return a + b\n"})],
+                         "", "", ""])
+    (outcome,) = service.run_once()
+    assert outcome.status == "mr_opened"
+
+
+# ----------------------------------------------------------------------------- cut-off and text tool calls
+def test_cut_off_and_text_tool_calls_are_explained_to_the_model(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Add calc")
+    service, *_, llm = build([
+        {"content": '{"name": "write_file", "arguments": {"path": "calc.py", "content": "def', "finish_reason": "length"},
+        '{"name": "write_file", "arguments": {"path": "calc.py", "content": "x = 1"}}',
+        [("write_file", {"path": "calc.py", "content": "x = 1\n"})],
+        [("finish", {"summary": "done", "commit_message": "feat: calc"})],
+    ])
+    (outcome,) = service.run_once()
+    assert outcome.status == "mr_opened"
+    user_msgs = [m["content"] for m in llm.requests[-1]["messages"] if m["role"] == "user"]
+    assert any("was cut off because it was too long" in m for m in user_msgs)
+    assert any("wrote a tool call as plain text" in m for m in user_msgs)
+
+
+def test_empty_list_arguments_are_accepted(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Add calc")
+    service, *_, llm = build([[("list_files", [])],
+                              [("write_file", {"path": "calc.py", "content": "x = 1\n"})],
+                              [("finish", {"summary": "done", "commit_message": "feat: calc"})]])
+    service.run_once()
+    tool_out = [m["content"] for m in llm.requests[1]["messages"] if m["role"] == "tool"][0]
+    assert not tool_out.startswith("Error")
+
+
+# ----------------------------------------------------------------------------- budget awareness
+def test_budget_warnings_are_given(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Add calc")
+    service, *_, llm = build([[("list_files", {"max_depth": i})] for i in range(1, 5)] + [HANDOFF],
+                             runner__max_iterations=4)
+    (outcome,) = service.run_once()
+    assert outcome.status == "failed"                     # ran out of budget
+    before = "\n".join(m["content"] for m in llm.requests[2]["messages"] if m["role"] == "user")
+    after = "\n".join(m["content"] for m in llm.requests[3]["messages"] if m["role"] == "user")
+    assert "Budget check" not in before
+    assert "you have used 3 of 4 steps; 1 left" in after  # warned at 75% (and 90%) of the budget
+
+
+# ----------------------------------------------------------------------------- keeping progress
+def test_out_of_budget_progress_is_pushed_as_wip(build, gitlab, tmp_path):
+    tasking_verify(tmp_path, "grep -q 'a + b' calc.py", "grep -q 'def sub' calc.py")
+    mr = agent_mr(gitlab, tmp_path)
+    before = mr["sha"]
+    service, *_, llm = build([
+        [("edit_file", {"path": "calc.py", "old_string": "a - b", "new_string": "a + b"})],
+        [("list_files", {"max_depth": 1})], [("list_files", {"max_depth": 2})],
+        HANDOFF,
+    ], runner__max_iterations=3)
+    (outcome,) = service.run_once()
+    assert outcome.status == "partial"
+    new = head(gitlab)
+    assert new != before and "a + b" in git("show", f"{BRANCH}:calc.py", cwd=gitlab.projects[1]["http_url_to_repo"])
+    assert "WIP: partial progress" in git("log", "-1", "--format=%s", new, cwd=gitlab.projects[1]["http_url_to_repo"])
+    note = mr["notes"][-1]["body"]
+    assert "partial progress" in note and HANDOFF in note
+    assert any(t["function"]["name"] == "run_checks" for t in llm.requests[0]["tools"])
+
+
+def test_out_of_budget_without_progress_pushes_nothing_and_reports_after_max_attempts(build, gitlab, tmp_path):
+    tasking_verify(tmp_path, "grep -q 'a + b' calc.py")
+    mr = agent_mr(gitlab, tmp_path)
+    before = head(gitlab)
+    script = []
+    for _ in range(2):
+        script += [[("list_files", {"max_depth": 1})], [("list_files", {"max_depth": 2})], HANDOFF]
+    service, *_ = build(script, runner__max_iterations=2, followup__max_attempts=2)
+    assert [o.status for o in service.run_once()] == ["retry"]
+    assert mr["notes"] == [] and head(gitlab) == before
+    assert [o.status for o in service.run_once()] == ["failed"]
+    assert "couldn't complete" in mr["notes"][-1]["body"] and HANDOFF in mr["notes"][-1]["body"]
+    assert head(gitlab) == before
+
+
+def test_exhausted_issue_run_posts_notes_and_next_attempt_uses_them(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Add calc")
+    service, *_, llm = build([
+        [("list_files", {"max_depth": 1})], [("list_files", {"max_depth": 2})], HANDOFF,
+        [("write_file", {"path": "calc.py", "content": "x = 1\n"})],
+        [("finish", {"summary": "done", "commit_message": "feat: calc"})],
+    ], runner__max_iterations=2)
+    (outcome,) = service.run_once()
+    assert outcome.status == "failed" and "Where I got to" in gitlab.comments(1, 1)[-1]
+    assert HANDOFF in gitlab.comments(1, 1)[-1]
+    gitlab.issues[(1, 1)]["labels"].remove("agent::failed")     # a human asks for a retry
+    (outcome,) = service.run_once()
+    assert HANDOFF in llm.requests[3]["messages"][1]["content"]

@@ -86,6 +86,26 @@ class StateStore:
             self._save_review_state(data)
             return data["attempts"][key]
 
+    # ---------------------------------------------------------------- hand-off notes
+    def _handoff_path(self, key: str) -> Path:
+        safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in key)
+        return self.dir / "handoffs" / f"{safe}.md"
+
+    def save_handoff(self, key: str, text: str) -> None:
+        if text:
+            path = self._handoff_path(key)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def load_handoff(self, key: str) -> str | None:
+        try:
+            return self._handoff_path(key).read_text() or None
+        except OSError:
+            return None
+
+    def clear_handoff(self, key: str) -> None:
+        self._handoff_path(key).unlink(missing_ok=True)
+
     def transcript_path(self, issue: Any) -> Path:
         stamp = time.strftime("%Y%m%dT%H%M%S")
         kind = getattr(issue, "TASKING_DIR", "issues")

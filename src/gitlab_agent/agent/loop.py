@@ -20,7 +20,7 @@ from ..forge.base import Issue
 from ..llm import LLMClient, ToolCall
 from ..tasking import TaskingContext
 from .prompts import build_system_prompt, build_task_message
-from .tools import FINISH, GIVE_UP, Tool, ToolContext, ToolError, builtin_tools, tasking_tools
+from .tools import FINISH, GIVE_UP, Tool, ToolContext, ToolError, builtin_tools, make_run_checks, tasking_tools
 from .tools.base import scrubbed_env, truncate
 
 log = logging.getLogger(__name__)
@@ -32,6 +32,22 @@ VERIFY_FAILED = "verify_failed"
 ERROR = "error"
 DONE = "done"            # run_loop: a control tool ended the run
 TEXT_ONLY = "text_only"  # run_loop: the model kept answering in text without calling a control tool
+STUCK = "stuck"          # run_loop: the model kept repeating the same tool call with the same result
+
+HANDOFF_PROMPT = (
+    "You've run out of budget for this round, so stop working now and do not call any tools. Write a short "
+    "hand-off note (at most 200 words) for whoever continues: what you found, what you changed, what is still "
+    "failing (quote the key error), and the exact next steps. Plain text only."
+)
+TRUNCATED_NUDGE = (
+    "Your last response was cut off because it was too long, so it was lost. Don't write a whole large file in "
+    "one call: create it in small parts (write a short skeleton, then add to it with edit_file), and keep each "
+    "tool call's arguments short."
+)
+TEXT_TOOL_CALL_NUDGE = (
+    "You wrote a tool call as plain text, so nothing ran. Call tools through the tool-calling interface instead "
+    "of typing JSON. If the call was very long, split the work into several smaller calls."
+)
 
 
 @dataclass
@@ -49,6 +65,10 @@ class LoopResult:
     usage: dict[str, int] = field(default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0})
     detail: str = ""
     last_text: str = ""
+    messages: list[dict[str, Any]] = field(default_factory=list, repr=False)  # the conversation, for hand-off
+
+    def record(self) -> dict[str, Any]:
+        return {k: v for k, v in self.__dict__.items() if k != "messages"}
 
 
 @dataclass
@@ -61,6 +81,7 @@ class AgentResult:
     iterations: int = 0
     usage: dict[str, int] = field(default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0})
     detail: str = ""
+    handoff: str = ""  # model-written progress note when the run ran out of budget or got stuck
 
 
 class Transcript:
@@ -133,6 +154,11 @@ class AgentRunner:
             return f"Error: {type(exc).__name__}: {exc}"
 
     # ------------------------------------------------------------------ engine
+    @staticmethod
+    def _looks_like_text_tool_call(text: str) -> bool:
+        t = text.strip().lstrip("`").removeprefix("json").strip()
+        return t.startswith("{") and '"name"' in t[:200] and ('"arguments"' in t or '"parameters"' in t)
+
     def run_loop(
         self,
         *,
@@ -152,9 +178,19 @@ class AgentRunner:
         schemas = [t.schema() for t in tools.values()]
         for m in messages:
             transcript.write("message", m)
-        result = LoopResult(status=EXHAUSTED)
+        result = LoopResult(status=EXHAUSTED, messages=messages)
         deadline = time.monotonic() + self.cfg.max_runtime_minutes * 60
         nudges = 0
+        warn_at = sorted({max(1, int(max_iterations * f)) for f in self.cfg.budget_warning_fractions
+                          if 0 < f < 1})
+        seen: dict[tuple[str, str, str], int] = {}  # (tool, args, output) -> times seen
+        warned_repeats: set[tuple[str, str, str]] = set()
+        error_streak = 0
+
+        def steer(text: str, kind: str) -> None:
+            msg = {"role": "user", "content": text}
+            messages.append(msg)
+            transcript.write("steer", {"kind": kind, "content": text})
 
         for iteration in range(1, max_iterations + 1):
             result.iterations = iteration
@@ -173,19 +209,24 @@ class AgentRunner:
             for k, v in turn.usage.items():
                 result.usage[k] = result.usage.get(k, 0) + v
             messages.append(turn.as_message())
-            transcript.write("message", turn.as_message())
+            transcript.write("message", {**turn.as_message(), "finish_reason": turn.finish_reason})
 
             if not turn.tool_calls:
+                text = (turn.content or "").strip()
+                if turn.finish_reason == "length":
+                    steer(TRUNCATED_NUDGE, "truncated")   # not the model's choice to stop; don't count it
+                    continue
                 nudges += 1
-                result.last_text = (turn.content or "").strip()
+                result.last_text = text
                 if nudges > max_nudges:
                     result.status = TEXT_ONLY
                     break
-                messages.append({"role": "user", "content": nudge})
+                steer(TEXT_TOOL_CALL_NUDGE if self._looks_like_text_tool_call(text) else nudge, "nudge")
                 continue
             nudges = 0
 
             done = False
+            repeat_hits: list[tuple[str, int]] = []
             for call in turn.tool_calls:
                 if done:
                     output = "Skipped: the run is already complete."
@@ -205,13 +246,57 @@ class AgentRunner:
                 tool_msg = {"role": "tool", "tool_call_id": call.id, "content": output}
                 messages.append(tool_msg)
                 transcript.write("message", {**tool_msg, "name": call.name})
+                if call.name not in controls:
+                    key = (call.name, call.raw_arguments.strip(), output[:2000])
+                    seen[key] = seen.get(key, 0) + 1
+                    if seen[key] >= self.cfg.repeat_warning_threshold:
+                        repeat_hits.append((call.name, seen[key]))
+                    error_streak = error_streak + 1 if output.startswith("Error") else 0
             if done:
                 result.status = DONE
                 break
+
+            # ---- guard rails between turns
+            worst = max(repeat_hits, key=lambda h: h[1], default=None)
+            if worst and worst[1] >= self.cfg.repeat_stop_threshold:
+                result.status = STUCK
+                result.detail = (f"Stuck: repeated the same `{worst[0]}` call {worst[1]} times with the same result")
+                break
+            if worst:
+                key_marker = next(k for k, v in seen.items() if k[0] == worst[0] and v == worst[1])
+                if key_marker not in warned_repeats:
+                    warned_repeats.add(key_marker)
+                    steer(f"You have made the identical `{worst[0]}` call {worst[1]} times and got the same result "
+                          "each time, so repeating it won't help. If an edit can't find its text, the change may "
+                          "already be done or the file differs from what you think: re-read the relevant lines, "
+                          "run the checks, and try a different approach. Otherwise finish or give up.", "repeat")
+            elif error_streak >= self.cfg.consecutive_error_warning:
+                steer(f"Your last {error_streak} tool calls all failed. Stop and re-read the errors carefully. "
+                      "Re-read the files you're editing and run the checks before trying again.", "errors")
+                error_streak = 0
+            if iteration in warn_at:
+                left = max_iterations - iteration
+                steer(f"Budget check: you have used {iteration} of {max_iterations} steps; {left} left. "
+                      "Prioritise getting the checks to pass. If you can't finish in time, call the completion "
+                      "tool with what works, or give up with a clear explanation of what's blocking you.", "budget")
         else:
             result.detail = f"Iteration limit of {max_iterations} reached"
-        transcript.write("loop_result", result.__dict__)
+        transcript.write("loop_result", result.record())
         return result
+
+    def handoff_note(self, result: LoopResult, *, model: str | None, metadata: dict[str, Any] | None,
+                     tools: dict[str, Tool]) -> str:
+        """One extra, tool-less model call that summarises progress for the next attempt or a human."""
+        if not self.cfg.handoff_on_exhaustion or not result.messages:
+            return ""
+        messages = [*result.messages, {"role": "user", "content": HANDOFF_PROMPT}]
+        try:
+            turn = self.llm.chat(messages, [t.schema() for t in tools.values()], model=model,
+                                 metadata=metadata, tool_choice="none")
+        except Exception:
+            log.exception("Hand-off summary call failed")
+            return ""
+        return truncate((turn.content or "").strip(), 3000)
 
     # ------------------------------------------------------------------ developer role
     def run_verify(self, ctx: ToolContext, commands: list[str]) -> tuple[bool, str]:
@@ -234,16 +319,23 @@ class AgentRunner:
         tasking: TaskingContext,
         transcript_path: Path | None = None,
         has_changes: Callable[[], bool] | None = None,
+        previous_handoff: str | None = None,
     ) -> AgentResult:
         transcript = Transcript(transcript_path)
-        tools = merge_tools(builtin_tools(self.cfg.allow_shell, self.cfg.denied_command_patterns), tasking,
-                            {FINISH, GIVE_UP})
+        base = builtin_tools(self.cfg.allow_shell, self.cfg.denied_command_patterns)
+        if tasking.verify:
+            base.append(make_run_checks(tasking.verify))
+        tools = merge_tools(base, tasking, {FINISH, GIVE_UP})
         ctx = self.make_context(workspace, issue, tasking)
+        task = build_task_message(issue, tasking, list(tools))
+        if previous_handoff:
+            task += ("\n\n## Notes from the previous attempt (it ran out of budget)\n"
+                     f"{previous_handoff}\n\nThe repository is fresh; earlier changes were not kept.")
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": build_system_prompt(
                 agent_name=self.agent_name, issue=issue, branch=branch, target_branch=target_branch,
                 request_kind=request_kind, tasking=tasking)},
-            {"role": "user", "content": build_task_message(issue, tasking, list(tools))},
+            {"role": "user", "content": task},
         ]
         transcript.write("start", {"role": "developer", "item": issue.ref, "tools": list(tools),
                                    "tasking": tasking.describe()})
@@ -286,13 +378,27 @@ class AgentRunner:
                   "if you cannot complete it call `give_up`.",
         )
         result.iterations, result.usage = loop.iterations, loop.usage
-        if loop.status in (EXHAUSTED, ERROR):
+        metadata = {"agent": self.agent_name, "role": "developer", "instance": self.instance_id, "issue": issue.ref}
+        if loop.status in (EXHAUSTED, STUCK):
+            result.status, result.detail = EXHAUSTED, loop.detail
+            result.handoff = self.handoff_note(loop, model=tasking.model, metadata=metadata, tools=tools)
+        elif loop.status == ERROR:
             result.status, result.detail = loop.status, loop.detail
         elif loop.status == TEXT_ONLY:
             changed = bool(has_changes and has_changes())
-            result.status = COMPLETED if changed else GAVE_UP
             result.summary = result.detail = loop.last_text
-            if changed:
-                result.commit_message = f"Resolve {issue.ref}: {issue.title}"
+            if not changed:
+                result.status = GAVE_UP
+            else:
+                # The model stopped without calling `finish`: its changes still have to pass verification.
+                ok, report = self.run_verify(ctx, tasking.verify) if tasking.verify else (True, "")
+                transcript.write("verify", {"ok": ok, "report": report, "implicit_finish": True})
+                if ok:
+                    result.status = COMPLETED
+                    result.commit_message = f"Resolve {issue.ref}: {issue.title}"
+                else:
+                    result.status = VERIFY_FAILED
+                    result.detail = ("The model stopped without calling `finish`, and its changes fail "
+                                     f"verification:\n{report}")
         transcript.write("result", result.__dict__)
         return result

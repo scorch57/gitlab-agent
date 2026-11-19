@@ -451,7 +451,10 @@ class FakeLLM(_Server):
         step: Any = self.script.pop(0) if self.script else "I'm done."
         if callable(step):
             step = step(req)
-        if isinstance(step, str):
+        if isinstance(step, dict):  # {"content": ..., "finish_reason": ...} for raw responses (e.g. cut off)
+            message = {"role": "assistant", "content": step.get("content")}
+            finish = step.get("finish_reason", "stop")
+        elif isinstance(step, str):
             message = {"role": "assistant", "content": step}
             finish = "stop"
         else:

@@ -128,6 +128,32 @@ feature off with `followup.enabled: false`.
     - cargo test --all-features
   ```
 
+## When a run struggles
+
+Weaker or misconfigured models fail in recognisable ways, so the loop watches for them:
+
+| Symptom | What happens |
+|---|---|
+| The same tool call returns the same result `runner.repeat_warning_threshold` (3) times | The model is told to stop repeating it and to re-read and re-check. At `runner.repeat_stop_threshold` (5) the round ends as **stuck** instead of using up the budget |
+| `runner.consecutive_error_warning` (6) tool errors in a row | The model is told to stop and re-read the errors |
+| Budget running low (75% and 90% of `max_iterations` by default) | The model is told how many steps are left and to finish with what works, or explain what's blocking it |
+| A response cut off at the output-token limit, or a tool call written as plain text | The model is told what happened and to write large files in smaller pieces |
+| `edit_file` can't find its text | The error says if the change is already in the file, or shows the closest matching lines to copy from |
+| The model stops without calling `finish` | Its changes **must still pass** the tasking `verify` commands, or no merge request is opened |
+
+With `verify` commands configured, the agent also gets a **`run_checks`** tool that runs them and returns a
+short pass/fail report with the first errors, with build noise removed.
+
+**When a round runs out of budget or gets stuck**, the agent writes a short hand-off note (what it found,
+what it changed, what's still failing, next steps). The note is posted for humans and given to the next
+attempt, so retries don't start from zero (`runner.handoff_on_exhaustion`). For follow-ups on a merge
+request, if the round's changes make more verify commands pass than at the start, they're pushed as a
+`WIP:` commit so the next round continues from the better state (`followup.push_partial_progress`). The
+consecutive-failed-pipelines limit still bounds how often that can happen.
+
+Every run's transcript (including these steering messages and each response's `finish_reason`) is in
+`<state_dir>/runs/`. Copy it out with `docker compose cp <service>:/var/lib/gitlab-agent/state/runs ./runs`.
+
 ## Submission modes (`submission.mode`)
 
 * **`merge_request`** (default): push `agent/<iid>-<slug>` to the upstream project and open

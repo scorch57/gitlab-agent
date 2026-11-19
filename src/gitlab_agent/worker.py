@@ -174,7 +174,10 @@ class IssueWorker:
             request_kind=self.request_kind, tasking=tasking,
             transcript_path=self.state.transcript_path(issue),
             has_changes=lambda: bool(gw.changed_files()),
+            previous_handoff=self.state.load_handoff(issue.ref),
         )
+        if result.handoff and not dry_run:
+            self.state.save_handoff(issue.ref, result.handoff)
 
         if result.status == GAVE_UP:
             questions = "\n".join(f"- {q}" for q in result.questions)
@@ -188,8 +191,11 @@ class IssueWorker:
             return Outcome(NEEDS_INFO, issue.ref, detail=result.detail, agent=result), gw, result
 
         if result.status != COMPLETED:
-            body = (f"⚠️ I couldn't finish this task (`{result.status}`).\n\n```\n{result.detail[-3000:]}\n```\n\n"
-                    f"Remove the `{L.failed}` label to have me retry.\n\n{self._footer(result)}")
+            body = f"⚠️ I couldn't finish this task (`{result.status}`).\n\n```\n{result.detail[-3000:]}\n```\n\n"
+            if result.handoff:
+                body += f"**Where I got to:**\n\n{result.handoff}\n\n"
+            body += (f"Remove the `{L.failed}` label to have me retry; I'll start from these notes.\n\n"
+                     f"{self._footer(result)}")
             self._labels(issue, add=[L.failed], remove=[L.in_progress], dry_run=dry_run)
             self._comment(issue, body, dry_run)
             return Outcome(FAILED, issue.ref, detail=result.detail, agent=result), gw, result
@@ -236,6 +242,7 @@ class IssueWorker:
             squash=sub.squash,
         )
         mr = self.forge.create_change_request(repo, push_target, spec)
+        self.state.clear_handoff(issue.ref)
         self._labels(issue, add=[L.review], remove=[L.in_progress], dry_run=False)
         self._comment(issue, f"✅ I've opened {mr.web_url} for review.\n\n{result.summary[:2000]}\n\n{self._footer(result)}",
                       False)

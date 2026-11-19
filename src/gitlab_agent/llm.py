@@ -65,11 +65,12 @@ class LLMClient:
         temperature: float | None = None,
         metadata: dict[str, Any] | None = None,
         user: str | None = None,
+        tool_choice: str = "auto",
     ) -> AssistantTurn:
         params: dict[str, Any] = {"model": model or self.cfg.model, "messages": messages}
         if tools:
             params["tools"] = tools
-            params["tool_choice"] = "auto"
+            params["tool_choice"] = tool_choice
             if self.cfg.parallel_tool_calls is not None:
                 params["parallel_tool_calls"] = self.cfg.parallel_tool_calls
         temp = temperature if temperature is not None else self.cfg.temperature
@@ -95,6 +96,8 @@ class LLMClient:
             raw = tc.function.arguments or "{}"
             try:
                 args = json.loads(raw) if raw.strip() else {}
+                if args in ([], None):  # some models send an empty list for "no arguments"
+                    args = {}
                 if not isinstance(args, dict):
                     raise ValueError("arguments must be a JSON object")
                 err = None

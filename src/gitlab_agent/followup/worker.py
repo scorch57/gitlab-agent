@@ -19,9 +19,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from ..agent import DONE, AgentRunner, Control, Transcript, merge_tools
+from ..agent import DONE, EXHAUSTED, STUCK, AgentRunner, Control, Transcript, merge_tools
 from ..agent.prompts import build_system_prompt
-from ..agent.tools import FINISH, GIVE_UP, builtin_tools
+from ..agent.tools import FINISH, GIVE_UP, builtin_tools, make_run_checks
 from ..agent.tools.base import Tool, truncate
 from ..config import Config
 from ..forge.base import Forge, Issue, Job, MergeRequest
@@ -40,6 +40,7 @@ ENVIRONMENT = "environment"  # pipeline failure reported as outside the agent's 
 RETRIED = "retried"          # environment failures retried
 LIMIT = "limit"              # too many consecutive failed pipelines; handed to a human
 GAVE_UP = "gave_up"
+PARTIAL = "partial"          # ran out of budget but pushed an improvement as a work-in-progress commit
 RETRY = "retry"              # round failed; will be retried on a later poll
 FAILED = "failed"            # round failed max_attempts times for this commit
 DRY_RUN = "dry_run"
@@ -187,7 +188,7 @@ class FollowUpWorker:
         log.info("Follow-up on %s: %s %s", fu.ref, outcome.status, outcome.detail[:200])
         return outcome
 
-    def _failed(self, fu: FollowUp, detail: str, dry_run: bool) -> FollowUpOutcome:
+    def _failed(self, fu: FollowUp, detail: str, dry_run: bool, handoff: str = "") -> FollowUpOutcome:
         if dry_run:
             return FollowUpOutcome(FAILED, fu.ref, fu.mr.sha, detail=detail)
         attempts = self.state.bump_attempts(f"followup:{fu.ref}@{fu.mr.sha}")
@@ -195,8 +196,9 @@ class FollowUpWorker:
             return FollowUpOutcome(RETRY, fu.ref, fu.mr.sha, detail=detail)
         self._reply_all(fu, {}, "I couldn't address this automatically; it needs a human. See my comment on "
                                 "the merge request.", dry_run, allow_resolve=False)
+        notes = f"**Where I got to:**\n\n{handoff}\n\n" if handoff else ""
         body = (f"### 🤖 Follow-up: couldn't complete\n\nI tried {attempts} times to work on this merge request "
-                f"and couldn't finish, so it needs a human.\n\n```\n{detail[-1500:]}\n```\n\n{self._footer()}\n"
+                f"and couldn't finish, so it needs a human.\n\n```\n{detail[-1500:]}\n```\n\n{notes}{self._footer()}\n"
                 + followup_marker(action="error", pipeline=fu.pipeline.id if fu.pipeline else None,
                                   sha=fu.mr.sha, upto=self._upto(fu)))
         try:
@@ -256,9 +258,39 @@ class FollowUpWorker:
             logs.append((j, tail))
         return logs, []
 
+    def _out_of_budget(self, fu: FollowUp, gw: GitWorkspace, push_url: str, loop: Any, tools: dict[str, Tool],
+                       tasking: Any, ctx: Any, baseline_passing: int | None, dry_run: bool) -> FollowUpOutcome:
+        """The round ran out of budget or got stuck: keep what was learned, and any measurable progress."""
+        mr = fu.mr
+        handoff = self.runner.handoff_note(loop, model=tasking.model, tools=tools,
+                                           metadata={"agent": self.cfg.agent.name, "role": "developer-followup",
+                                                     "merge_request": mr.ref})
+        if handoff and not dry_run:
+            self.state.save_handoff(fu.ref, handoff)
+        detail = loop.detail or "ran out of budget"
+
+        improved = False
+        if baseline_passing is not None and gw.changed_files():
+            passing = sum(ctx.run(c).exit_code == 0 for c in tasking.verify)
+            improved = passing > baseline_passing
+            log.info("%s: out of budget; checks passing %d -> %d", fu.ref, baseline_passing, passing)
+        if improved and not dry_run:
+            gw.revert_paths(self.cfg.runner.forbidden_paths)
+            gw.commit_all(f"WIP: partial progress on !{mr.iid} (agent ran out of budget)")
+            if gw.has_commits_since_base():
+                gw.push(push_url, force=False)
+                sha = gw.git("rev-parse", "HEAD")
+                notes = f"\n\n**Where I got to:**\n\n{handoff}" if handoff else ""
+                self._note(fu, (f"### 🤖 Follow-up: partial progress\n\nI ran out of budget ({detail}) before "
+                                f"finishing, but my changes make more of the required checks pass, so I pushed them as "
+                                f"{sha[:8]}. I'll continue from here after the new pipeline runs.{notes}\n\n"
+                                f"{self._footer(loop.iterations, loop.usage)}"), dry_run)
+                return FollowUpOutcome(PARTIAL, fu.ref, mr.sha, pushed_sha=sha, detail=detail)
+        return self._failed(fu, detail, dry_run, handoff=handoff)
+
     # ------------------------------------------------------------------ round
     def _process(self, fu: FollowUp, dry_run: bool, holder: dict[str, GitWorkspace]) -> FollowUpOutcome:
-        cfg, mr = self.cfg, fu.mr
+        cfg, mr, F = self.cfg, fu.mr, self.cfg.followup
         failed_jobs: list[tuple[Job, str]] = []
         applied: list[str] = []
         if fu.pipeline:
@@ -298,6 +330,12 @@ class FollowUpWorker:
 
         base = [t for t in builtin_tools(cfg.runner.allow_shell, cfg.runner.denied_command_patterns)
                 if t.name not in (FINISH, GIVE_UP)] + [FOLLOWUP_FINISH_TOOL, FOLLOWUP_GIVE_UP_TOOL]
+        if tasking.verify:
+            base.append(make_run_checks(tasking.verify))
+        # Baseline for "did this round make progress?" if it runs out of budget.
+        baseline_passing = None
+        if F.push_partial_progress and tasking.verify:
+            baseline_passing = sum(ctx.run(c).exit_code == 0 for c in tasking.verify)
         tools = merge_tools(base, tasking, {FINISH, GIVE_UP})
         prompt_issue = issue or Issue(project_id=mr.project_id, project_path=mr.project_path, iid=mr.iid,
                                       title=mr.title, description=mr.description, labels=mr.labels,
@@ -307,6 +345,9 @@ class FollowUpWorker:
                                      request_kind="follow-up commit on the existing merge request", tasking=tasking)
         system += "\n" + FOLLOWUP_INSTRUCTIONS.format(mr_ref=mr.ref, branch=mr.source_branch)
         task = build_followup_task(mr, issue, failed_jobs, fu.threads, fu.comments, list(tools), tasking.verify)
+        previous = self.state.load_handoff(fu.ref)
+        if previous:
+            task += f"\n\n## Notes from the previous attempt (it ran out of budget)\n{previous}"
 
         result: dict[str, Any] = {}
         verify_left = [tasking.max_verify_attempts]
@@ -351,8 +392,11 @@ class FollowUpWorker:
             user=f"{cfg.agent.name}:{mr.ref}",
             nudge="Continue working with the tools, then call `finish` (or `give_up`).",
         )
+        if loop.status in (EXHAUSTED, STUCK):
+            return self._out_of_budget(fu, gw, repo.clone_url, loop, tools, tasking, ctx, baseline_passing, dry_run)
         if loop.status != DONE or result.get("kind") not in ("finish", "give_up"):
             raise RuntimeError(result.get("detail") or loop.detail or f"agent stopped without finishing ({loop.status})")
+        self.state.clear_handoff(fu.ref)
         footer = self._footer(loop.iterations, loop.usage)
         pipeline_id = fu.pipeline.id if fu.pipeline and failed_jobs else None
         upto = self._upto(fu)

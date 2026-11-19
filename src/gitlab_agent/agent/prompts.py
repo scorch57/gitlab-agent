@@ -17,6 +17,10 @@ update tests when you change behaviour.
 - Read the project's CI configuration (for example `.gitlab-ci.yml`) and run the same build, lint and test \
 commands locally before calling `finish`. The pipeline runs on your merge request, and any failure comes back \
 to you to fix.
+- When a tool returns an error, read it and change your approach. Never repeat a call that already failed \
+unchanged. If `edit_file` can't find your text, re-read that part of the file first; the change may already be done.
+- Write large files in several smaller steps (a short skeleton, then `edit_file` additions) rather than one huge \
+call, which can get cut off.
 - Only change files inside the repository. Never write secrets or credentials into files.
 - You cannot push, open merge requests, or change git remotes. The orchestrator commits your working \
 tree to `{branch}`, pushes it and opens a {request_kind} for human review. Don't try to do this yourself.
@@ -89,7 +93,8 @@ def build_task_message(issue: Issue, tasking: TaskingContext, tool_names: list[s
         lines += ["", "## Operator scripts available as tools", ", ".join(scripts)]
     if tasking.verify:
         lines += ["", "## Verification",
-                  "When you call `finish`, these commands run automatically and must pass:",
+                  "When you call `finish`, these commands run automatically and must pass. Use the `run_checks` "
+                  "tool to run them yourself after each change:",
                   *[f"- `{c}`" for c in tasking.verify]]
     lines += ["", "Resolve this issue. Call `finish` when done or `give_up` if you cannot."]
     return "\n".join(lines)

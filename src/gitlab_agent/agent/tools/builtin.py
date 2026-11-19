@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 import re
 import shutil
@@ -75,11 +76,39 @@ def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str, rep
     text = target.read_text()
     count = text.count(old_string)
     if count == 0:
-        raise ToolError("old_string was not found in the file. Re-read the file and copy the exact text.")
+        raise ToolError(_not_found_hint(text, old_string, new_string))
     if count > 1 and not replace_all:
         raise ToolError(f"old_string occurs {count} times; add surrounding context or set replace_all=true")
     target.write_text(text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1))
     return f"Edited {path} ({count if replace_all else 1} replacement(s))"
+
+
+def _not_found_hint(text: str, old: str, new: str) -> str:
+    """Explain a failed edit: already applied, or show the closest matching lines to copy from."""
+    lines = text.splitlines()
+    if new and new.strip() and new in text:
+        line = text[: text.index(new)].count("\n") + 1
+        return (f"old_string was not found, but new_string is already in the file (line {line}). "
+                "This change looks done already; move on to the next step.")
+    if not old.strip():
+        return "old_string is empty or only whitespace. Use write_file to create a file, or quote real text to replace."
+    want = old.strip("\n").splitlines() or [old]
+    size = len(want)
+    target = "\n".join(w.strip() for w in want)
+    best, best_ratio = 0, 0.0
+    for i in range(0, max(1, len(lines) - size + 1)):
+        window = "\n".join(l.strip() for l in lines[i:i + size])
+        ratio = difflib.SequenceMatcher(None, target, window, autojunk=False).ratio()
+        if ratio > best_ratio:
+            best, best_ratio = i, ratio
+    if best_ratio < 0.5 or not lines:
+        return ("old_string was not found in the file, and nothing similar was found. If you already made this "
+                "change, move on; otherwise re-read the file and copy the exact text.")
+    lo, hi = max(0, best - 2), min(len(lines), best + size + 2)
+    snippet = "\n".join(f"{n + 1:>6}\t{lines[n]}" for n in range(lo, hi))
+    return ("old_string was not found in the file. The closest match (lines "
+            f"{best + 1}-{best + size}) is shown below; copy the exact text from it, including whitespace, "
+            f"or re-read the file:\n{snippet}")
 
 
 def delete_file(ctx: ToolContext, path: str) -> str:
@@ -160,6 +189,43 @@ def make_run_command(denied: list[str]) -> Tool:
             ["command"],
         ),
         handler=run_command,
+    )
+
+
+# ----------------------------------------------------------------------------- checks
+_NOISE_PREFIXES = ("Compiling ", "Checking ", "Downloaded ", "Downloading ", "Updating ", "Locking ", "Adding ",
+                   "Fresh ", "Blocking ", "Building ", "Documenting ", "Installing ", "Collecting ")
+
+
+def condense_output(text: str, limit: int = 4000) -> str:
+    """Drop build progress noise and keep the beginning, where the first (most useful) errors are."""
+    kept = [l for l in text.splitlines() if not l.strip().startswith(_NOISE_PREFIXES)]
+    out = "\n".join(kept).strip()
+    if len(out) > limit:
+        out = out[:limit] + f"\n... ({len(out) - limit} more characters; fix the first errors and re-run)"
+    return out
+
+
+def make_run_checks(commands: list[str]) -> Tool:
+    def run_checks(ctx: ToolContext) -> str:
+        parts, failed = [], 0
+        for cmd in commands:
+            res = ctx.run(cmd)
+            if res.exit_code == 0:
+                parts.append(f"PASS  {cmd}")
+            else:
+                failed += 1
+                status = "TIMED OUT" if res.timed_out else f"exit {res.exit_code}"
+                parts.append(f"FAIL  {cmd}  ({status})\n{condense_output(res.output)}")
+        head = "All checks pass." if not failed else f"{failed} of {len(commands)} checks failed."
+        return head + "\n\n" + "\n\n".join(parts)
+
+    return Tool(
+        name="run_checks",
+        description=("Run the project's required checks (the same commands verified when you finish) and get a "
+                     "concise pass/fail report with the first errors. Use it after each fix."),
+        parameters=_obj({}, []),
+        handler=run_checks,
     )
 
 

@@ -66,12 +66,18 @@ followup:                   # keep working the merge requests this agent opened
   resolve_addressed_threads: true
   ignore_comment_authors: []            # e.g. ["renovate-bot"]
   max_attempts: 3
+  push_partial_progress: true          # out of budget but checks improved: push a WIP commit
 
 runner:
   max_iterations: 60
   max_runtime_minutes: 45
   command_timeout_seconds: 600
   max_tool_output_chars: 20000
+  budget_warning_fractions: [0.75, 0.9] # tell the model how much budget is left
+  repeat_warning_threshold: 3           # identical tool call + result this often: warn
+  repeat_stop_threshold: 5              # ...this often: end the round as stuck (with a hand-off note)
+  consecutive_error_warning: 6
+  handoff_on_exhaustion: true           # out of budget/stuck: write a hand-off note for humans and the next try
   allow_shell: true
   forbidden_paths:          # changes here are discarded before commit
     - ".gitlab-ci.yml"

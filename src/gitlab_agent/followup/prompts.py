@@ -86,7 +86,8 @@ def build_followup_task(
         lines += ["", "## Operator scripts available as tools", ", ".join(scripts)]
     if verify:
         lines += ["", "## Verification",
-                  "When you call `finish`, these commands run automatically and must pass:",
+                  "When you call `finish`, these commands run automatically and must pass. Use the `run_checks` "
+                  "tool to run them after each change; start by running it to see the current failures:",
                   *[f"- `{c}`" for c in verify]]
     lines += ["", "Address everything above, then call `finish` (or `give_up`)."]
     return "\n".join(lines)
