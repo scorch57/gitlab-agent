@@ -187,6 +187,34 @@ class TaskingSection(BaseModel):
     max_issue_notes: int = 50
 
 
+class FollowUpSection(BaseModel):
+    """Developer role: keep working the merge requests the agent opened.
+
+    Each poll, before picking up new issues, the developer checks its own open MRs and acts when:
+    * the head pipeline (for the current head commit) failed, and/or
+    * there are unresolved review threads, or general comments newer than its last MR note,
+      written by someone other than the agent.
+    """
+
+    enabled: bool = True
+    fix_failed_pipelines: bool = True
+    address_review_comments: bool = True
+    # Stop trying to fix the pipeline after this many consecutive commits with failed pipelines.
+    max_consecutive_failed_pipelines: int = 3
+    # Job failure reasons that are the CI environment's fault, not the code's. Jobs failing only for
+    # these reasons are retried once, then reported for a human instead of being "fixed" in code.
+    environment_failure_reasons: list[str] = Field(default_factory=lambda: [
+        "runner_system_failure", "stuck_or_timeout_failure", "api_failure", "scheduler_failure",
+        "data_integrity_failure", "runner_unsupported", "unmet_prerequisites", "missing_dependency_failure",
+        "archived_failure", "forward_deployment_failure", "image_pull_failure",
+    ])
+    retry_environment_failures: bool = True
+    max_job_log_chars: int = 12_000      # tail of each failed job's log shown to the agent
+    resolve_addressed_threads: bool = True
+    ignore_comment_authors: list[str] = Field(default_factory=list)  # e.g. bots whose comments need no action
+    max_attempts: int = 3                # per MR head commit, when a round errors or hits limits
+
+
 class ReviewLabels(BaseModel):
     # Applied to the merge request after a review. Set to "" to disable.
     approved: str = "agent-review::approved"
@@ -238,6 +266,7 @@ class Config(BaseModel):
     runner: RunnerSection = Field(default_factory=RunnerSection)
     tasking: TaskingSection = Field(default_factory=TaskingSection)
     review: ReviewSection = Field(default_factory=ReviewSection)
+    followup: FollowUpSection = Field(default_factory=FollowUpSection)
     logging: LoggingSection = Field(default_factory=LoggingSection)
 
     @model_validator(mode="after")

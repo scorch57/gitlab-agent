@@ -101,6 +101,10 @@ class FakeGitLab(_Server):
         self.requests: list[tuple[str, str]] = []
         self.auth_headers: set[str] = set()
         self._ids = itertools.count(1000)
+        self._note_ids = itertools.count(5000)
+        self.jobs: dict[int, list[dict[str, Any]]] = {}   # pipeline id -> jobs
+        self.job_logs: dict[int, str] = {}                # job id -> log text
+        self.retried_jobs: list[int] = []
         self.lock = threading.Lock()
         super().__init__(_GitLabHandler)
 
@@ -159,7 +163,7 @@ class FakeGitLab(_Server):
             "references": {"full": f"{tp['path_with_namespace']}!{iid}"},
             "web_url": f"{self.url}/{tp['path_with_namespace']}/-/merge_requests/{iid}",
             "updated_at": "2026-01-01T00:00:00Z",
-            "head_pipeline": None, "notes": [], "discussions": [], "approved_by": [],
+            "head_pipeline": None, "notes": [], "discussions": [], "approved_by": [], "pipelines": [],
         }
         mr["draft"] = mr["title"].lower().startswith("draft:")
         self.refresh_mr(mr)
@@ -180,9 +184,35 @@ class FakeGitLab(_Server):
         mr["sha"] = head
         mr["diff_refs"] = {"base_sha": base, "start_sha": start, "head_sha": head}
 
-    def set_pipeline(self, mr: dict[str, Any], status: str, sha: str | None = None) -> None:
-        mr["head_pipeline"] = {"id": next(self._ids), "status": status, "sha": sha or mr["sha"],
-                               "web_url": f"{self.url}/pipelines/1"}
+    def set_pipeline(self, mr: dict[str, Any], status: str, sha: str | None = None,
+                     jobs: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        """Record a pipeline for the MR. ``jobs``: dicts with name/stage/status/failure_reason/log."""
+        pid = next(self._ids)
+        pipe = {"id": pid, "status": status, "sha": sha or mr["sha"], "project_id": mr["target_project_id"],
+                "web_url": f"{self.url}/pipelines/{pid}", "source": "merge_request_event"}
+        mr["head_pipeline"] = pipe
+        mr.setdefault("pipelines", []).append(dict(pipe))
+        self.jobs[pid] = []
+        for j in jobs or []:
+            jid = next(self._ids)
+            self.jobs[pid].append({"id": jid, "name": j["name"], "stage": j.get("stage", "build"),
+                                   "status": j.get("status", "failed"), "failure_reason": j.get("failure_reason"),
+                                   "allow_failure": j.get("allow_failure", False), "web_url": f"{self.url}/jobs/{jid}"})
+            self.job_logs[jid] = j.get("log", "")
+        return pipe
+
+    def note(self, author: dict[str, Any], body: str, *, system: bool = False, resolvable: bool = False,
+             position: dict[str, Any] | None = None) -> dict[str, Any]:
+        nid = next(self._note_ids)
+        return {"id": nid, "body": body, "system": system, "resolvable": resolvable, "resolved": False,
+                "author": {"id": author.get("id"), "username": author["username"]},
+                "created_at": f"2026-01-01T00:{nid // 60 % 60:02d}:{nid % 60:02d}Z", "position": position}
+
+    def add_thread(self, mr: dict[str, Any], author: dict[str, Any], body: str,
+                   position: dict[str, Any] | None = None) -> dict[str, Any]:
+        d = {"id": f"d{next(self._ids)}", "notes": [self.note(author, body, resolvable=True, position=position)]}
+        mr["discussions"].append(d)
+        return d
 
     def mr(self, target_pid: int, iid: int) -> dict[str, Any]:
         return next(m for m in self.mrs if m["target_project_id"] == target_pid and m["iid"] == iid)
@@ -206,8 +236,21 @@ class _GitLabHandler(_JSONHandler):
         self.me = app.user_for(self.headers.get("PRIVATE-TOKEN", ""))
         body = self._body() if method in ("POST", "PUT") else {}
         with app.lock:
-            status, resp = self._dispatch(method, parts, q, body)
-        self._send(status, resp)
+            try:
+                status, resp = self._dispatch(method, parts, q, body)
+            except Exception as exc:  # surface fake bugs quickly instead of hanging the client
+                import traceback
+                traceback.print_exc()
+                status, resp = 400, {"message": f"fake error: {type(exc).__name__}: {exc}"}
+        if isinstance(resp, str):
+            data = resp.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        else:
+            self._send(status, resp)
 
     def _dispatch(self, method: str, parts: list[str], q: dict[str, str], body: dict[str, Any]) -> tuple[int, Any]:
         app = self.app
@@ -218,8 +261,10 @@ class _GitLabHandler(_JSONHandler):
             everyone = [app.user, app.alice, *app.tokens.values()]
             return 200, [u for u in everyone if u["username"] == q.get("username")][:1]
         if parts == ["merge_requests"] and method == "GET":
-            assert q.get("scope") == "all"
-            return 200, [self._mr_summary(m) for m in app.mrs if m["state"] == "opened"]
+            assert q.get("scope") in ("all", "created_by_me"), q
+            mine = q.get("scope") == "created_by_me"
+            return 200, [self._mr_summary(m) for m in app.mrs if m["state"] == "opened"
+                         and (not mine or m["author"]["id"] == me["id"])]
         if parts == ["issues"] and method == "GET":
             assert q.get("scope") == "assigned_to_me"
             return 200, [i for i in app.issues.values() if i["state"] == "opened" and i["assignees"]]
@@ -257,6 +302,18 @@ class _GitLabHandler(_JSONHandler):
                         "author": {"username": app.user["username"]}, "created_at": "now"}
                 notes.append(note)
                 return 201, note
+        if len(rest) == 3 and rest[0] == "pipelines" and rest[2] == "jobs" and method == "GET":
+            return 200, app.jobs.get(int(rest[1]), [])
+        if len(rest) == 3 and rest[0] == "jobs" and rest[2] == "trace" and method == "GET":
+            return 200, app.job_logs.get(int(rest[1]), "")
+        if len(rest) == 3 and rest[0] == "jobs" and rest[2] == "retry" and method == "POST":
+            jid = int(rest[1])
+            app.retried_jobs.append(jid)
+            for jobs in app.jobs.values():
+                for j in jobs:
+                    if j["id"] == jid:
+                        j["status"] = "pending"
+            return 201, {"id": jid, "status": "pending"}
         if rest == ["forks"] and method == "GET":
             return 200, [p for p in app.projects.values() if p.get("forked_from_project", {}).get("id") == pid]
         if rest == ["fork"] and method == "POST":
@@ -294,18 +351,36 @@ class _GitLabHandler(_JSONHandler):
             if sub == ["notes"]:
                 if method == "GET":
                     return 200, mr["notes"]
-                note = {"id": len(mr["notes"]) + 1, "body": body["body"], "system": False,
-                        "author": {"id": me["id"], "username": me["username"]}, "created_at": "now"}
+                note = app.note(me, body["body"])
                 mr["notes"].append(note)
                 return 201, note
+            if sub == ["pipelines"] and method == "GET":
+                return 200, sorted(mr.get("pipelines", []), key=lambda p: p["id"], reverse=True)
+            if sub == ["discussions"] and method == "GET":
+                individual = [{"id": f"n{n['id']}", "individual_note": True, "notes": [n]} for n in mr["notes"]]
+                threads = [{"individual_note": False, **d} for d in mr["discussions"]]
+                return 200, individual + threads
             if sub == ["discussions"] and method == "POST":
                 err = self._check_position(mr, body.get("position") or {})
                 if err:
                     return 400, {"message": err}
-                d = {"id": f"d{len(mr['discussions']) + 1}", "notes": [{"body": body["body"], "author": me,
-                                                                         "position": body["position"]}]}
+                d = {"id": f"d{next(app._ids)}", "notes": [app.note(me, body["body"], resolvable=True,
+                                                                    position=body["position"])]}
                 mr["discussions"].append(d)
                 return 201, d
+            if len(sub) >= 2 and sub[0] == "discussions":
+                d = next((x for x in mr["discussions"] if x["id"] == sub[1]), None)
+                if d is None:
+                    return 404, {"message": "404 Discussion Not Found"}
+                if sub[2:] == ["notes"] and method == "POST":
+                    n = app.note(me, body["body"], resolvable=True)
+                    d["notes"].append(n)
+                    return 201, n
+                if not sub[2:] and method == "PUT":
+                    for n in d["notes"]:
+                        if n.get("resolvable"):
+                            n["resolved"] = bool(body.get("resolved"))
+                    return 200, {"individual_note": False, **d}
             if sub == ["approve"] and method == "POST":
                 if body.get("sha") and body["sha"] != mr["sha"]:
                     return 409, {"message": "SHA does not match HEAD of source branch"}
@@ -328,7 +403,7 @@ class _GitLabHandler(_JSONHandler):
     def _mr_summary(mr: dict[str, Any]) -> dict[str, Any]:
         # The list endpoint doesn't include pipeline/diff details, like real GitLab.
         return {k: v for k, v in mr.items() if k not in ("head_pipeline", "diff_refs", "notes", "discussions",
-                                                          "approved_by")}
+                                                          "approved_by", "pipelines")}
 
     def _check_position(self, mr: dict[str, Any], pos: dict[str, Any]) -> str | None:
         """Reject positions GitLab would reject: wrong shas, or a line outside the diff hunks."""

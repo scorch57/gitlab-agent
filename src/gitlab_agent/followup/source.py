@@ -1,0 +1,158 @@
+"""Finds the developer agent's own open merge requests that need another round of work.
+
+An MR needs attention when, for its current head commit:
+* the head pipeline **failed** and the agent hasn't already handled that pipeline, or
+* a **review thread** is unresolved and its last note is from someone other than the agent, or
+* a **general comment** from someone else is newer than the last comment the agent handled.
+
+While the head pipeline is still running the MR is left alone, so pipeline results and review
+feedback are handled together in one round.
+
+All bookkeeping lives in GitLab: each follow-up note the agent posts carries a hidden marker
+``<!-- gitlab-agent-followup action=… pipeline=… sha=… upto=… -->``. ``pipeline`` records which
+pipeline was handled and ``upto`` the newest general-comment id that was taken into account.
+Only markers in notes written by the agent user count.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import ClassVar
+
+from ..config import Config
+from ..forge.base import Discussion, DiscussionNote, Forge, MergeRequest, Pipeline
+from ..review.prompts import MARKER_RX as REVIEW_MARKER_RX
+from ..state import StateStore
+
+log = logging.getLogger(__name__)
+
+FOLLOWUP_MARKER_RX = re.compile(r"<!--\s*gitlab-agent-followup\s+([^>]*?)\s*-->")
+BUSY_PIPELINE_STATUSES = {"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"}
+
+
+def parse_markers(body: str) -> list[dict[str, str]]:
+    out = []
+    for m in FOLLOWUP_MARKER_RX.finditer(body):
+        out.append(dict(kv.split("=", 1) for kv in m.group(1).split() if "=" in kv))
+    return out
+
+
+def followup_marker(**fields: object) -> str:
+    return "<!-- gitlab-agent-followup " + " ".join(f"{k}={v}" for k, v in fields.items() if v not in (None, "")) + " -->"
+
+
+@dataclass
+class FollowUp:
+    """A unit of follow-up work on one merge request."""
+
+    TASKING_DIR: ClassVar[str] = "merge_requests"
+
+    mr: MergeRequest
+    pipeline: Pipeline | None = None                     # failed head pipeline that needs handling
+    pipeline_actions: set[str] = field(default_factory=set)  # actions already taken on that pipeline
+    failed_streak: int = 0                               # consecutive head commits with failed pipelines
+    threads: list[Discussion] = field(default_factory=list)
+    comments: list[DiscussionNote] = field(default_factory=list)
+
+    @property
+    def ref(self) -> str:
+        return self.mr.ref
+
+    def describe(self) -> str:
+        bits = []
+        if self.pipeline:
+            bits.append(f"failed pipeline #{self.pipeline.id}")
+        if self.threads:
+            bits.append(f"{len(self.threads)} open thread(s)")
+        if self.comments:
+            bits.append(f"{len(self.comments)} new comment(s)")
+        return ", ".join(bits) or "nothing"
+
+
+class FollowUpSource:
+    def __init__(self, config: Config, forge: Forge, state: StateStore):
+        self.cfg = config
+        self.forge = forge
+        self.state = state
+
+    def recover(self) -> None:
+        """Nothing to release: follow-up rounds don't claim anything and simply run again."""
+
+    # ------------------------------------------------------------------ analysis
+    def analyze(self, mr: MergeRequest, discussions: list[Discussion]) -> tuple[FollowUp | None, str]:
+        F = self.cfg.followup
+        me = self.forge.whoami()
+        others_ignored = {me.username, *F.ignore_comment_authors}
+
+        agent_markers = [m for d in discussions for n in d.notes
+                         if n.author_username == me.username and not n.system for m in parse_markers(n.body)]
+        upto = max((int(m["upto"]) for m in agent_markers if m.get("upto", "").isdigit()), default=0)
+
+        p = mr.head_pipeline
+        if p and p.sha == mr.sha and p.status in BUSY_PIPELINE_STATUSES:
+            return None, f"pipeline #{p.id} is {p.status}"
+
+        fu = FollowUp(mr=mr)
+        if F.fix_failed_pipelines and p and p.sha == mr.sha and p.status == "failed":
+            actions = {m.get("action", "") for m in agent_markers if m.get("pipeline") == str(p.id)}
+            # A pipeline that was only retried and has failed again needs handling again.
+            if actions <= {"retried"}:
+                fu.pipeline, fu.pipeline_actions = p, actions
+
+        if F.address_review_comments:
+            for d in discussions:
+                last = d.last_note
+                if d.individual_note or not d.unresolved or not last:
+                    continue
+                if last.author_username not in others_ignored:
+                    fu.threads.append(d)
+            for d in discussions:
+                if not d.individual_note:
+                    continue
+                for n in d.notes:
+                    if n.system or n.author_username in others_ignored or n.id <= upto:
+                        continue
+                    review = REVIEW_MARKER_RX.search(n.body)
+                    if review and review.group(2) in ("approved", "clean"):
+                        continue  # an automated approval needs no response
+                    fu.comments.append(n)
+
+        if not (fu.pipeline or fu.threads or fu.comments):
+            return None, "nothing to follow up"
+        if fu.pipeline:
+            fu.failed_streak = self._failed_streak(mr)
+        return fu, fu.describe()
+
+    def _failed_streak(self, mr: MergeRequest) -> int:
+        """Number of most recent distinct commits whose latest pipeline failed."""
+        latest_by_sha: dict[str, str] = {}
+        for p in self.forge.list_mr_pipelines(mr):  # newest first
+            latest_by_sha.setdefault(p.sha, p.status)
+        streak = 0
+        for status in latest_by_sha.values():
+            if status != "failed":
+                break
+            streak += 1
+        return streak
+
+    # ------------------------------------------------------------------ work source
+    def find_work(self, active: set[str], limit: int) -> list[FollowUp]:
+        if not self.cfg.followup.enabled:
+            return []
+        prefix = self.cfg.submission.branch_prefix
+        ready: list[FollowUp] = []
+        for summary in self.forge.list_my_open_merge_requests():
+            if summary.ref in active or not summary.source_branch.startswith(prefix):
+                continue
+            mr = self.forge.get_merge_request(summary.project_id, summary.iid)
+            fu, why = self.analyze(mr, self.forge.list_mr_discussions(mr))
+            if fu is None:
+                log.debug("No follow-up for %s: %s", mr.ref, why)
+                continue
+            log.info("Follow-up needed on %s: %s", mr.ref, why)
+            ready.append(fu)
+            if len(ready) >= limit:
+                break
+        return ready

@@ -4,8 +4,10 @@ Autonomous agents for self-managed or SaaS GitLab. Each runs as a long-lived con
 under its own GitLab user and polls every *N* seconds. A deployment has one of two roles:
 
 * **developer** (default): works issues assigned to its user in a fresh clone and submits
-  the result **only** as a branch plus a merge request for human review. It never pushes to
-  an existing branch.
+  the result **only** as a branch plus a merge request for human review. It then **follows up
+  on its own merge requests**, fixing failed pipelines and answering review feedback, by pushing
+  to the MR's own `agent/` branch. It never pushes anywhere else. See
+  [Following up on merge requests](#following-up-on-merge-requests).
 * **reviewer**: does a cursory first-pass review of every open merge request it can see,
   once per head commit, after that commit's pipeline succeeds. If it finds nothing to raise,
   it **approves** and hands off to a human; otherwise it comments and doesn't approve. It is
@@ -73,6 +75,58 @@ Assign an issue to the agent's GitLab user. Within one poll interval it gets the
 Labels are the source of truth for task state. The only local state is a small claims file
 in the data volume: if the container is killed mid-task, it uses that file on the next start
 to release its own claims and retry them.
+
+## Following up on merge requests
+
+Opening the merge request isn't the end of the developer's job. On every poll, **before**
+starting new issues, it checks the open MRs it authored (on `agent/` branches) and starts a
+follow-up round when, for the MR's current head commit:
+
+* **the head pipeline failed**, or
+* a **review thread is unresolved** and its last note is from someone else, or
+* there's a **general comment** from someone else that it hasn't handled yet.
+
+While the pipeline is still running it waits, so CI results and review feedback are handled in
+one round.
+
+**Pipeline failures are triaged first:**
+
+| Situation | What happens |
+|---|---|
+| Jobs failed with `script_failure` (the code, tests, lint, format) | The failed jobs' log tails go to the agent, which reproduces the failure, fixes it and pushes |
+| Jobs failed only for infrastructure reasons (`runner_system_failure`, `stuck_or_timeout_failure`, `api_failure`, …; see `followup.environment_failure_reasons`) | The jobs are retried once. If they fail again, the agent comments that the CI environment needs a human and changes no code |
+| A script failure the agent judges to be environmental (for example `cargo: command not found` on the runner) | It reports `pipeline_assessment: environment` with its explanation instead of working around it |
+| The pipeline failed on more than `followup.max_consecutive_failed_pipelines` commits in a row | It stops fixing and asks a human to look |
+| The pipeline failed but no job did (usually a CI config error) | Reported for a human; the agent can't change `.gitlab-ci.yml` |
+
+**Review feedback:** the agent makes each requested change, or explains in its reply why it
+didn't. It replies in **every** open thread and resolves only the ones it actually addressed;
+general comments are answered in its summary note.
+
+**After a round** it pushes a normal fast-forward commit to the same branch. It never force-pushes,
+so if someone else pushed in the meantime, the push is rejected and the round is retried later.
+It then posts a summary note, and the new pipeline (and the reviewer agent) pick up the new commit.
+
+**Bookkeeping lives in GitLab.** Each follow-up note carries a hidden
+`<!-- gitlab-agent-followup … -->` marker recording which pipeline and comments were handled.
+Threads are "handled" when the agent has the last word, so a human reply re-opens the
+conversation. Only markers written by the agent user count.
+
+Run a round by hand with `gitlab-agent process <project> <mr-iid> --mr [--dry-run]`. Turn the
+feature off with `followup.enabled: false`.
+
+**For this to work well, the agent must be able to run your CI checks itself:**
+
+* Its image needs your toolchain: for Rust, build with `RUST_TOOLCHAIN=stable` (or the version CI
+  uses); for others, `EXTRA_APT_PACKAGES`.
+* Add a project tasking layer whose `verify` commands mirror CI, so the agent can't finish until
+  they pass, for example `tasking/projects/<group>__<project>/config.yaml`:
+  ```yaml
+  verify:
+    - cargo fmt --all -- --check
+    - cargo clippy --all-targets --all-features -- -D warnings
+    - cargo test --all-features
+  ```
 
 ## Submission modes (`submission.mode`)
 
@@ -246,6 +300,7 @@ gitlab-agent run                         # the polling loop (container default)
 gitlab-agent once                        # one poll, work eligible issues, exit (cron/CI style)
 gitlab-agent process <project> <iid> [--dry-run]   # work one issue (developer) or review one MR (reviewer) now;
                                                    # dry-run = no labels/comments/push/approval
+gitlab-agent process <project> <mr-iid> --mr       # developer: run a follow-up round on one of its MRs
 gitlab-agent check [--skip-llm]          # validate config, dirs, GitLab auth, gateway
 gitlab-agent show-tasking --project p --iid n [--labels a,b] [--prompt] [--tasking-dir DIR]
 gitlab-agent healthcheck                 # used by Docker HEALTHCHECK (heartbeat freshness)
@@ -258,7 +313,8 @@ Each run's full transcript (messages, tool calls, results) is written as JSONL u
 
 * `BASE_IMAGE` is a build argument, so you can point it at an internal registry mirror.
 * The agent runs your projects' build and test tools, so add them with
-  `--build-arg EXTRA_APT_PACKAGES="nodejs npm golang"` or build `FROM gitlab-agent`.
+  `--build-arg EXTRA_APT_PACKAGES="nodejs npm golang"`, `--build-arg RUST_TOOLCHAIN=stable`
+  (rustup with rustfmt and clippy), or build `FROM gitlab-agent`.
 * Put internal or proxy CA certificates (`*.crt`) in `certs/` before building. git, pip,
   python-gitlab and the gateway client all trust them.
 * Run with `--init` (`init: true` in compose) so processes started by agent commands are reaped.
@@ -285,7 +341,9 @@ src/gitlab_agent/
   config.py         YAML + env interpolation + validation
   service.py        polling loop, eligibility, crash recovery, heartbeat
   app.py            wires components for the configured role
-  sources.py        developer work source (assigned issues)
+  sources.py        developer work sources (follow-ups on its MRs first, then assigned issues)
+  followup/         developer follow-up: source (which MRs need work), worker (triage, agent round,
+                    push, thread replies), prompts
   worker.py         one issue: claim → clone → agent → commit → push → MR → labels/comments
   review/           reviewer role: source (ready MRs), worker (review → comments → approve),
                     diff parser + inline positions, prompts, read-only tools

@@ -214,7 +214,7 @@ class AgentRunner:
         return result
 
     # ------------------------------------------------------------------ developer role
-    def _run_verify(self, ctx: ToolContext, commands: list[str]) -> tuple[bool, str]:
+    def run_verify(self, ctx: ToolContext, commands: list[str]) -> tuple[bool, str]:
         reports = []
         for cmd in commands:
             res = ctx.run(cmd)
@@ -260,7 +260,7 @@ class AgentRunner:
         def on_finish(call: ToolCall) -> Control:
             ok, report = True, ""
             if tasking.verify:
-                ok, report = self._run_verify(ctx, tasking.verify)
+                ok, report = self.run_verify(ctx, tasking.verify)
                 transcript.write("verify", {"ok": ok, "report": report})
             if ok:
                 result.status = COMPLETED

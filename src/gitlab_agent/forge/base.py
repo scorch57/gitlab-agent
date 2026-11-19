@@ -53,6 +53,50 @@ class Pipeline:
     status: str
     sha: str
     web_url: str = ""
+    project_id: int | None = None  # project the pipeline ran in (can differ for fork MRs)
+
+
+@dataclass
+class Job:
+    id: int
+    name: str
+    stage: str
+    status: str
+    failure_reason: str | None = None
+    allow_failure: bool = False
+    web_url: str = ""
+
+
+@dataclass
+class DiscussionNote:
+    id: int
+    author_username: str
+    body: str
+    created_at: str
+    system: bool = False
+    resolvable: bool = False
+    resolved: bool = False
+    position: dict[str, Any] | None = None  # new_path/new_line/old_path/old_line for diff comments
+
+
+@dataclass
+class Discussion:
+    id: str
+    individual_note: bool
+    notes: list[DiscussionNote] = field(default_factory=list)
+
+    @property
+    def resolvable(self) -> bool:
+        return any(n.resolvable for n in self.notes)
+
+    @property
+    def unresolved(self) -> bool:
+        return any(n.resolvable and not n.resolved for n in self.notes)
+
+    @property
+    def last_note(self) -> DiscussionNote | None:
+        human = [n for n in self.notes if not n.system]
+        return human[-1] if human else None
 
 
 @dataclass
@@ -168,3 +212,20 @@ class Forge(Protocol):
     def update_mr_labels(self, mr: MergeRequest, add: list[str], remove: list[str]) -> None: ...
 
     def add_mr_reviewers(self, mr: MergeRequest, usernames: list[str]) -> list[str]: ...
+
+    # ---- merge request follow-up (developer role)
+    def list_my_open_merge_requests(self) -> list[MergeRequest]: ...
+
+    def list_mr_discussions(self, mr: MergeRequest) -> list[Discussion]: ...
+
+    def reply_to_discussion(self, mr: MergeRequest, discussion_id: str, body: str) -> None: ...
+
+    def resolve_discussion(self, mr: MergeRequest, discussion_id: str) -> None: ...
+
+    def list_mr_pipelines(self, mr: MergeRequest) -> list[Pipeline]: ...
+
+    def list_pipeline_jobs(self, project_id: int, pipeline_id: int) -> list[Job]: ...
+
+    def get_job_log(self, project_id: int, job_id: int) -> str: ...
+
+    def retry_job(self, project_id: int, job_id: int) -> None: ...

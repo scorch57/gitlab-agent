@@ -36,8 +36,11 @@ def cmd_process(cfg: Config, args: argparse.Namespace) -> int:
     from .app import build_app
 
     app = build_app(cfg)
-    item = app.load_item(args.project, args.iid)
-    outcome = app.worker.process(item, dry_run=args.dry_run)
+    item = app.load_item(args.project, args.iid, merge_request=getattr(args, "mr", False))
+    if isinstance(item, str):
+        print(json.dumps({"item": f"{args.project}!{args.iid}", "status": "nothing_to_do", "detail": item}, indent=2))
+        return 0
+    outcome = app.handler_for(item).process(item, dry_run=args.dry_run)
     out = {"item": outcome.issue_ref, "status": outcome.status, "mr_url": outcome.mr_url,
            "workspace": str(outcome.workspace) if outcome.workspace else None, "detail": outcome.detail[-2000:]}
     if getattr(outcome, "review", None):
@@ -165,6 +168,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("iid", type=int, help="Issue IID (developer) or merge request IID (reviewer)")
     p.add_argument("--dry-run", action="store_true",
                    help="Run the agent but don't label, comment, push, open a request or approve")
+    p.add_argument("--mr", action="store_true",
+                   help="Developer: treat IID as one of the agent's merge requests and run a follow-up round "
+                        "(failed pipeline, review threads and comments)")
     p = sub.add_parser("check", help="Validate config and connectivity to GitLab and the model gateway")
     p.add_argument("--skip-llm", action="store_true")
     p = sub.add_parser("show-tasking", help="Show which tasking layers, tools and prompt apply to an issue")

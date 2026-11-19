@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import time
 from typing import Any
 
@@ -14,7 +15,10 @@ from .base import (
     AgentUser,
     ChangeRequest,
     ChangeRequestSpec,
+    Discussion,
+    DiscussionNote,
     Issue,
+    Job,
     MergeRequest,
     Note,
     Pipeline,
@@ -42,7 +46,79 @@ def _project_path_from_issue(obj: Any, sep: str = "#", url_part: str = "/-/issue
     return str(obj.project_id)
 
 
-class _ReviewMixin:
+def _to_pipeline(d: dict[str, Any]) -> Pipeline:
+    return Pipeline(id=int(d["id"]), status=str(d.get("status", "")), sha=str(d.get("sha", "")),
+                    web_url=str(d.get("web_url", "")),
+                    project_id=int(d["project_id"]) if d.get("project_id") else None)
+
+
+_ANSI_RX = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
+_SECTION_RX = re.compile(r"section_(?:start|end):\d+:[^\r\n]*\r?")
+
+
+def clean_job_log(raw: str) -> str:
+    """Strip ANSI colour codes and GitLab collapsible-section markers from a job log."""
+    text = _SECTION_RX.sub("", _ANSI_RX.sub("", raw))
+    return "\n".join(line.split("\r")[-1] for line in text.split("\n"))
+
+
+class _FollowUpMixin:
+    gl: gitlab.Gitlab
+    config: Config
+
+    def _mr(self, mr: MergeRequest) -> Any:  # pragma: no cover - overridden by _ReviewMixin
+        return self.gl.projects.get(mr.project_id, lazy=True).mergerequests.get(mr.iid, lazy=True)
+
+    def list_my_open_merge_requests(self) -> list[MergeRequest]:
+        me = self.whoami()  # type: ignore[attr-defined]
+        selected = self.config.selection.projects
+        objs: list[Any] = []
+        if selected:
+            for ref in selected:
+                objs += list(self.gl.projects.get(ref, lazy=True).mergerequests.list(
+                    state="opened", author_id=me.id, iterator=True))
+        else:
+            objs = list(self.gl.mergerequests.list(scope="created_by_me", state="opened", iterator=True))
+        return [self._to_mr(o) for o in objs]  # type: ignore[attr-defined]
+
+    def list_mr_discussions(self, mr: MergeRequest) -> list[Discussion]:
+        out = []
+        for d in self._mr(mr).discussions.list(iterator=True):
+            notes = []
+            for n in d.attributes.get("notes") or []:  # `d.notes` is a sub-API manager, not the data
+                notes.append(DiscussionNote(
+                    id=int(n["id"]), author_username=(n.get("author") or {}).get("username", ""),
+                    body=n.get("body") or "", created_at=n.get("created_at") or "",
+                    system=bool(n.get("system")), resolvable=bool(n.get("resolvable")),
+                    resolved=bool(n.get("resolved")), position=n.get("position") or None))
+            out.append(Discussion(id=str(d.id), individual_note=bool(d.attributes.get("individual_note")), notes=notes))
+        return out
+
+    def reply_to_discussion(self, mr: MergeRequest, discussion_id: str, body: str) -> None:
+        self._mr(mr).discussions.get(discussion_id, lazy=True).notes.create({"body": body})
+
+    def resolve_discussion(self, mr: MergeRequest, discussion_id: str) -> None:
+        self._mr(mr).discussions.update(discussion_id, {"resolved": True})
+
+    def list_mr_pipelines(self, mr: MergeRequest) -> list[Pipeline]:
+        pipes = [_to_pipeline(p.attributes) for p in self._mr(mr).pipelines.list(iterator=True)]
+        return sorted(pipes, key=lambda p: p.id, reverse=True)
+
+    def list_pipeline_jobs(self, project_id: int, pipeline_id: int) -> list[Job]:
+        pipeline = self.gl.projects.get(project_id, lazy=True).pipelines.get(pipeline_id, lazy=True)
+        return [Job(id=j.id, name=j.name, stage=j.stage, status=j.status,
+                    failure_reason=getattr(j, "failure_reason", None), allow_failure=bool(getattr(j, "allow_failure", False)),
+                    web_url=getattr(j, "web_url", "")) for j in pipeline.jobs.list(iterator=True)]
+
+    def get_job_log(self, project_id: int, job_id: int) -> str:
+        raw = self.gl.projects.get(project_id, lazy=True).jobs.get(job_id, lazy=True).trace()
+        return clean_job_log(raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw))
+
+    def retry_job(self, project_id: int, job_id: int) -> None:
+        self.gl.projects.get(project_id, lazy=True).jobs.get(job_id, lazy=True).retry()
+
+
+class _ReviewMixin(_FollowUpMixin):
     gl: gitlab.Gitlab
     config: Config
 
@@ -54,8 +130,7 @@ class _ReviewMixin:
         pipe = getattr(obj, "head_pipeline", None) or None
         pipeline = None
         if isinstance(pipe, dict) and pipe.get("id"):
-            pipeline = Pipeline(id=int(pipe["id"]), status=str(pipe.get("status", "")), sha=str(pipe.get("sha", "")),
-                                web_url=str(pipe.get("web_url", "")))
+            pipeline = _to_pipeline(pipe)
         draft = getattr(obj, "draft", None)
         if draft is None:
             draft = getattr(obj, "work_in_progress", False)

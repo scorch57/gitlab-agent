@@ -56,6 +56,17 @@ llm:
   extra_headers: {}
   extra_body: {}
 
+followup:                   # keep working the merge requests this agent opened
+  enabled: true
+  fix_failed_pipelines: true
+  address_review_comments: true
+  max_consecutive_failed_pipelines: 3   # then stop and ask a human
+  retry_environment_failures: true      # runner/infra failures: retry once, then report
+  max_job_log_chars: 12000
+  resolve_addressed_threads: true
+  ignore_comment_authors: []            # e.g. ["renovate-bot"]
+  max_attempts: 3
+
 runner:
   max_iterations: 60
   max_runtime_minutes: 45

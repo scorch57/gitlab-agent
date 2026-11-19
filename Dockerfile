@@ -26,11 +26,28 @@ ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     PIP_CERT=/etc/ssl/certs/ca-certificates.crt \
     GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt
 
+# Optional Rust toolchain (for Rust projects), installed with rustup for all users, e.g.
+#   --build-arg RUST_TOOLCHAIN=stable      or a pinned version matching CI, e.g. 1.91
+# Includes rustfmt and clippy plus a C linker, so the agent can run the same checks as the pipeline.
+ARG RUST_TOOLCHAIN=""
+ENV RUSTUP_HOME=/opt/rust/rustup \
+    CARGO_HOME=/opt/rust/cargo
+RUN if [ -n "$RUST_TOOLCHAIN" ]; then \
+      apt-get update \
+      && apt-get install -y --no-install-recommends gcc libc6-dev pkg-config \
+      && rm -rf /var/lib/apt/lists/* \
+      && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+         | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "$RUST_TOOLCHAIN" \
+              --component rustfmt --component clippy \
+      && chmod -R a+rwX /opt/rust \
+      && /opt/rust/cargo/bin/cargo --version; \
+    fi
+
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     GITLAB_AGENT_CONFIG=/etc/gitlab-agent/agent.yaml \
-    PATH=/opt/gitlab-agent/venv/bin:$PATH
+    PATH=/opt/gitlab-agent/venv/bin:/opt/rust/cargo/bin:$PATH
 
 # A virtualenv keeps the agent's dependencies separate from whatever the target
 # repositories install, and works on python:*-slim as well as distro Python bases.

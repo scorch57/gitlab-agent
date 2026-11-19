@@ -56,6 +56,7 @@ def test_shipped_example_config_is_valid(monkeypatch):
     monkeypatch.setenv("GITLAB_TOKEN", "x")
     cfg = load_config(Path(__file__).parent.parent / "config" / "agent.yaml")
     assert cfg.submission.branch_prefix == "agent/" and cfg.agent.role == "developer"
+    assert cfg.followup.enabled and cfg.followup.max_consecutive_failed_pipelines == 3
     monkeypatch.setenv("REVIEWER_GITLAB_TOKEN", "y")
     rcfg = load_config(Path(__file__).parent.parent / "config" / "reviewer.yaml")
     assert rcfg.agent.role == "reviewer" and rcfg.review.approve_when_clean and not rcfg.review.allow_shell

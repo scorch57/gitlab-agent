@@ -57,3 +57,31 @@ class IssueSource:
             except Exception:
                 log.exception("Could not release claim on %s", ref)
             self.state.clear_inflight(ref)
+
+
+class DeveloperSource:
+    """Developer role work: follow-ups on the agent's own open MRs first, then new issues.
+
+    Finishing in-flight merge requests (failed pipelines, review feedback) takes priority over
+    starting new work, so one issue's MR is driven to green before the next issue starts.
+    """
+
+    def __init__(self, config: Config, forge: Forge, state: StateStore):
+        from .followup import FollowUpSource
+
+        self.issues = IssueSource(config, forge, state)
+        self.followups = FollowUpSource(config, forge, state)
+
+    def recover(self) -> None:
+        self.issues.recover()
+        self.followups.recover()
+
+    def find_work(self, active: set[str], limit: int) -> list:
+        items: list = []
+        try:
+            items = self.followups.find_work(active, limit)
+        except Exception:
+            log.exception("Failed to check merge requests for follow-up work")
+        if len(items) < limit:
+            items += self.issues.find_work(active | {i.ref for i in items}, limit - len(items))
+        return items

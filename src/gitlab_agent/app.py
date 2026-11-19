@@ -21,13 +21,30 @@ class App:
     worker: Any  # IssueWorker | ReviewWorker
     service: AgentService
 
-    def load_item(self, project: str | int, iid: int) -> Any:
-        """Fetch a single work item for `gitlab-agent process`."""
+    followup_worker: Any = None
+
+    def load_item(self, project: str | int, iid: int, *, merge_request: bool = False) -> Any:
+        """Fetch a single work item for `gitlab-agent process`.
+
+        Returns an Issue (developer), a MergeRequest (reviewer), or for the developer with
+        ``merge_request=True`` a FollowUp, or a string explaining why no follow-up is needed.
+        """
         if self.config.agent.role == "reviewer":
             mr = self.forge.get_merge_request(project, iid)
             mr.notes = self.forge.load_mr_notes(mr)
             return mr
+        if merge_request:
+            from .followup import FollowUpSource
+
+            mr = self.forge.get_merge_request(project, iid)
+            fu, why = FollowUpSource(self.config, self.forge, self.state).analyze(mr, self.forge.list_mr_discussions(mr))
+            return fu if fu is not None else why
         return self.forge.get_issue(project, iid)
+
+    def handler_for(self, item: Any) -> Any:
+        from .followup import FollowUp
+
+        return self.followup_worker if isinstance(item, FollowUp) else self.worker
 
 
 def build_app(cfg: Config) -> App:
@@ -40,11 +57,18 @@ def build_app(cfg: Config) -> App:
 
         worker: Any = ReviewWorker(cfg, forge, runner, state)
         source: Any = ReviewSource(cfg, forge, state)
-    else:
-        from .sources import IssueSource
-        from .worker import IssueWorker
+        service = AgentService(cfg, source, worker.process, state)
+        return App(cfg, forge, state, worker, service)
 
-        worker = IssueWorker(cfg, forge, runner, state)
-        source = IssueSource(cfg, forge, state)
-    service = AgentService(cfg, source, worker.process, state)
-    return App(cfg, forge, state, worker, service)
+    from .followup import FollowUp, FollowUpWorker
+    from .sources import DeveloperSource
+    from .worker import IssueWorker
+
+    worker = IssueWorker(cfg, forge, runner, state)
+    followup_worker = FollowUpWorker(cfg, forge, runner, state)
+
+    def dispatch(item: Any) -> Any:
+        return followup_worker.process(item) if isinstance(item, FollowUp) else worker.process(item)
+
+    service = AgentService(cfg, DeveloperSource(cfg, forge, state), dispatch, state)
+    return App(cfg, forge, state, worker, service, followup_worker)

@@ -180,6 +180,16 @@ class GitWorkspace:
             raise GitError(f"Merge request head moved during review (expected {head_sha[:12]}, got {fetched[:12]})")
         self.git("checkout", "--detach", head_sha)
 
+    def adopt_branch(self, name: str) -> None:
+        """Continue work on an existing agent branch that was cloned with ``clone(url, name)``."""
+        if self.read_only:
+            raise GuardrailViolation("Read-only workspace: branches can't be adopted for pushing")
+        self._assert_agent_branch(name)
+        current = self.current_branch()
+        if current != name:
+            raise GuardrailViolation(f"Cloned branch is {current!r}, expected {name!r}")
+        self.branch = name
+
     def create_branch(self, name: str) -> None:
         if self.read_only:
             raise GuardrailViolation("Read-only workspace: branches can't be created")
@@ -271,14 +281,20 @@ class GitWorkspace:
             if rc != 0:
                 raise GuardrailViolation("HEAD no longer descends from the base commit; refusing to push")
 
-    def push(self, url: str) -> None:
+    def push(self, url: str, *, force: bool = True) -> None:
+        """Push HEAD to the agent branch.
+
+        ``force=True`` (new work) may replace a stale branch left by an earlier failed attempt;
+        it's limited to the agent's own prefixed branch. ``force=False`` (follow-up commits on an
+        open merge request) only fast-forwards, so it never discards commits someone else pushed.
+        """
         self.verify_before_push()
         assert self.branch is not None
         # Re-install the hook in case the agent removed it, then push an explicit refspec
-        # to an explicit URL. Forcing is limited to the agent's own prefixed branch so a
-        # retried issue can replace a stale branch from an earlier failed attempt.
+        # to an explicit URL.
         self.install_guard_hook()
-        self.git("push", "--porcelain", url, f"+HEAD:refs/heads/{self.branch}", authenticated=True)
+        refspec = f"{'+' if force else ''}HEAD:refs/heads/{self.branch}"
+        self.git("push", "--porcelain", url, refspec, authenticated=True)
         log.info("Pushed %s", self.branch)
 
     def cleanup(self) -> None:
