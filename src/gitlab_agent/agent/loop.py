@@ -50,6 +50,15 @@ TEXT_TOOL_CALL_NUDGE = (
 )
 
 
+def model_label(requested: str | None, served: str | None = None) -> str:
+    """`alias` or `alias` → `served model`, for comment footers."""
+    if not requested and not served:
+        return ""
+    if served and requested and served != requested:
+        return f"model `{requested}` → `{served}`"
+    return f"model `{requested or served}`"
+
+
 @dataclass
 class Control:
     """What a control-tool handler returns: the tool message, and whether the run is over."""
@@ -65,7 +74,13 @@ class LoopResult:
     usage: dict[str, int] = field(default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0})
     detail: str = ""
     last_text: str = ""
+    model: str = ""          # model requested for this run (tasking override or the configured default)
+    served_model: str = ""   # model the gateway reported serving (e.g. the provider model behind an alias)
     messages: list[dict[str, Any]] = field(default_factory=list, repr=False)  # the conversation, for hand-off
+
+    @property
+    def model_text(self) -> str:
+        return model_label(self.model, self.served_model)
 
     def record(self) -> dict[str, Any]:
         return {k: v for k, v in self.__dict__.items() if k != "messages"}
@@ -82,6 +97,12 @@ class AgentResult:
     usage: dict[str, int] = field(default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0})
     detail: str = ""
     handoff: str = ""  # model-written progress note when the run ran out of budget or got stuck
+    model: str = ""
+    served_model: str = ""
+
+    @property
+    def model_text(self) -> str:
+        return model_label(self.model, self.served_model)
 
 
 class Transcript:
@@ -178,7 +199,7 @@ class AgentRunner:
         schemas = [t.schema() for t in tools.values()]
         for m in messages:
             transcript.write("message", m)
-        result = LoopResult(status=EXHAUSTED, messages=messages)
+        result = LoopResult(status=EXHAUSTED, messages=messages, model=model or self.llm.cfg.model)
         deadline = time.monotonic() + self.cfg.max_runtime_minutes * 60
         nudges = 0
         warn_at = sorted({max(1, int(max_iterations * f)) for f in self.cfg.budget_warning_fractions
@@ -208,6 +229,8 @@ class AgentRunner:
                 return result
             for k, v in turn.usage.items():
                 result.usage[k] = result.usage.get(k, 0) + v
+            if turn.model:
+                result.served_model = turn.model
             messages.append(turn.as_message())
             transcript.write("message", {**turn.as_message(), "finish_reason": turn.finish_reason})
 
@@ -378,6 +401,7 @@ class AgentRunner:
                   "if you cannot complete it call `give_up`.",
         )
         result.iterations, result.usage = loop.iterations, loop.usage
+        result.model, result.served_model = loop.model, loop.served_model
         metadata = {"agent": self.agent_name, "role": "developer", "instance": self.instance_id, "issue": issue.ref}
         if loop.status in (EXHAUSTED, STUCK):
             result.status, result.detail = EXHAUSTED, loop.detail

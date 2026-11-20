@@ -83,12 +83,13 @@ class ReviewWorker:
                 text = text.replace(secret, "****")
         return text
 
-    def _footer(self, mr: MergeRequest, iterations: int, usage: dict[str, int]) -> str:
+    def _footer(self, mr: MergeRequest, iterations: int, usage: dict[str, int], model_text: str = "") -> str:
         bits = [f"reviewed commit `{mr.sha[:8]}`"]
         if mr.head_pipeline:
             bits.append(f"pipeline #{mr.head_pipeline.id} {mr.head_pipeline.status}")
         bits.append(f"🤖 {self.cfg.agent.name} (`{self.cfg.agent.instance_id}`)")
-        bits.append(f"model `{self.cfg.llm.model}`")
+        if model_text:
+            bits.append(model_text)
         if iterations:
             bits.append(f"{iterations} iterations")
         tokens = usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
@@ -219,12 +220,13 @@ class ReviewWorker:
         if loop.status != DONE or "summary" not in submitted:
             raise ReviewIncomplete(loop.detail or f"model stopped without calling submit_review ({loop.status})")
 
-        outcome = self._publish(mr, parsed, submitted, max_comments, loop.iterations, loop.usage, dry_run)
+        outcome = self._publish(mr, parsed, submitted, max_comments, loop.iterations, loop.usage, dry_run,
+                                model_text=loop.model_text)
         transcript.write("result", {"status": outcome.status, "review": outcome.review})
         return outcome
 
     def _publish(self, mr: MergeRequest, parsed: ParsedDiff, review: dict[str, Any], max_comments: int,
-                 iterations: int, usage: dict[str, int], dry_run: bool) -> ReviewOutcome:
+                 iterations: int, usage: dict[str, int], dry_run: bool, model_text: str = "") -> ReviewOutcome:
         rv = self.cfg.review
         comments: list[ReviewComment] = sorted(review["comments"], key=lambda c: _SEVERITY_ORDER[c.severity])
         omitted = max(0, len(comments) - max_comments)
@@ -305,7 +307,7 @@ class ReviewWorker:
             parts += ["", f"{' '.join(rv.mention_on_approve)}: ready for human review."]
         if handed_to:
             parts += ["", "Requested human review from " + ", ".join(f"@{u}" for u in handed_to) + "."]
-        parts += ["", "---", self._footer(mr, iterations, usage), marker(mr.sha, verdict)]
+        parts += ["", "---", self._footer(mr, iterations, usage, model_text), marker(mr.sha, verdict)]
 
         L = rv.labels
         self._set_labels(mr, L.concerns if has_concerns else (L.approved if approval == "approved" else ""))

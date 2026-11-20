@@ -34,6 +34,7 @@ class AssistantTurn:
     tool_calls: list[ToolCall]
     finish_reason: str | None
     usage: dict[str, int] = field(default_factory=dict)
+    model: str | None = None  # model name reported by the gateway (may differ from the requested alias)
 
     def as_message(self) -> dict[str, Any]:
         msg: dict[str, Any] = {"role": "assistant", "content": self.content or ""}
@@ -110,7 +111,8 @@ class LLMClient:
                 "prompt_tokens": resp.usage.prompt_tokens or 0,
                 "completion_tokens": resp.usage.completion_tokens or 0,
             }
-        return AssistantTurn(content=msg.content, tool_calls=calls, finish_reason=choice.finish_reason, usage=usage)
+        return AssistantTurn(content=msg.content, tool_calls=calls, finish_reason=choice.finish_reason, usage=usage,
+                             model=getattr(resp, "model", None) or None)
 
     def ping(self) -> str:
         """Lightweight connectivity check used by `gitlab-agent check`."""

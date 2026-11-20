@@ -444,6 +444,7 @@ class FakeLLM(_Server):
         self.script = list(script)
         self.requests: list[dict[str, Any]] = []
         self.headers: list[dict[str, str]] = []
+        self.served_model: str | None = None  # model name to report back; default echoes the request
         self._calls = itertools.count(1)
         super().__init__(_LLMHandler)
 
@@ -465,7 +466,8 @@ class FakeLLM(_Server):
             ]}
             finish = "tool_calls"
         return {
-            "id": "chatcmpl-test", "object": "chat.completion", "created": 0, "model": req.get("model"),
+            "id": "chatcmpl-test", "object": "chat.completion", "created": 0,
+            "model": self.served_model or req.get("model"),
             "choices": [{"index": 0, "finish_reason": finish, "message": message}],
             "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
         }

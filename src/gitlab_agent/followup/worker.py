@@ -139,10 +139,12 @@ class FollowUpWorker:
             return
         self.forge.comment_mr(fu.mr, self._redact(body))
 
-    def _footer(self, iterations: int = 0, usage: dict[str, int] | None = None) -> str:
+    def _footer(self, iterations: int = 0, usage: dict[str, int] | None = None, loop: Any = None) -> str:
         bits = [f"🤖 {self.cfg.agent.name} (`{self.cfg.agent.instance_id}`)"]
+        if loop is not None and loop.model_text:
+            bits.append(loop.model_text)
         if iterations:
-            bits += [f"model `{self.cfg.llm.model}`", f"{iterations} iterations"]
+            bits.append(f"{iterations} iterations")
         tokens = sum((usage or {}).values())
         if tokens:
             bits.append(f"{tokens:,} tokens")
@@ -197,7 +199,7 @@ class FollowUpWorker:
         log.info("Follow-up on %s: %s %s", fu.ref, outcome.status, outcome.detail[:200])
         return outcome
 
-    def _failed(self, fu: FollowUp, detail: str, dry_run: bool, handoff: str = "") -> FollowUpOutcome:
+    def _failed(self, fu: FollowUp, detail: str, dry_run: bool, handoff: str = "", loop: Any = None) -> FollowUpOutcome:
         if dry_run:
             return FollowUpOutcome(FAILED, fu.ref, fu.mr.sha, detail=detail)
         attempts = self.state.bump_attempts(f"followup:{fu.ref}@{fu.mr.sha}")
@@ -207,7 +209,7 @@ class FollowUpWorker:
                                 "the merge request.", dry_run, allow_resolve=False)
         notes = f"**Where I got to:**\n\n{handoff}\n\n" if handoff else ""
         body = (f"### 🤖 Follow-up: couldn't complete\n\nI tried {attempts} times to work on this merge request "
-                f"and couldn't finish, so it needs a human.\n\n```\n{detail[-1500:]}\n```\n\n{notes}{self._footer()}\n"
+                f"and couldn't finish, so it needs a human.\n\n```\n{detail[-1500:]}\n```\n\n{notes}{self._footer(loop=loop)}\n"
                 + followup_marker(action="error", pipeline=fu.pipeline.id if fu.pipeline else None,
                                   sha=fu.mr.sha, upto=self._upto(fu)))
         try:
@@ -312,9 +314,9 @@ class FollowUpWorker:
                 self._note(fu, (f"### 🤖 Follow-up: partial progress\n\nI ran out of budget ({detail}) before "
                                 f"finishing, but my changes make more of the required checks pass, so I pushed them as "
                                 f"{sha[:8]}. I'll continue from here after the new pipeline runs.{notes}\n\n"
-                                f"{self._footer(loop.iterations, loop.usage)}"), dry_run)
+                                f"{self._footer(loop.iterations, loop.usage, loop)}"), dry_run)
                 return FollowUpOutcome(PARTIAL, fu.ref, mr.sha, pushed_sha=sha, detail=detail)
-        return self._failed(fu, detail, dry_run, handoff=handoff)
+        return self._failed(fu, detail, dry_run, handoff=handoff, loop=loop)
 
     # ------------------------------------------------------------------ round
     def _process(self, fu: FollowUp, dry_run: bool, holder: dict[str, GitWorkspace]) -> FollowUpOutcome:
@@ -436,7 +438,7 @@ class FollowUpWorker:
         if loop.status != DONE or result.get("kind") not in ("finish", "give_up"):
             raise RuntimeError(result.get("detail") or loop.detail or f"agent stopped without finishing ({loop.status})")
         self.state.clear_handoff(fu.ref)
-        footer = self._footer(loop.iterations, loop.usage)
+        footer = self._footer(loop.iterations, loop.usage, loop)
         pipeline_id = fu.pipeline.id if fu.pipeline and failed_jobs else None
         upto = self._upto(fu)
 

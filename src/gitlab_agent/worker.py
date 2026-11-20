@@ -82,7 +82,7 @@ class IssueWorker:
     def _footer(self, result: AgentResult | None) -> str:
         bits = [f"🤖 {self.cfg.agent.name} (`{self.cfg.agent.instance_id}`)"]
         if result:
-            bits.append(f"model `{self.cfg.llm.model}`")
+            bits.append(result.model_text or f"model `{self.cfg.llm.model}`")
             bits.append(f"{result.iterations} iterations")
             tokens = result.usage.get("prompt_tokens", 0) + result.usage.get("completion_tokens", 0)
             if tokens:
