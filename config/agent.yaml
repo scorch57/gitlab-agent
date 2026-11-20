@@ -79,6 +79,7 @@ runner:
   repeat_stop_threshold: 5              # ...this often: end the round as stuck (with a hand-off note)
   consecutive_error_warning: 6
   handoff_on_exhaustion: true           # out of budget/stuck: write a hand-off note for humans and the next try
+  parse_text_tool_calls: true           # run complete tool calls a model writes as text (common with small local models)
   allow_shell: true
   forbidden_paths:          # changes here are discarded before commit
     - ".gitlab-ci.yml"

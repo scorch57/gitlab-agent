@@ -83,7 +83,7 @@ def test_cut_off_and_text_tool_calls_are_explained_to_the_model(build, gitlab, t
     gitlab.add_issue(1, 1, "Add calc")
     service, *_, llm = build([
         {"content": '{"name": "write_file", "arguments": {"path": "calc.py", "content": "def', "finish_reason": "length"},
-        '{"name": "write_file", "arguments": {"path": "calc.py", "content": "x = 1"}}',
+        '{"name": "write_file", "arguments": {"path": "calc.py", "content": "x = 1"',   # malformed: can't be run
         [("write_file", {"path": "calc.py", "content": "x = 1\n"})],
         [("finish", {"summary": "done", "commit_message": "feat: calc"})],
     ])
@@ -92,6 +92,61 @@ def test_cut_off_and_text_tool_calls_are_explained_to_the_model(build, gitlab, t
     user_msgs = [m["content"] for m in llm.requests[-1]["messages"] if m["role"] == "user"]
     assert any("was cut off because it was too long" in m for m in user_msgs)
     assert any("wrote a tool call as plain text" in m for m in user_msgs)
+
+
+def test_well_formed_text_tool_calls_are_run(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Add calc")
+    service, *_, llm = build([
+        '{"name": "write_file", "arguments": {"path": "calc.py", "content": "def add(a, b):\\n    return a + b\\n"}}',
+        '<tool_call>\n{"name": "finish", "arguments": {"summary": "added add()", "commit_message": "feat: calc"}}\n</tool_call>',
+    ])
+    (outcome,) = service.run_once()
+    assert outcome.status == "mr_opened"
+    repo = gitlab.projects[1]["http_url_to_repo"]
+    assert "return a + b" in git("show", f"{gitlab.mrs[-1]['source_branch']}:calc.py", cwd=repo)
+    msgs = llm.requests[1]["messages"]
+    turn = [m for m in msgs if m["role"] == "assistant"][-1]
+    assert turn["tool_calls"][0]["function"]["name"] == "write_file"   # stored as a real tool call
+    tool = [m for m in msgs if m["role"] == "tool"][-1]
+    assert tool["tool_call_id"] == turn["tool_calls"][0]["id"]          # with its result paired to it
+    assert steers(llm, "plain text") == 0
+
+
+def test_fenced_text_tool_call_is_run_but_unknown_tool_is_not(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Add calc")
+    service, *_, llm = build([
+        '{"name": "rm_everything", "arguments": {}}',
+        '```json\n{"name": "write_file", "arguments": {"path": "calc.py", "content": "x = 1\\n"}}\n```',
+        [("finish", {"summary": "done", "commit_message": "feat: calc"})],
+    ])
+    (outcome,) = service.run_once()
+    assert outcome.status == "mr_opened"
+    assert steers(llm, "wrote a tool call as plain text") == 1          # only the unknown tool was refused
+
+
+def test_repeated_unusable_text_tool_calls_are_reported_as_a_model_problem(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Add calc")
+    bad = '{"name": "search", "arguments": {"pattern": "TODO|FIXME", "path": "src"'
+    service, *_ = build([bad] * 4)
+    (outcome,) = service.run_once()
+    assert outcome.status == "failed"
+    labels = gitlab.issues[(1, 1)]["labels"]
+    assert "agent::failed" in labels and "agent::needs-info" not in labels
+    comment = gitlab.comments(1, 1)[-1]
+    assert "tool calls as plain text" in comment and "supports_function_calling" in comment
+    assert bad not in comment                                           # not presented as a question
+
+
+def test_text_tool_call_recovery_can_be_disabled(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Add calc")
+    service, *_, llm = build([
+        '{"name": "write_file", "arguments": {"path": "calc.py", "content": "x = 1"}}',
+        [("write_file", {"path": "calc.py", "content": "x = 1\n"})],
+        [("finish", {"summary": "done", "commit_message": "feat: calc"})],
+    ], runner__parse_text_tool_calls=False)
+    (outcome,) = service.run_once()
+    assert outcome.status == "mr_opened"
+    assert steers(llm, "wrote a tool call as plain text") == 1
 
 
 def test_empty_list_arguments_are_accepted(build, gitlab, tmp_path):
@@ -229,3 +284,18 @@ def test_comment_after_give_up_brings_back_the_pipeline_failure(build, gitlab, t
     task = llm.requests[3]["messages"][1]["content"]
     assert "assert add(2, 3) == 5" in task                               # job log included as context
     assert "Please fix the compile errors." in task
+
+
+def test_parse_text_tool_calls_only_accepts_complete_known_calls():
+    from gitlab_agent.agent import parse_text_tool_calls as parse
+    known = {"search", "finish"}
+    assert [c.name for c in parse('[{"name": "search", "arguments": {}}, {"function": {"name": "finish", '
+                                  '"arguments": "{\\"summary\\": \\"s\\"}"}}]', known)] == ["search", "finish"]
+    assert parse('{"name": "search", "parameters": {"pattern": "x"}}', known)[0].arguments == {"pattern": "x"}
+    assert parse('{"name": "search", "arguments": {}}\n{"name": "finish", "arguments": {}}', known)
+    for text in ['I will search: {"name": "search", "arguments": {}}',   # prose around it
+                 '{"name": "search", "arguments": "not json"}',
+                 '{"name": "search", "arguments": [1]}',
+                 '<tool_call>{"name": "search", "arguments": {}}</tool_call> then more',
+                 'just an answer']:
+        assert parse(text, known) is None, text

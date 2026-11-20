@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,10 +45,71 @@ TRUNCATED_NUDGE = (
     "one call: create it in small parts (write a short skeleton, then add to it with edit_file), and keep each "
     "tool call's arguments short."
 )
+TOOL_CALLING_PROBLEM = (
+    "The model kept writing tool calls as plain text instead of using tool calling, so none of them ran and no "
+    "work was done. This is a model/gateway setup problem, not a problem with the issue. Check that the model "
+    "supports tool calling through the gateway (for LiteLLM + Ollama: the `ollama_chat/` prefix and "
+    "`model_info: supports_function_calling: true`), and that its context window is large enough to hold the "
+    "instructions (Ollama: OLLAMA_CONTEXT_LENGTH)."
+)
 TEXT_TOOL_CALL_NUDGE = (
     "You wrote a tool call as plain text, so nothing ran. Call tools through the tool-calling interface instead "
     "of typing JSON. If the call was very long, split the work into several smaller calls."
 )
+
+
+_TOOL_CALL_TAG_RX = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S)
+_FENCE_RX = re.compile(r"^```(?:json|tool_call|tool)?\s*\n?(.*?)\n?```$", re.S)
+
+
+def parse_text_tool_calls(text: str, allowed: set[str]) -> list[ToolCall] | None:
+    """Recover tool calls a model wrote as text. Returns None unless the text is entirely well-formed
+    calls to known tools: `{"name": ..., "arguments": {...}}` (bare, in a ```json fence, as a list, one
+    per line, or in <tool_call>…</tool_call> tags)."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    tagged = _TOOL_CALL_TAG_RX.findall(text)
+    if tagged:
+        if _TOOL_CALL_TAG_RX.sub("", text).strip():
+            return None  # tags mixed with other prose: don't guess
+        chunks = tagged
+    else:
+        fence = _FENCE_RX.match(text)
+        body = fence.group(1).strip() if fence else text
+        if not body.startswith(("{", "[")):
+            return None
+        chunks = [body]
+
+    items: list[Any] = []
+    for chunk in chunks:
+        try:
+            parsed = json.loads(chunk)
+        except ValueError:
+            try:  # one JSON object per line
+                parsed = [json.loads(line) for line in chunk.splitlines() if line.strip()]
+            except ValueError:
+                return None
+        items.extend(parsed if isinstance(parsed, list) else [parsed])
+
+    calls: list[ToolCall] = []
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = fn.get("name")
+        args = fn.get("arguments", fn.get("parameters", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args) if args.strip() else {}
+            except ValueError:
+                return None
+        if args is None or args == []:
+            args = {}
+        if not isinstance(name, str) or name not in allowed or not isinstance(args, dict):
+            return None
+        calls.append(ToolCall(id="", name=name, arguments=args, raw_arguments=json.dumps(args)))
+    return calls or None
 
 
 def model_label(requested: str | None, served: str | None = None) -> str:
@@ -74,6 +136,7 @@ class LoopResult:
     usage: dict[str, int] = field(default_factory=lambda: {"prompt_tokens": 0, "completion_tokens": 0})
     detail: str = ""
     last_text: str = ""
+    text_tool_call_failures: int = 0  # turns where the model wrote an unusable tool call as text
     model: str = ""          # model requested for this run (tasking override or the configured default)
     served_model: str = ""   # model the gateway reported serving (e.g. the provider model behind an alias)
     messages: list[dict[str, Any]] = field(default_factory=list, repr=False)  # the conversation, for hand-off
@@ -177,8 +240,10 @@ class AgentRunner:
     # ------------------------------------------------------------------ engine
     @staticmethod
     def _looks_like_text_tool_call(text: str) -> bool:
+        if "<tool_call>" in text:
+            return True
         t = text.strip().lstrip("`").removeprefix("json").strip()
-        return t.startswith("{") and '"name"' in t[:200] and ('"arguments"' in t or '"parameters"' in t)
+        return t.startswith(("{", "[")) and '"name"' in t[:300] and ('"arguments"' in t or '"parameters"' in t)
 
     def run_loop(
         self,
@@ -234,6 +299,16 @@ class AgentRunner:
             messages.append(turn.as_message())
             transcript.write("message", {**turn.as_message(), "finish_reason": turn.finish_reason})
 
+            if not turn.tool_calls and self.cfg.parse_text_tool_calls and turn.finish_reason != "length":
+                recovered = parse_text_tool_calls(turn.content or "", set(tools) | set(controls))
+                if recovered:
+                    for i, call in enumerate(recovered):
+                        call.id = f"textcall_{iteration}_{i}"
+                    turn.tool_calls = recovered
+                    turn.content = ""
+                    messages[-1] = turn.as_message()   # keep the conversation valid: a real tool-call turn
+                    transcript.write("text_tool_calls_recovered", [c.name for c in recovered])
+
             if not turn.tool_calls:
                 text = (turn.content or "").strip()
                 if turn.finish_reason == "length":
@@ -241,10 +316,13 @@ class AgentRunner:
                     continue
                 nudges += 1
                 result.last_text = text
+                looks_like_call = self._looks_like_text_tool_call(text)
+                if looks_like_call:
+                    result.text_tool_call_failures += 1
                 if nudges > max_nudges:
                     result.status = TEXT_ONLY
                     break
-                steer(TEXT_TOOL_CALL_NUDGE if self._looks_like_text_tool_call(text) else nudge, "nudge")
+                steer(TEXT_TOOL_CALL_NUDGE if looks_like_call else nudge, "nudge")
                 continue
             nudges = 0
 
@@ -411,7 +489,9 @@ class AgentRunner:
         elif loop.status == TEXT_ONLY:
             changed = bool(has_changes and has_changes())
             result.summary = result.detail = loop.last_text
-            if not changed:
+            if not changed and loop.text_tool_call_failures:
+                result.status, result.detail = ERROR, TOOL_CALLING_PROBLEM
+            elif not changed:
                 result.status = GAVE_UP
             else:
                 # The model stopped without calling `finish`: its changes still have to pass verification.

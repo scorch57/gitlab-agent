@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from ..agent import DONE, AgentRunner, Control, Transcript, merge_tools
+from ..agent import DONE, TEXT_ONLY, AgentRunner, Control, Transcript, merge_tools
+from ..agent.loop import TOOL_CALLING_PROBLEM
 from ..agent.tools import readonly_tools
 from ..config import Config
 from ..forge.base import Forge, MergeRequest
@@ -218,6 +219,8 @@ class ReviewWorker:
         )
         # Never approve on anything other than an explicit, completed submit_review.
         if loop.status != DONE or "summary" not in submitted:
+            if loop.status == TEXT_ONLY and loop.text_tool_call_failures:
+                raise ReviewIncomplete(TOOL_CALLING_PROBLEM)
             raise ReviewIncomplete(loop.detail or f"model stopped without calling submit_review ({loop.status})")
 
         outcome = self._publish(mr, parsed, submitted, max_comments, loop.iterations, loop.usage, dry_run,

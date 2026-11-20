@@ -13,9 +13,10 @@ from .loop import (
     LoopResult,
     Transcript,
     merge_tools,
+    parse_text_tool_calls,
 )
 
 __all__ = [
-    "AgentRunner", "AgentResult", "Control", "LoopResult", "Transcript", "merge_tools",
+    "AgentRunner", "AgentResult", "Control", "LoopResult", "Transcript", "merge_tools", "parse_text_tool_calls",
     "COMPLETED", "GAVE_UP", "EXHAUSTED", "VERIFY_FAILED", "ERROR", "DONE", "TEXT_ONLY", "STUCK",
 ]

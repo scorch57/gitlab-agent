@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from ..agent import DONE, EXHAUSTED, STUCK, AgentRunner, Control, Transcript, merge_tools
+from ..agent import DONE, EXHAUSTED, STUCK, TEXT_ONLY, AgentRunner, Control, Transcript, merge_tools
+from ..agent.loop import TOOL_CALLING_PROBLEM
 from ..agent.prompts import build_system_prompt
 from ..agent.tools import FINISH, GIVE_UP, builtin_tools, make_run_checks
 from ..agent.tools.base import Tool, truncate
@@ -436,6 +437,8 @@ class FollowUpWorker:
         if loop.status in (EXHAUSTED, STUCK):
             return self._out_of_budget(fu, gw, repo.clone_url, loop, tools, tasking, ctx, baseline_passing, dry_run)
         if loop.status != DONE or result.get("kind") not in ("finish", "give_up"):
+            if loop.status == TEXT_ONLY and loop.text_tool_call_failures:
+                raise RuntimeError(TOOL_CALLING_PROBLEM)
             raise RuntimeError(result.get("detail") or loop.detail or f"agent stopped without finishing ({loop.status})")
         self.state.clear_handoff(fu.ref)
         footer = self._footer(loop.iterations, loop.usage, loop)

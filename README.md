@@ -137,7 +137,9 @@ Weaker or misconfigured models fail in recognisable ways, so the loop watches fo
 | The same tool call returns the same result `runner.repeat_warning_threshold` (3) times | The model is told to stop repeating it and to re-read and re-check. At `runner.repeat_stop_threshold` (5) the round ends as **stuck** instead of using up the budget |
 | `runner.consecutive_error_warning` (6) tool errors in a row | The model is told to stop and re-read the errors |
 | Budget running low (75% and 90% of `max_iterations` by default) | The model is told how many steps are left and to finish with what works, or explain what's blocking it |
-| A response cut off at the output-token limit, or a tool call written as plain text | The model is told what happened and to write large files in smaller pieces |
+| A response cut off at the output-token limit | The model is told what happened and to write large files in smaller pieces |
+| A **complete** tool call written as plain text (bare JSON, a ```` ```json ```` block, or `<tool_call>` tags) naming a real tool | It's run as a normal tool call, with the same checks (`runner.parse_text_tool_calls`) |
+| A partial or garbled text tool call, or one naming an unknown tool | The model is told to use the tool-calling interface. If the run ends this way with no changes, the issue is labelled `agent::failed` with a note that the **model's tool-calling setup** needs checking, not `agent::needs-info` |
 | `edit_file` can't find its text | The error says if the change is already in the file, or shows the closest matching lines to copy from |
 | The model stops without calling `finish` | Its changes **must still pass** the tasking `verify` commands, or no merge request is opened |
 | In a follow-up, the model tries to `give_up` because of build/lint/test errors in its own code | The first `give_up` is refused with step-by-step "fix your errors" guidance; a second one (ideally quoting a genuinely unclear requirement) is accepted (`followup.challenge_first_give_up`) |

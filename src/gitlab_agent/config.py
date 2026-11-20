@@ -168,6 +168,9 @@ class RunnerSection(BaseModel):
     # When a round runs out of budget or gets stuck, ask the model for a short hand-off note
     # (what it found, what's left). It's posted for humans and given to the next attempt.
     handoff_on_exhaustion: bool = True
+    # Some models (often small local ones) write tool calls as text instead of using tool calling.
+    # When such text is a complete, valid call to a known tool, run it as a normal tool call.
+    parse_text_tool_calls: bool = True
     allow_shell: bool = True
     # Regexes; a run_command matching any of these is refused. The orchestrator owns all pushes.
     denied_command_patterns: list[str] = Field(
