@@ -128,6 +128,20 @@ Without `verify` commands, `commit_fix` commits without checking.
 didn't. It replies in **every** open thread and resolves only the ones it actually addressed;
 general comments are answered in its summary note.
 
+**Ready for review.** The developer opens merge requests as drafts. When a draft's pipeline passes for
+its head commit and there's nothing left to follow up, the developer takes it out of draft (removes the
+`Draft:` title prefix) and posts a short "ready for review" note
+(`followup.mark_ready_when_pipeline_passes`). It does this once per commit, so if a human puts it back
+into draft it stays that way until the agent pushes again. It also leaves the draft alone when it asked
+for help or gave up on that commit. With `review.skip_drafts: true` on the reviewer agent, the reviewer
+waits for this before reviewing.
+
+**Reviewer findings come back to the developer.** The reviewer agent's inline comments are unresolved
+threads and its "concerns" summary is a general comment, both from another user, so the developer's next
+poll picks them up like any human feedback: it fixes or explains, replies in each thread, and pushes.
+Once the new commit's pipeline passes, the reviewer reviews it again. Approvals need no response. This
+only works if the two agents use **different GitLab users**: the developer ignores its own comments.
+
 **After a round** it pushes a normal fast-forward commit to the same branch. It never force-pushes,
 so if someone else pushed in the meantime, the push is rejected and the round is retried later.
 It then posts a summary note, and the new pipeline (and the reviewer agent) pick up the new commit.
@@ -254,7 +268,9 @@ and the `tasking-review/` directory; in compose, run `docker compose --profile r
 * this agent hasn't already reviewed that head commit.
 * it isn't authored by the reviewer itself or by anyone in `review.skip_authors`, and it
   passes the label filters (`selection.exclude_labels` defaults to `skip-agent-review`).
-  Drafts are included by default (`review.skip_drafts`) because the developer agent opens drafts.
+  Drafts are included by default (`review.skip_drafts`). Set it to `true` when the developer agent marks its
+  merge requests ready once their pipeline passes (`followup.mark_ready_when_pipeline_passes`, on by
+  default), so reviews start when the work is ready.
 
 An MR that hasn't changed is never reviewed twice; a new push gets a fresh review once its
 pipeline is green. The record lives in GitLab: each review note carries a hidden

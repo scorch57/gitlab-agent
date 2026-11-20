@@ -27,7 +27,7 @@ selection:
 review:
   pipeline_statuses: ["success"]
   require_pipeline: true
-  skip_drafts: false        # the developer agent opens drafts; keep false to review them
+  skip_drafts: true         # wait until the developer marks its draft ready (pipeline passed)
   skip_authors: []          # e.g. ["renovate-bot"]
   approve_when_clean: true
   unapprove_on_concerns: true

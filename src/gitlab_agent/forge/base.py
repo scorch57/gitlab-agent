@@ -211,6 +211,10 @@ class Forge(Protocol):
 
     def update_mr_labels(self, mr: MergeRequest, add: list[str], remove: list[str]) -> None: ...
 
+    def mark_mr_ready(self, mr: MergeRequest) -> str:
+        """Take the merge request out of draft. Returns the new title."""
+        ...
+
     def add_mr_reviewers(self, mr: MergeRequest, usernames: list[str]) -> list[str]: ...
 
     # ---- merge request follow-up (developer role)

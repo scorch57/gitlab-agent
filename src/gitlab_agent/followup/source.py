@@ -152,6 +152,30 @@ class FollowUpSource:
             streak += 1
         return streak
 
+    # ------------------------------------------------------------------ draft -> ready
+    def mark_ready_if_green(self, mr: MergeRequest, discussions: list[Discussion]) -> bool:
+        """Take a draft MR out of draft once its head commit's pipeline passed and nothing is left to do.
+
+        Called only when `analyze` found no follow-up work. Skipped when the agent asked for help or
+        gave up on this commit (a human needs to look first), or already marked this commit ready.
+        """
+        if not (self.cfg.followup.mark_ready_when_pipeline_passes and mr.draft):
+            return False
+        p = mr.head_pipeline
+        if not (p and p.sha == mr.sha and p.status == "success"):
+            return False
+        me = self.forge.whoami()
+        mine = [m for d in discussions for n in d.notes
+                if n.author_username == me.username and not n.system for m in parse_markers(n.body)]
+        if any(m.get("sha") == mr.sha and m.get("action") in ("ready", "gave_up", "error", "limit") for m in mine):
+            return False
+        title = self.forge.mark_mr_ready(mr)
+        self.forge.comment_mr(mr, (f"### 🤖 Ready for review\n\n[Pipeline #{p.id}]({p.web_url}) passed for "
+                                   f"{mr.sha[:8]}, so I've marked this merge request as ready for review.\n\n"
+                                   + followup_marker(action="ready", pipeline=p.id, sha=mr.sha)))
+        log.info("Marked %s ready for review (pipeline #%s passed): %s", mr.ref, p.id, title)
+        return True
+
     # ------------------------------------------------------------------ work source
     def find_work(self, active: set[str], limit: int) -> list[FollowUp]:
         if not self.cfg.followup.enabled:
@@ -162,9 +186,14 @@ class FollowUpSource:
             if summary.ref in active or not summary.source_branch.startswith(prefix):
                 continue
             mr = self.forge.get_merge_request(summary.project_id, summary.iid)
-            fu, why = self.analyze(mr, self.forge.list_mr_discussions(mr))
+            discussions = self.forge.list_mr_discussions(mr)
+            fu, why = self.analyze(mr, discussions)
             if fu is None:
                 log.debug("No follow-up for %s: %s", mr.ref, why)
+                try:
+                    self.mark_ready_if_green(mr, discussions)
+                except Exception:
+                    log.exception("Could not mark %s ready for review", mr.ref)
                 continue
             log.info("Follow-up needed on %s: %s", mr.ref, why)
             ready.append(fu)

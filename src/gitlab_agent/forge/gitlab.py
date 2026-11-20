@@ -223,6 +223,23 @@ class _ReviewMixin(_FollowUpMixin):
         if data:
             self.gl.projects.get(mr.project_id, lazy=True).mergerequests.update(mr.iid, data)
 
+    def mark_mr_ready(self, mr: MergeRequest) -> str:
+        title = strip_draft_prefix(mr.title)
+        self.gl.projects.get(mr.project_id, lazy=True).mergerequests.update(mr.iid, {"title": title})
+        return title
+
+
+_DRAFT_PREFIX_RX = re.compile(r"^\s*(?:\[draft\]|\(draft\)|draft:|draft\s+-|\[wip\]|\(wip\)|wip:|draft\b)\s*", re.I)
+
+
+def strip_draft_prefix(title: str) -> str:
+    """`Draft: [WIP] Fix x` -> `Fix x`. GitLab derives the draft state from these title prefixes."""
+    while True:
+        stripped = _DRAFT_PREFIX_RX.sub("", title, count=1)
+        if stripped == title or not stripped.strip():
+            return title.strip()
+        title = stripped
+
 
 class GitLabForge(_ReviewMixin):
     def __init__(self, config: Config, client: gitlab.Gitlab | None = None):

@@ -236,6 +236,11 @@ class FollowUpSection(BaseModel):
     # Pipeline failures are split into individual errors and the agent works on one at a time: it fixes the
     # current error, `commit_fix` re-runs the tasking `verify` commands to confirm that error is gone, commits
     # it, and hands out the next. Confirmed fixes are pushed even if other errors remain (partial progress).
+    # When one of the agent's draft merge requests has a passing pipeline for its head commit and nothing
+    # left to follow up, take it out of draft so reviewers (and the reviewer agent with
+    # `review.skip_drafts: true`) know it's ready. Done once per head commit, so a human who turns it
+    # back into a draft isn't overridden until the agent pushes again.
+    mark_ready_when_pipeline_passes: bool = True
     one_error_at_a_time: bool = True
     max_fixes_per_round: int = 0         # stop and push after this many confirmed fixes; 0 = as many as the budget allows
     # Rounds that push confirmed fixes don't count towards max_consecutive_failed_pipelines (they are making
