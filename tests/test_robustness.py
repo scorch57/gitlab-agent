@@ -210,3 +210,22 @@ def test_give_up_challenge_can_be_disabled(build, gitlab, tmp_path):
     service, *_, llm = build([[("give_up", VAGUE)]], followup__challenge_first_give_up=False)
     (outcome,) = service.run_once()
     assert outcome.status == "gave_up" and len(llm.requests) == 1
+
+
+def test_comment_after_give_up_brings_back_the_pipeline_failure(build, gitlab, tmp_path):
+    mr = agent_mr(gitlab, tmp_path)
+    service, *_, llm = build([
+        [("give_up", VAGUE)], [("give_up", VAGUE)],                       # round 1: gives up (after push-back)
+        [("give_up", VAGUE)],                                             # round 2: pushed back again
+        [("edit_file", {"path": "calc.py", "old_string": "a - b", "new_string": "a + b"})],
+        [("finish", {"summary": "Fixed per your comment.", "commit_message": "fix: add",
+                     "pipeline_assessment": "fixed"})],
+    ])
+    assert [o.status for o in service.run_once()] == ["gave_up"]
+    assert service.run_once() == []                                       # pipeline handled; nothing new
+    mr["notes"].append(gitlab.note(gitlab.alice, "The requirements are in #1. Please fix the compile errors."))
+    (outcome,) = service.run_once()
+    assert outcome.status == "fixed"
+    task = llm.requests[3]["messages"][1]["content"]
+    assert "assert add(2, 3) == 5" in task                               # job log included as context
+    assert "Please fix the compile errors." in task

@@ -255,17 +255,36 @@ class FollowUpWorker:
                             f"the CI environment needs a human.\n\n{self._footer()}\n{marker('environment')}"), dry_run)
             return [], [ENVIRONMENT]
 
+        return self._job_logs(project, script), []
+
+    def _job_logs(self, project: int, jobs: list[Job]) -> list[tuple[Job, str]]:
+        limit = self.cfg.followup.max_job_log_chars
         logs = []
-        for j in script[:_MAX_LOGGED_JOBS]:
+        for j in jobs[:_MAX_LOGGED_JOBS]:
             try:
                 raw = self.forge.get_job_log(project, j.id)
             except Exception as exc:
                 raw = f"(could not fetch log: {exc})"
-            tail = raw[-F.max_job_log_chars:]
-            if len(raw) > F.max_job_log_chars:
+            tail = raw[-limit:]
+            if len(raw) > limit:
                 tail = "...(earlier output truncated)\n" + tail
             logs.append((j, tail))
-        return logs, []
+        return logs
+
+    def _context_logs(self, fu: FollowUp) -> list[tuple[Job, str]]:
+        """Logs of a failed head pipeline that was already handled, as context for a feedback-driven round."""
+        p = fu.mr.head_pipeline
+        if not (p and p.sha == fu.mr.sha and p.status == "failed"):
+            return []
+        project = p.project_id or fu.mr.project_id
+        try:
+            jobs = self.forge.list_pipeline_jobs(project, p.id)
+        except Exception:
+            log.warning("Could not list jobs of pipeline #%s for context", p.id)
+            return []
+        env = set(self.cfg.followup.environment_failure_reasons)
+        script = [j for j in jobs if j.status == "failed" and not j.allow_failure and (j.failure_reason or "") not in env]
+        return self._job_logs(project, script)
 
     def _out_of_budget(self, fu: FollowUp, gw: GitWorkspace, push_url: str, loop: Any, tools: dict[str, Tool],
                        tasking: Any, ctx: Any, baseline_passing: int | None, dry_run: bool) -> FollowUpOutcome:
@@ -304,6 +323,9 @@ class FollowUpWorker:
         applied: list[str] = []
         if fu.pipeline:
             failed_jobs, applied = self._triage_pipeline(fu, dry_run)
+        elif fu.threads or fu.comments:
+            # Feedback on an MR whose (already handled) pipeline is still red: include the failures as context.
+            failed_jobs = self._context_logs(fu)
         if not failed_jobs and not fu.threads and not fu.comments:
             status = applied[0] if applied else RESPONDED
             return FollowUpOutcome(DRY_RUN if dry_run else status, fu.ref, mr.sha, detail=", ".join(applied))
