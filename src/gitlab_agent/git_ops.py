@@ -210,12 +210,10 @@ class GitWorkspace:
         if self.base_sha:
             out = self.git("diff", "--name-only", self.base_sha)
             files.update(l for l in out.splitlines() if l)
-        out = self.git("status", "--porcelain", "--untracked-files=all")
-        for line in out.splitlines():
-            entry = line[3:]
-            if " -> " in entry:
-                entry = entry.split(" -> ", 1)[1]
-            files.add(entry.strip('"'))
+        # (Not `git status --porcelain`: its output is stripped, which would cut the first character off
+        # the first entry when it starts with a space.)
+        files.update(l for l in self.git("diff", "--name-only", "HEAD").splitlines() if l)
+        files.update(l for l in self.git("ls-files", "--others", "--exclude-standard").splitlines() if l)
         return sorted(files)
 
     def diff_stat(self) -> str:

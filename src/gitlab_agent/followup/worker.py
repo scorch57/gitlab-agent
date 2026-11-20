@@ -7,6 +7,10 @@
 2. If there's code work or review feedback, check out the MR's branch, run the agent, then:
    commit + fast-forward push (never force), reply to every open thread (resolving the ones it
    addressed), and post a summary note carrying the bookkeeping marker.
+
+With `followup.one_error_at_a_time`, script failures are split into individual errors (see errors.py) and
+the agent fixes them one by one with `commit_fix` / `skip_error`. Each confirmed fix is its own commit, and
+confirmed fixes are pushed even when the round ends early (partial progress).
 """
 
 from __future__ import annotations
@@ -30,7 +34,8 @@ from ..git_ops import GitIdentity, GitWorkspace
 from ..llm import ToolCall
 from ..state import StateStore
 from ..tasking import project_dir_name, resolve_tasking
-from .prompts import FOLLOWUP_INSTRUCTIONS, build_followup_task
+from .errors import ErrorTracker, split_errors
+from .prompts import FOLLOWUP_INSTRUCTIONS, ONE_ERROR_INSTRUCTIONS, build_followup_task
 from .source import FollowUp, followup_marker
 
 log = logging.getLogger(__name__)
@@ -41,7 +46,7 @@ ENVIRONMENT = "environment"  # pipeline failure reported as outside the agent's 
 RETRIED = "retried"          # environment failures retried
 LIMIT = "limit"              # too many consecutive failed pipelines; handed to a human
 GAVE_UP = "gave_up"
-PARTIAL = "partial"          # ran out of budget but pushed an improvement as a work-in-progress commit
+PARTIAL = "partial"          # pushed some progress (WIP commit or confirmed error fixes) but not everything
 RETRY = "retry"              # round failed; will be retried on a later poll
 FAILED = "failed"            # round failed max_attempts times for this commit
 DRY_RUN = "dry_run"
@@ -56,6 +61,12 @@ GIVE_UP_PUSHBACK = (
 )
 _LINKED_ISSUE_RX = re.compile(r"(?:Closes|Fixes|Resolves|Refs)\s+([\w.\-/]+)?#(\d+)", re.I)
 _MAX_LOGGED_JOBS = 4
+FINISH_WITH_ERRORS_LEFT = (
+    "Not finished yet: the checks still fail, and these pipeline errors are still open:\n\n{overview}\n\n"
+    "Keep going with the current error (`commit_fix` after fixing it, or `skip_error` if you're stuck). If you really "
+    "can't do more this round, call `finish` again: your {fixed} committed fix(es) will be pushed as partial progress "
+    "and uncommitted changes discarded."
+)
 
 
 class RetryLater(Exception):
@@ -319,6 +330,135 @@ class FollowUpWorker:
                 return FollowUpOutcome(PARTIAL, fu.ref, mr.sha, pushed_sha=sha, detail=detail)
         return self._failed(fu, detail, dry_run, handoff=handoff, loop=loop)
 
+    def _push_fixes(self, gw: GitWorkspace, push_url: str, dry_run: bool) -> str | None:
+        """Push the confirmed fix commits only; uncommitted (unconfirmed) changes are dropped."""
+        gw.git("reset", "--hard", "HEAD")
+        if not gw.has_commits_since_base():
+            return None
+        if not dry_run:
+            gw.push(push_url, force=False)
+        return gw.git("rev-parse", "HEAD")
+
+    def _partial_fixes(self, fu: FollowUp, gw: GitWorkspace, push_url: str, tracker: ErrorTracker, loop: Any,
+                       why: str, dry_run: bool, summary: str = "", handoff: str = "") -> FollowUpOutcome:
+        sha = self._push_fixes(gw, push_url, dry_run)
+        if dry_run:
+            return FollowUpOutcome(DRY_RUN, fu.ref, fu.mr.sha, pushed_sha=sha, detail=f"partial: {why}")
+        parts = ["### 🤖 Follow-up: partial progress on the pipeline", "",
+                 f"{why} I pushed the fixes I could confirm as {sha[:8]} to `{fu.mr.source_branch}`; "
+                 "the next round continues from the new pipeline.", "", tracker.render_summary()]
+        if summary:
+            parts += ["", summary]
+        if handoff:
+            parts += ["", "**Where I got to:**", "", handoff]
+        self._reply_all(fu, {}, f"Not addressed yet: I pushed partial pipeline fixes in {sha[:8]} and will "
+                                "come back to this.", dry_run, allow_resolve=False)
+        parts += ["", "---", self._footer(loop.iterations, loop.usage, loop),
+                  followup_marker(action=PARTIAL, pipeline=fu.pipeline.id if fu.pipeline else None, sha=fu.mr.sha,
+                                  upto=self._upto(fu), fixes=len(tracker.fixed))]
+        self._note(fu, "\n".join(parts), dry_run)
+        return FollowUpOutcome(PARTIAL, fu.ref, fu.mr.sha, pushed_sha=sha,
+                               detail=f"fixed {len(tracker.fixed)} of {len(tracker.errors)} errors: {why}")
+
+    def _error_tools(self, gw: GitWorkspace, tracker: ErrorTracker, verify: list[str],
+                     transcript_ref: list[Any]) -> list[Tool]:
+        cfg = self.cfg
+
+        def dirty_files() -> list[str]:
+            """Uncommitted changes: modified/deleted tracked files and new untracked ones."""
+            files = gw.git("diff", "--name-only", "HEAD").splitlines()
+            files += gw.git("ls-files", "--others", "--exclude-standard").splitlines()
+            return sorted({f.strip() for f in files if f.strip()})
+
+        def commit_fix(ctx: Any, commit_message: str = "") -> str:
+            cur = tracker.current
+            if cur is None:
+                return "There are no open errors left. Call `finish`."
+            if tracker.limit_reached:
+                return "This round's limit of fixes is reached. Call `finish`; your fixes will be pushed."
+            changed = dirty_files()
+            if not changed:
+                return "Nothing to commit: you haven't changed any files since the last fix. Fix the current error first."
+            local, all_pass = [], True
+            if verify:
+                results = [ctx.run(c) for c in verify]
+                all_pass = all(r.exit_code == 0 for r in results)
+                local = split_errors("\n".join(r.output for r in results))
+                if tracker.still_present(local):
+                    match = next(i for i in local if i.key == cur.item.key)
+                    return ("Not committed: the checks still report the current error:\n\n```\n"
+                            f"{match.text}\n```\nFix it and call `commit_fix` again (or `skip_error` if you're stuck).")
+                introduced = tracker.introduced(local, changed)
+                if introduced:
+                    shown = "\n\n".join(f"```\n{i.text}\n```" for i in introduced[:3])
+                    return ("Not committed: the current error is gone, but your change seems to have introduced new "
+                            f"error(s) in the file(s) you edited:\n\n{shown}\n\nFix these as part of this fix, "
+                            "then call `commit_fix` again.")
+            reverted = gw.revert_paths(cfg.runner.forbidden_paths)
+            message = (commit_message or "").strip() or f"fix: {cur.item.headline[:60]}"
+            sha = gw.commit_all(message)
+            if sha is None:
+                return ("Nothing was committed: your only changes were to protected paths, which were discarded "
+                        f"({', '.join(reverted)}). Fix the error elsewhere.")
+            position = tracker.position(cur)
+            also = tracker.resolve_gone(local) if verify else []
+            tracker.mark_fixed(sha, also)
+            new = tracker.add_new(local) if verify else []
+            if transcript_ref:
+                transcript_ref[0].write("error_fixed", {"error": cur.item.key, "sha": sha,
+                                                        "also": [e.item.key for e in also],
+                                                        "new": [i.key for i in new]})
+            out = [f"Committed {sha[:8]}: error {position} is fixed."]
+            if also:
+                out.append("These errors are gone too: " + "; ".join(e.item.headline[:80] for e in also) + ".")
+            if new:
+                out.append(f"The checks now also report {len(new)} error(s) that earlier errors were hiding; they're "
+                           "added to the end of the list.")
+            if reverted:
+                out.append("Changes to protected paths were discarded: " + ", ".join(reverted) + ".")
+            if tracker.limit_reached:
+                out.append("That's this round's limit of fixes. Call `finish` now; your fixes will be pushed.")
+            elif tracker.current:
+                out += ["", tracker.render_overview(), "", tracker.render_current()]
+            elif all_pass and verify:
+                out.append("All checks pass. Call `finish`.")
+            else:
+                out.append("No listed errors are left. Call `run_checks` to confirm, then `finish`.")
+            return "\n".join(out)
+
+        def skip_error(ctx: Any, reason: str = "") -> str:
+            cur = tracker.current
+            if cur is None:
+                return "There are no open errors left. Call `finish`."
+            position = tracker.position(cur)
+            gw.git("reset", "--hard", "HEAD")
+            gw.git("clean", "-fd")
+            tracker.skip(reason)
+            if transcript_ref:
+                transcript_ref[0].write("error_skipped", {"error": cur.item.key, "reason": reason[:500]})
+            out = [f"Skipped error {position}; your uncommitted changes for it were discarded."]
+            if tracker.current:
+                out += ["", tracker.render_overview(), "", tracker.render_current()]
+            else:
+                out.append("No errors are left to work on. Call `finish`.")
+            return "\n".join(out)
+
+        return [
+            Tool(name="commit_fix",
+                 description=("Call after fixing the current pipeline error. Re-runs the checks; if the current error "
+                              "is gone (and you didn't introduce new ones), commits your change and returns the next "
+                              "error. Otherwise nothing is committed and you're shown what's still wrong."),
+                 parameters=_obj({"commit_message": {"type": "string",
+                                                     "description": "Short commit message for this one fix"}},
+                                 ["commit_message"]),
+                 handler=commit_fix),
+            Tool(name="skip_error",
+                 description=("Give up on the current pipeline error only (after a few honest attempts) and move to "
+                              "the next. Discards your uncommitted changes. Explain why in `reason`."),
+                 parameters=_obj({"reason": {"type": "string"}}, ["reason"]),
+                 handler=skip_error),
+        ]
+
     # ------------------------------------------------------------------ round
     def _process(self, fu: FollowUp, dry_run: bool, holder: dict[str, GitWorkspace]) -> FollowUpOutcome:
         cfg, mr, F = self.cfg, fu.mr, self.cfg.followup
@@ -366,6 +506,13 @@ class FollowUpWorker:
                 if t.name not in (FINISH, GIVE_UP)] + [FOLLOWUP_FINISH_TOOL, FOLLOWUP_GIVE_UP_TOOL]
         if tasking.verify:
             base.append(make_run_checks(tasking.verify))
+        tracker = None
+        transcript_ref: list[Any] = []
+        if F.one_error_at_a_time and fu.pipeline and failed_jobs:
+            tracker = ErrorTracker.from_logs([text for _, text in failed_jobs], F.max_fixes_per_round)
+            if tracker:
+                base += self._error_tools(gw, tracker, tasking.verify, transcript_ref)
+                log.info("%s: split the failed pipeline into %d error(s)", fu.ref, len(tracker.errors))
         # Baseline for "did this round make progress?" if it runs out of budget.
         baseline_passing = None
         if F.push_partial_progress and tasking.verify:
@@ -378,7 +525,10 @@ class FollowUpWorker:
                                      target_branch=mr.target_branch,
                                      request_kind="follow-up commit on the existing merge request", tasking=tasking)
         system += "\n" + FOLLOWUP_INSTRUCTIONS.format(mr_ref=mr.ref, branch=mr.source_branch)
-        task = build_followup_task(mr, issue, failed_jobs, fu.threads, fu.comments, list(tools), tasking.verify)
+        if tracker:
+            system += "\n" + ONE_ERROR_INSTRUCTIONS
+        task = build_followup_task(mr, issue, failed_jobs, fu.threads, fu.comments, list(tools), tasking.verify,
+                                   errors=tracker)
         previous = self.state.load_handoff(fu.ref)
         if previous:
             task += f"\n\n## Notes from the previous attempt (it ran out of budget)\n{previous}"
@@ -386,9 +536,18 @@ class FollowUpWorker:
         result: dict[str, Any] = {}
         verify_left = [tasking.max_verify_attempts]
 
+        pushed_back = [False]
+
         def on_finish(call: ToolCall) -> Control:
             if tasking.verify:
                 ok, report = self.runner.run_verify(ctx, tasking.verify)
+                if not ok and tracker and tracker.fixed:
+                    if tracker.pending and not tracker.limit_reached and not pushed_back[0]:
+                        pushed_back[0] = True
+                        return Control(FINISH_WITH_ERRORS_LEFT.format(overview=tracker.render_overview(),
+                                                                      fixed=len(tracker.fixed)), False)
+                    result.update(kind="partial", summary=str(call.arguments.get("summary", "")).strip())
+                    return Control("Accepted. Your committed fixes will be pushed as partial progress.", True)
                 if not ok:
                     if verify_left[0] > 0:
                         verify_left[0] -= 1
@@ -422,8 +581,10 @@ class FollowUpWorker:
             return Control("Acknowledged.", True)
 
         transcript = Transcript(self.state.transcript_path(fu.mr))
+        transcript_ref.append(transcript)
         transcript.write("start", {"role": "developer-followup", "item": fu.ref, "sha": mr.sha,
-                                   "scope": fu.describe(), "tools": list(tools), "tasking": tasking.describe()})
+                                   "scope": fu.describe(), "tools": list(tools), "tasking": tasking.describe(),
+                                   "errors": [e.item.key for e in tracker.errors] if tracker else None})
         loop = self.runner.run_loop(
             messages=[{"role": "system", "content": system}, {"role": "user", "content": task}],
             tools=tools, controls={FINISH: on_finish, GIVE_UP: on_give_up}, ctx=ctx, transcript=transcript,
@@ -434,8 +595,25 @@ class FollowUpWorker:
             user=f"{cfg.agent.name}:{mr.ref}",
             nudge="Continue working with the tools, then call `finish` (or `give_up`).",
         )
+        if tracker and tracker.fixed and result.get("kind") == "partial":
+            self.state.clear_handoff(fu.ref)
+            return self._partial_fixes(fu, gw, repo.clone_url, tracker, loop, "Some pipeline errors are still open.",
+                                       dry_run, summary=result.get("summary", ""))
+        if tracker and tracker.fixed and loop.status in (EXHAUSTED, STUCK):
+            handoff = self.runner.handoff_note(loop, model=tasking.model, tools=tools,
+                                               metadata={"agent": cfg.agent.name, "role": "developer-followup",
+                                                         "merge_request": mr.ref})
+            if handoff and not dry_run:
+                self.state.save_handoff(fu.ref, handoff)
+            return self._partial_fixes(fu, gw, repo.clone_url, tracker, loop,
+                                       f"I ran out of budget ({loop.detail or loop.status}) before finishing.",
+                                       dry_run, handoff=handoff)
         if loop.status in (EXHAUSTED, STUCK):
             return self._out_of_budget(fu, gw, repo.clone_url, loop, tools, tasking, ctx, baseline_passing, dry_run)
+        if tracker and tracker.fixed and (loop.status != DONE or result.get("kind") not in ("finish", "give_up")):
+            return self._partial_fixes(fu, gw, repo.clone_url, tracker, loop,
+                                       f"The round stopped early ({result.get('detail') or loop.detail or loop.status}).",
+                                       dry_run)
         if loop.status != DONE or result.get("kind") not in ("finish", "give_up"):
             if loop.status == TEXT_ONLY and loop.text_tool_call_failures:
                 raise RuntimeError(TOOL_CALLING_PROBLEM)
@@ -446,13 +624,18 @@ class FollowUpWorker:
         upto = self._upto(fu)
 
         if result["kind"] == "give_up":
+            fixes_sha = self._push_fixes(gw, repo.clone_url, dry_run) if tracker and tracker.fixed else None
             questions = "\n".join(f"- {q}" for q in result["questions"])
             self._reply_all(fu, {}, f"I couldn't address this automatically: {result['reason']}", dry_run, False)
             body = f"### 🤖 Follow-up: I need help\n\n{result['reason']}"
             if questions:
                 body += f"\n\n**Questions:**\n{questions}"
-            self._note(fu, body + f"\n\n{footer}\n" + followup_marker(action=GAVE_UP, pipeline=pipeline_id,
-                                                                     sha=mr.sha, upto=upto), dry_run)
+            if fixes_sha:
+                body += (f"\n\nI pushed the pipeline fixes I could confirm as {fixes_sha[:8]}.\n\n"
+                         + tracker.render_summary())
+            self._note(fu, body + f"\n\n{footer}\n" + followup_marker(
+                action=GAVE_UP, pipeline=pipeline_id, sha=mr.sha, upto=upto,
+                fixes=len(tracker.fixed) if fixes_sha and tracker else None), dry_run)
             return FollowUpOutcome(DRY_RUN if dry_run else GAVE_UP, fu.ref, mr.sha, detail=result["reason"])
 
         # ---- finish: commit + push, replies, summary
@@ -480,13 +663,16 @@ class FollowUpWorker:
                      "not_applicable": "not assessed"}.get(result["assessment"], result["assessment"])
             parts += ["", f"**Pipeline #{fu.pipeline.id if fu.pipeline else '?'}:** {label}"
                       + (f". {result['explanation']}" if result["explanation"] else "")]
+        if tracker:
+            parts += ["", tracker.render_summary()]
         if changed:
             parts += ["", f"Pushed {pushed_sha[:8]} to `{mr.source_branch}`; a new pipeline will run."]
         if fu.threads:
             parts += ["", f"Replied to {len(fu.threads)} thread(s), resolved {resolved}."]
         if reverted:
             parts += ["", "Changes to protected paths were discarded by policy: " + ", ".join(f"`{p}`" for p in reverted)]
-        parts += ["", "---", footer, followup_marker(action=action, pipeline=pipeline_id, sha=mr.sha, upto=upto)]
+        parts += ["", "---", footer, followup_marker(action=action, pipeline=pipeline_id, sha=mr.sha, upto=upto,
+                                                     fixes=len(tracker.fixed) if tracker and changed else None)]
         self._note(fu, "\n".join(parts), dry_run)
         return FollowUpOutcome(action, fu.ref, mr.sha, pushed_sha=pushed_sha,
                                detail=f"{len(fu.threads)} threads ({resolved} resolved), {len(fu.comments)} comments, "

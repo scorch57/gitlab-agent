@@ -68,6 +68,9 @@ followup:                   # keep working the merge requests this agent opened
   max_attempts: 3
   push_partial_progress: true          # out of budget but checks improved: push a WIP commit
   challenge_first_give_up: true        # don't accept 'can't fix my own build errors' on the first try
+  one_error_at_a_time: true            # split failed pipelines into single errors; commit each confirmed fix
+  max_fixes_per_round: 0               # push after this many fixes (0 = as many as the budget allows)
+  max_partial_fix_rounds: 10           # rounds with confirmed fixes don't count towards the limit above, up to this
 
 runner:
   max_iterations: 60

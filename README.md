@@ -93,11 +93,36 @@ one round.
 
 | Situation | What happens |
 |---|---|
-| Jobs failed with `script_failure` (the code, tests, lint, format) | The failed jobs' log tails go to the agent, which reproduces the failure, fixes it and pushes |
+| Jobs failed with `script_failure` (the code, tests, lint, format) | The errors are split up and fixed **one at a time** (see below). If the logs can't be split, the failed jobs' log tails go to the agent, which reproduces the failure, fixes it and pushes |
 | Jobs failed only for infrastructure reasons (`runner_system_failure`, `stuck_or_timeout_failure`, `api_failure`, …; see `followup.environment_failure_reasons`) | The jobs are retried once. If they fail again, the agent comments that the CI environment needs a human and changes no code |
 | A script failure the agent judges to be environmental (for example `cargo: command not found` on the runner) | It reports `pipeline_assessment: environment` with its explanation instead of working around it |
-| The pipeline failed on more than `followup.max_consecutive_failed_pipelines` commits in a row | It stops fixing and asks a human to look |
+| The pipeline failed on more than `followup.max_consecutive_failed_pipelines` commits in a row | It stops fixing and asks a human to look. Rounds that pushed confirmed error fixes reset this count (up to `followup.max_partial_fix_rounds` such rounds in a row) |
 | The pipeline failed but no job did (usually a CI config error) | Reported for a human; the agent can't change `.gitlab-ci.yml` |
+
+**One error at a time** (`followup.one_error_at_a_time`, on by default). Small models do much better
+with one problem than with a wall of logs, so the failed jobs' logs are split into individual errors:
+Rust/cargo compile errors and lints (`error[E…]`, clippy, `-D warnings`), failing tests (cargo and
+pytest), formatter diffs (one per file), and `file:line: error:` lines from other tools. The agent
+sees the list and the **current** error in full, and gets two tools:
+
+* **`commit_fix`**: re-runs the tasking `verify` commands. If the current error is gone, and the
+  change didn't add new compile errors to the files it touched (a syntax error would also hide the
+  original error), the change is **committed as its own commit** and the next error is handed out.
+  Otherwise nothing is committed and the agent is shown what's still reported. Errors that earlier
+  errors were hiding (for example lints behind a compile error) are added to the end of the list.
+* **`skip_error`**: after a few honest attempts, move on. Uncommitted changes for that error are
+  discarded and the skip is listed in the summary.
+
+**Partial fixes are pushed.** If the round runs out of budget, gets stuck, or finishes with errors still
+open, the confirmed fix commits are pushed (uncommitted, unconfirmed edits are not), and the note lists
+each error as fixed, skipped or still to do. The next round starts from the new pipeline. Finishing with
+errors still open is pushed back once first, so the agent doesn't stop early.
+`followup.max_fixes_per_round` (default 0, no limit) stops a round after that many fixes, if you'd
+rather have a pipeline run after every fix or two.
+
+`commit_fix` can only confirm errors that the tasking `verify` commands reproduce, so keep them in line
+with the CI jobs (for rusty-auth: `cargo fmt --check`, `cargo clippy … -D warnings`, `cargo test`).
+Without `verify` commands, `commit_fix` commits without checking.
 
 **Review feedback:** the agent makes each requested change, or explains in its reply why it
 didn't. It replies in **every** open thread and resolves only the ones it actually addressed;
@@ -108,7 +133,8 @@ so if someone else pushed in the meantime, the push is rejected and the round is
 It then posts a summary note, and the new pipeline (and the reviewer agent) pick up the new commit.
 
 **Bookkeeping lives in GitLab.** Each follow-up note carries a hidden
-`<!-- gitlab-agent-followup … -->` marker recording which pipeline and comments were handled.
+`<!-- gitlab-agent-followup … -->` marker recording which pipeline and comments were handled (and
+`fixes=N` when confirmed error fixes were pushed).
 Threads are "handled" when the agent has the last word, so a human reply re-opens the
 conversation. Only markers written by the agent user count.
 
@@ -372,7 +398,7 @@ src/gitlab_agent/
   app.py            wires components for the configured role
   sources.py        developer work sources (follow-ups on its MRs first, then assigned issues)
   followup/         developer follow-up: source (which MRs need work), worker (triage, agent round,
-                    push, thread replies), prompts
+                    push, thread replies), errors (split logs into single errors, track fixes), prompts
   worker.py         one issue: claim → clone → agent → commit → push → MR → labels/comments
   review/           reviewer role: source (ready MRs), worker (review → comments → approve),
                     diff parser + inline positions, prompts, read-only tools

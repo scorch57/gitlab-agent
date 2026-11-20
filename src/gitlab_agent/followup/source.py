@@ -122,17 +122,32 @@ class FollowUpSource:
         if not (fu.pipeline or fu.threads or fu.comments):
             return None, "nothing to follow up"
         if fu.pipeline:
-            fu.failed_streak = self._failed_streak(mr)
+            progress = {m["sha"] for m in agent_markers
+                        if m.get("sha") and m.get("fixes", "").isdigit() and int(m["fixes"]) > 0}
+            fu.failed_streak = self._failed_streak(mr, progress)
         return fu, fu.describe()
 
-    def _failed_streak(self, mr: MergeRequest) -> int:
-        """Number of most recent distinct commits whose latest pipeline failed."""
+    def _failed_streak(self, mr: MergeRequest, progress_shas: set[str] | None = None) -> int:
+        """Number of most recent distinct commits whose latest pipeline failed.
+
+        A commit from which the agent pushed confirmed error fixes (`fixes=N` in its marker) ends the count:
+        the commits after it are new attempts that started from measurable progress. That only applies
+        to `followup.max_partial_fix_rounds` such commits in a row, so the count can't be reset forever.
+        """
         latest_by_sha: dict[str, str] = {}
         for p in self.forge.list_mr_pipelines(mr):  # newest first
             latest_by_sha.setdefault(p.sha, p.status)
-        streak = 0
-        for status in latest_by_sha.values():
+        failed = []
+        for sha, status in latest_by_sha.items():
             if status != "failed":
+                break
+            failed.append(sha)
+        progress_shas = progress_shas or set()
+        if sum(sha in progress_shas for sha in failed) > self.cfg.followup.max_partial_fix_rounds:
+            return len(failed)
+        streak = 0
+        for sha in failed:
+            if sha in progress_shas:
                 break
             streak += 1
         return streak

@@ -233,6 +233,14 @@ class FollowUpSection(BaseModel):
     # When the pipeline failed on the agent's own code, its first `give_up` in a round is answered with
     # "fix your errors" guidance instead of being accepted. A second `give_up` is accepted.
     challenge_first_give_up: bool = True
+    # Pipeline failures are split into individual errors and the agent works on one at a time: it fixes the
+    # current error, `commit_fix` re-runs the tasking `verify` commands to confirm that error is gone, commits
+    # it, and hands out the next. Confirmed fixes are pushed even if other errors remain (partial progress).
+    one_error_at_a_time: bool = True
+    max_fixes_per_round: int = 0         # stop and push after this many confirmed fixes; 0 = as many as the budget allows
+    # Rounds that push confirmed fixes don't count towards max_consecutive_failed_pipelines (they are making
+    # progress), up to this many such rounds in a row.
+    max_partial_fix_rounds: int = 10
 
 
 class ReviewLabels(BaseModel):
