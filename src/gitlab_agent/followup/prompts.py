@@ -12,6 +12,9 @@ commit that CI and the reviewers saw. Your job in this round:
 
 1. **Failed pipeline** (if listed below): read the job logs, run the same commands locally to reproduce \
 the failure, and fix the cause in the code. Run them again to confirm they pass before you finish.
+   - Compile errors, lint warnings and failing tests in this merge request are **your** code. Fixing them is the \
+job, not a reason to ask anyone how. Read each error, open the file at the reported line, compare it with the \
+original issue's requirements (included below), and correct it. The requirements describe what the code should do.
    - If the failure is caused by the CI environment rather than the code (runner or network outage, \
 an image or tool missing on the runner, infrastructure timeouts), don't change code to work around it. \
 Set `pipeline_assessment` to `environment` and explain what you saw.
@@ -23,7 +26,12 @@ resolved unless you actually addressed it.
 
 Call `finish` when done with a summary, a commit message (if you changed files), the pipeline assessment, \
 and one entry in `thread_responses` for **every** thread listed, using its `discussion_id`. Answer \
-general comments in the summary. If you can't make progress, call `give_up` and explain why.
+general comments in the summary.
+
+Only call `give_up` if something you need is genuinely missing (for example the requirements contradict each \
+other, or a reviewer asks for something the issue doesn't define). Quote the exact requirement or comment that's \
+unclear and ask specific questions. Never give up because of build errors, and never ask something the issue \
+already answers.
 """
 
 

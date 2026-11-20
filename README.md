@@ -140,6 +140,7 @@ Weaker or misconfigured models fail in recognisable ways, so the loop watches fo
 | A response cut off at the output-token limit, or a tool call written as plain text | The model is told what happened and to write large files in smaller pieces |
 | `edit_file` can't find its text | The error says if the change is already in the file, or shows the closest matching lines to copy from |
 | The model stops without calling `finish` | Its changes **must still pass** the tasking `verify` commands, or no merge request is opened |
+| In a follow-up, the model tries to `give_up` because of build/lint/test errors in its own code | The first `give_up` is refused with step-by-step "fix your errors" guidance; a second one (ideally quoting a genuinely unclear requirement) is accepted (`followup.challenge_first_give_up`) |
 
 With `verify` commands configured, the agent also gets a **`run_checks`** tool that runs them and returns a
 short pass/fail report with the first errors, with build noise removed.

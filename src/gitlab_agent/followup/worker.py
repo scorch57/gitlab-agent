@@ -45,6 +45,14 @@ RETRY = "retry"              # round failed; will be retried on a later poll
 FAILED = "failed"            # round failed max_attempts times for this commit
 DRY_RUN = "dry_run"
 
+GIVE_UP_PUSHBACK = (
+    "Not accepted yet. The pipeline failed on errors in this merge request's own code, and fixing those is your job, "
+    "not something to ask about. The original issue's requirements (in the task message) describe what the code "
+    "should do. Do this now: 1) call `run_checks` (or run the failing commands) to see the current errors; "
+    "2) open each file at the reported line with `read_file`; 3) fix the errors one at a time, re-running the checks "
+    "after each. If, after that, something you need is genuinely missing from the requirements, call `give_up` "
+    "again and quote the exact requirement that's unclear."
+)
 _LINKED_ISSUE_RX = re.compile(r"(?:Closes|Fixes|Resolves|Refs)\s+([\w.\-/]+)?#(\d+)", re.I)
 _MAX_LOGGED_JOBS = 4
 
@@ -102,8 +110,9 @@ FOLLOWUP_FINISH_TOOL = Tool(
 
 FOLLOWUP_GIVE_UP_TOOL = Tool(
     name=GIVE_UP,
-    description="Call if you can't make progress on this follow-up round. Explain why and what you need; it's posted "
-                "on the merge request.",
+    description=("Call only if something you need is genuinely missing (contradictory requirements, a review request "
+                 "the issue doesn't define). Not for build, lint or test errors in your own code: fix those. Quote what's "
+                 "unclear and ask specific questions; it's posted on the merge request."),
     parameters=_obj({"reason": {"type": "string"},
                      "questions": {"type": "array", "items": {"type": "string"}}}, ["reason"]),
     handler=lambda ctx, **kw: "ok",
@@ -374,7 +383,15 @@ class FollowUpWorker:
                           explanation=str(a.get("pipeline_explanation") or "").strip(), replies=replies)
             return Control("Accepted. The orchestrator will push your changes and post your replies.", True)
 
+        challenged = [False]
+
         def on_give_up(call: ToolCall) -> Control:
+            # A failed pipeline caused by the code is the agent's job: push back once before accepting.
+            if failed_jobs and F.challenge_first_give_up and not challenged[0]:
+                challenged[0] = True
+                transcript.write("steer", {"kind": "give_up_challenged",
+                                           "reason": str(call.arguments.get("reason", ""))[:500]})
+                return Control(GIVE_UP_PUSHBACK, False)
             result.update(kind="give_up", reason=str(call.arguments.get("reason", "")).strip(),
                           questions=[str(q) for q in call.arguments.get("questions") or []])
             return Control("Acknowledged.", True)

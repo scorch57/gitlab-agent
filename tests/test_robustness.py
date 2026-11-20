@@ -165,3 +165,48 @@ def test_exhausted_issue_run_posts_notes_and_next_attempt_uses_them(build, gitla
     gitlab.issues[(1, 1)]["labels"].remove("agent::failed")     # a human asks for a retry
     (outcome,) = service.run_once()
     assert HANDOFF in llm.requests[3]["messages"][1]["content"]
+
+
+# ----------------------------------------------------------------------------- giving up on own build errors
+VAGUE = {"reason": "The code is not compiling and the issue is not clear on how to resolve the errors.",
+         "questions": ["Could you please provide more details on what the struct and its methods should do?"]}
+
+
+def test_first_give_up_on_own_build_errors_is_pushed_back(build, gitlab, tmp_path):
+    mr = agent_mr(gitlab, tmp_path)                       # failed pipeline (script_failure)
+    service, *_, llm = build([
+        [("give_up", VAGUE)],
+        [("edit_file", {"path": "calc.py", "old_string": "a - b", "new_string": "a + b"})],
+        [("finish", {"summary": "Fixed add().", "commit_message": "fix: add", "pipeline_assessment": "fixed"})],
+    ])
+    (outcome,) = service.run_once()
+    assert outcome.status == "fixed"
+    pushback = [m["content"] for m in llm.requests[1]["messages"] if m["role"] == "tool"][-1]
+    assert pushback.startswith("Not accepted yet") and "run_checks" in pushback
+    assert not any("I need help" in n["body"] for n in mr["notes"])
+    system = llm.requests[0]["messages"][0]["content"]
+    assert "are yours to fix" in system and "Never give up because of build errors" in system
+
+
+def test_second_give_up_is_accepted(build, gitlab, tmp_path):
+    mr = agent_mr(gitlab, tmp_path)
+    service, *_ = build([[("give_up", VAGUE)],
+                         [("give_up", {"reason": "Issue #1 says both `a - b` and `a + b`; which is intended?"})]])
+    (outcome,) = service.run_once()
+    assert outcome.status == "gave_up"
+    assert "which is intended" in mr["notes"][-1]["body"]
+
+
+def test_give_up_without_failed_pipeline_is_accepted_immediately(build, gitlab, tmp_path):
+    mr = agent_mr(gitlab, tmp_path, pipeline="success", jobs=[])
+    gitlab.add_thread(mr, gitlab.alice, "Should this support floats?")
+    service, *_, llm = build([[("give_up", {"reason": "Floats aren't covered by the issue; need a decision."})]])
+    (outcome,) = service.run_once()
+    assert outcome.status == "gave_up" and len(llm.requests) == 1
+
+
+def test_give_up_challenge_can_be_disabled(build, gitlab, tmp_path):
+    agent_mr(gitlab, tmp_path)
+    service, *_, llm = build([[("give_up", VAGUE)]], followup__challenge_first_give_up=False)
+    (outcome,) = service.run_once()
+    assert outcome.status == "gave_up" and len(llm.requests) == 1

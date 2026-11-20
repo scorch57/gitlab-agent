@@ -227,6 +227,9 @@ class FollowUpSection(BaseModel):
     # When a round runs out of budget but its changes make more verify commands pass than before,
     # push them as a work-in-progress commit so the next round starts from the improved state.
     push_partial_progress: bool = True
+    # When the pipeline failed on the agent's own code, its first `give_up` in a round is answered with
+    # "fix your errors" guidance instead of being accepted. A second `give_up` is accepted.
+    challenge_first_give_up: bool = True
 
 
 class ReviewLabels(BaseModel):

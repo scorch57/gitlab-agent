@@ -250,8 +250,9 @@ FINISH_TOOL = Tool(
 GIVE_UP_TOOL = Tool(
     name=GIVE_UP,
     description=(
-        "Call when the task cannot be completed: requirements are ambiguous, information or access is missing, "
-        "or the request is unsafe. Explain why and what you need; it is posted on the issue."
+        "Call when the task cannot be completed: requirements are genuinely ambiguous, information or access is "
+        "missing, or the request is unsafe. Not for errors in your own code: fix those. Quote what's unclear and "
+        "ask specific questions the issue doesn't already answer; this is posted on the issue."
     ),
     parameters=_obj(
         {

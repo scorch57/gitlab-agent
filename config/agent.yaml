@@ -67,6 +67,7 @@ followup:                   # keep working the merge requests this agent opened
   ignore_comment_authors: []            # e.g. ["renovate-bot"]
   max_attempts: 3
   push_partial_progress: true          # out of budget but checks improved: push a WIP commit
+  challenge_first_give_up: true        # don't accept 'can't fix my own build errors' on the first try
 
 runner:
   max_iterations: 60
