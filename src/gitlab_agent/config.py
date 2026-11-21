@@ -205,6 +205,21 @@ class TaskingSection(BaseModel):
     max_issue_notes: int = 50
 
 
+class GroupingSection(BaseModel):
+    """Put closely related issues on one branch/merge request (developer role).
+
+    Before starting an issue, the developer checks its open merge requests in the same project. If one is
+    the same piece of work, the issue is implemented on that branch and added to that merge request.
+    """
+    # auto: shared group label, else ask the model; labels: shared group label only; off: never group
+    mode: Literal["auto", "labels", "off"] = "auto"
+    group_label_prefix: str = "agent-group::"   # e.g. agent-group::modp on every MODP issue
+    max_issues_per_branch: int = 10
+    min_confidence: Literal["high", "medium", "low"] = "high"   # model picks below this are ignored
+    model: str | None = None                    # model for the grouping check (default: llm.model)
+    skip_failed_pipelines: bool = True          # don't pile new work onto a merge request that is red
+
+
 class FollowUpSection(BaseModel):
     """Developer role: keep working the merge requests the agent opened.
 
@@ -309,6 +324,7 @@ class Config(BaseModel):
     tasking: TaskingSection = Field(default_factory=TaskingSection)
     review: ReviewSection = Field(default_factory=ReviewSection)
     followup: FollowUpSection = Field(default_factory=FollowUpSection)
+    grouping: GroupingSection = Field(default_factory=GroupingSection)
     logging: LoggingSection = Field(default_factory=LoggingSection)
 
     @model_validator(mode="after")

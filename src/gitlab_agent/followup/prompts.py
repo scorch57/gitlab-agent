@@ -93,6 +93,7 @@ def build_followup_task(
     verify: list[str],
     errors: ErrorTracker | None = None,
     branch_changes: list[tuple[str, str]] | None = None,
+    other_issues: list[Issue] | None = None,
 ) -> str:
     lines = [
         f"# Follow-up on merge request {mr.ref}: {mr.title}",
@@ -100,6 +101,10 @@ def build_followup_task(
         f"Branch: `{mr.source_branch}` -> `{mr.target_branch}` (head `{mr.sha[:12]}`)",
     ]
     lines += _issue_context(issue)
+    for other in other_issues or []:     # related issues grouped onto this branch
+        desc = other.description.strip()
+        lines += ["", f"## Also implements {other.ref}: {other.title}",
+                  (desc[:3000] + "\n...(truncated)") if len(desc) > 3000 else (desc or "(no description)")]
 
     if errors:
         lines += ["", "## Pipeline errors",

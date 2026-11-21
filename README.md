@@ -76,6 +76,34 @@ Labels are the source of truth for task state. The only local state is a small c
 in the data volume: if the container is killed mid-task, it uses that file on the next start
 to release its own claims and retry them.
 
+## Related issues share a branch (`grouping`)
+
+Before starting an issue, the developer looks at its own open merge requests **in the same project**. If
+one is clearly the same piece of work, the issue is implemented **on that branch** and added to that
+merge request instead of getting its own. For example: one issue per MODP group from RFC 3526. The first
+issue opens a merge request, and each later group issue is added to it.
+
+How it decides (`grouping.mode`):
+
+* **`agent-group::…` label** (`grouping.group_label_prefix`): if the new issue shares such a label with an
+  issue already on a merge request, it goes there. No model call; use this when you know up front.
+* **`auto`** (default): otherwise one short model call sees the new issue and the candidate merge requests
+  (with the issues each implements). It picks one or none, with a reason and a confidence. Only `high`
+  picks are used (`grouping.min_confidence`). The prompt says that sharing a project or topic isn't
+  enough: the issues must be variants of the same change, build directly on each other's code, or
+  conflict if done separately. Anything unclear or unparseable means a new merge request.
+* `labels` uses only the label; `off` never groups.
+
+Merge requests that already implement `grouping.max_issues_per_branch` issues (10), or whose pipeline
+failed (`grouping.skip_failed_pipelines`), aren't candidates. Follow-ups still run first, so a red
+merge request gets fixed before anything is added to it.
+
+When an issue is added, the agent is told which issues the branch already implements and to build on
+that work. Its commit is pushed **fast-forward only**. The merge request description gets a
+`Closes …` line and a section for the issue, a comment on the merge request explains why, and the issue
+is labelled `agent::review` with a link. Follow-up rounds on a grouped merge request see every issue it
+implements. The new commit gets a fresh pipeline and review like any other.
+
 ## Following up on merge requests
 
 Opening the merge request isn't the end of the developer's job. On every poll, **before**

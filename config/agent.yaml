@@ -56,6 +56,14 @@ llm:
   extra_headers: {}
   extra_body: {}
 
+grouping:                   # put closely related issues on one branch / merge request
+  mode: auto                           # auto (label, else ask the model) | labels | off
+  group_label_prefix: "agent-group::"  # issues sharing e.g. agent-group::modp always go together
+  max_issues_per_branch: 10
+  min_confidence: high                 # model picks below this get their own merge request
+  # model: ${GROUPING_MODEL}           # optional: a different model for the grouping check
+  skip_failed_pipelines: true          # don't add work to a merge request whose pipeline failed
+
 followup:                   # keep working the merge requests this agent opened
   enabled: true
   fix_failed_pipelines: true

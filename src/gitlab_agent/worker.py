@@ -13,6 +13,7 @@ from .agent.tools.base import ToolContext, scrubbed_env
 from .config import Config
 from .forge.base import ChangeRequestSpec, Forge, Issue
 from .git_ops import GitIdentity, GitWorkspace, branch_name_for
+from .grouping import LINKED_ISSUE_RX, Home, IssueGrouper
 from .state import StateStore
 from .tasking import project_dir_name, resolve_tasking
 
@@ -20,6 +21,7 @@ log = logging.getLogger(__name__)
 
 MR_OPENED = "mr_opened"
 MR_EXISTS = "mr_exists"
+MR_EXTENDED = "mr_extended"   # added to the branch/merge request of closely related work
 NEEDS_INFO = "needs_info"
 NO_CHANGES = "no_changes"
 FAILED = "failed"
@@ -121,6 +123,76 @@ class IssueWorker:
         log.info("Finished %s: %s %s", issue.ref, outcome.status, outcome.mr_url or "")
         return outcome
 
+    def _workspace(self, name: str) -> GitWorkspace:
+        cfg = self.cfg
+        return GitWorkspace(
+            cfg.agent.workspace_dir / f"{name}-{int(time.time())}",
+            branch_prefix=cfg.submission.branch_prefix,
+            identity=self._identity(),
+            credentials=self.forge.git_credentials(),
+            helper_dir=cfg.agent.state_dir / "bin",
+            ssl_verify=cfg.gitlab.ssl_verify,
+        )
+
+    def _prepare(self, issue: Issue, gw: GitWorkspace):
+        cfg = self.cfg
+        tasking = resolve_tasking(
+            cfg.agent.tasking_dir, issue, gw.path,
+            cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None,
+        )
+        log.info("%s: tasking layers: %s", issue.ref, tasking.describe())
+        if tasking.setup:
+            ctx = ToolContext(
+                workspace=gw.path, issue=issue,
+                env=scrubbed_env(cfg.runner.passthrough_env, {**cfg.runner.command_env, **tasking.env}),
+                command_timeout=cfg.runner.command_timeout_seconds, max_output_chars=cfg.runner.max_tool_output_chars,
+            )
+            for cmd in tasking.setup:
+                res = ctx.run(cmd)
+                if res.exit_code != 0:
+                    raise RuntimeError(f"Setup command failed: {cmd}\n{res.render()[-2000:]}")
+        return tasking
+
+    def _unfinished(self, issue: Issue, result: AgentResult, dry_run: bool) -> Outcome | None:
+        """Report a run that gave up or didn't complete; None if it completed."""
+        L = self.cfg.labels
+        if result.status == GAVE_UP:
+            questions = "\n".join(f"- {q}" for q in result.questions)
+            body = f"🤔 I couldn't complete this task.\n\n{result.detail or result.summary}"
+            if questions:
+                body += f"\n\n**Questions:**\n{questions}"
+            body += (f"\n\nReply with more detail and remove the `{L.needs_info}` label and I'll try again."
+                     f"\n\n{self._footer(result)}")
+            self._labels(issue, add=[L.needs_info], remove=[L.in_progress], dry_run=dry_run)
+            self._comment(issue, body, dry_run)
+            return Outcome(NEEDS_INFO, issue.ref, detail=result.detail, agent=result)
+        if result.status != COMPLETED:
+            body = f"⚠️ I couldn't finish this task (`{result.status}`).\n\n```\n{result.detail[-3000:]}\n```\n\n"
+            if result.handoff:
+                body += f"**Where I got to:**\n\n{result.handoff}\n\n"
+            body += (f"Remove the `{L.failed}` label to have me retry; I'll start from these notes.\n\n"
+                     f"{self._footer(result)}")
+            self._labels(issue, add=[L.failed], remove=[L.in_progress], dry_run=dry_run)
+            self._comment(issue, body, dry_run)
+            return Outcome(FAILED, issue.ref, detail=result.detail, agent=result)
+        return None
+
+    def _commit(self, issue: Issue, gw: GitWorkspace, result: AgentResult, dry_run: bool) -> tuple[list[str], Outcome | None]:
+        """Commit the run's changes. Returns (reverted protected paths, outcome if there's nothing to submit)."""
+        L = self.cfg.labels
+        reverted = gw.revert_paths(self.cfg.runner.forbidden_paths)
+        commit_msg = result.commit_message or f"Resolve {issue.ref}: {issue.title}"
+        if f"#{issue.iid}" not in commit_msg:
+            commit_msg += f"\n\nRefs {issue.ref}"
+        gw.commit_all(commit_msg)
+        if not gw.has_commits_since_base():
+            body = (f"I looked into this but made no changes.\n\n{result.summary}\n\n"
+                    f"If changes are needed, add detail and remove the `{L.needs_info}` label.\n\n{self._footer(result)}")
+            self._labels(issue, add=[L.needs_info], remove=[L.in_progress], dry_run=dry_run)
+            self._comment(issue, body, dry_run)
+            return reverted, Outcome(NO_CHANGES, issue.ref, detail=result.summary, agent=result)
+        return reverted, None
+
     def _process(
         self, issue: Issue, dry_run: bool, holder: dict[str, GitWorkspace]
     ) -> tuple[Outcome, GitWorkspace | None, AgentResult | None]:
@@ -137,37 +209,22 @@ class IssueWorker:
             self._comment(issue, f"There is already an open merge request for this issue: {existing.web_url}", dry_run)
             return Outcome(MR_EXISTS, issue.ref, mr_url=existing.web_url), None, None
 
+        home = None
+        if cfg.grouping.mode != "off":
+            try:
+                home = IssueGrouper(cfg, self.forge, self.runner.llm).find_home(issue)
+            except Exception:
+                log.exception("Could not check %s against open merge requests; starting a new branch", issue.ref)
+        if home:
+            return self._extend(issue, home, dry_run, holder)
+
         push_target = None if dry_run else self.forge.prepare_push_target(repo, sub.mode)
 
-        ws_path = cfg.agent.workspace_dir / f"{project_dir_name(issue.project_path)}-{issue.iid}-{int(time.time())}"
-        gw = GitWorkspace(
-            ws_path,
-            branch_prefix=sub.branch_prefix,
-            identity=self._identity(),
-            credentials=self.forge.git_credentials(),
-            helper_dir=cfg.agent.state_dir / "bin",
-            ssl_verify=cfg.gitlab.ssl_verify,
-        )
+        gw = self._workspace(f"{project_dir_name(issue.project_path)}-{issue.iid}")
         holder["gw"] = gw
         gw.clone(repo.clone_url, target, depth=cfg.runner.clone_depth)
         gw.create_branch(branch)
-
-        tasking = resolve_tasking(
-            cfg.agent.tasking_dir, issue, gw.path,
-            cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None,
-        )
-        log.info("%s: tasking layers: %s", issue.ref, tasking.describe())
-
-        if tasking.setup:
-            ctx = ToolContext(
-                workspace=gw.path, issue=issue,
-                env=scrubbed_env(cfg.runner.passthrough_env, {**cfg.runner.command_env, **tasking.env}),
-                command_timeout=cfg.runner.command_timeout_seconds, max_output_chars=cfg.runner.max_tool_output_chars,
-            )
-            for cmd in tasking.setup:
-                res = ctx.run(cmd)
-                if res.exit_code != 0:
-                    raise RuntimeError(f"Setup command failed: {cmd}\n{res.render()[-2000:]}")
+        tasking = self._prepare(issue, gw)
 
         result = self.runner.run(
             issue=issue, workspace=gw.path, branch=branch, target_branch=target,
@@ -178,40 +235,12 @@ class IssueWorker:
         )
         if result.handoff and not dry_run:
             self.state.save_handoff(issue.ref, result.handoff)
-
-        if result.status == GAVE_UP:
-            questions = "\n".join(f"- {q}" for q in result.questions)
-            body = f"🤔 I couldn't complete this task.\n\n{result.detail or result.summary}"
-            if questions:
-                body += f"\n\n**Questions:**\n{questions}"
-            body += (f"\n\nReply with more detail and remove the `{L.needs_info}` label and I'll try again."
-                     f"\n\n{self._footer(result)}")
-            self._labels(issue, add=[L.needs_info], remove=[L.in_progress], dry_run=dry_run)
-            self._comment(issue, body, dry_run)
-            return Outcome(NEEDS_INFO, issue.ref, detail=result.detail, agent=result), gw, result
-
-        if result.status != COMPLETED:
-            body = f"⚠️ I couldn't finish this task (`{result.status}`).\n\n```\n{result.detail[-3000:]}\n```\n\n"
-            if result.handoff:
-                body += f"**Where I got to:**\n\n{result.handoff}\n\n"
-            body += (f"Remove the `{L.failed}` label to have me retry; I'll start from these notes.\n\n"
-                     f"{self._footer(result)}")
-            self._labels(issue, add=[L.failed], remove=[L.in_progress], dry_run=dry_run)
-            self._comment(issue, body, dry_run)
-            return Outcome(FAILED, issue.ref, detail=result.detail, agent=result), gw, result
-
-        reverted = gw.revert_paths(cfg.runner.forbidden_paths)
-        commit_msg = result.commit_message or f"Resolve {issue.ref}: {issue.title}"
-        if f"#{issue.iid}" not in commit_msg:
-            commit_msg += f"\n\nRefs {issue.ref}"
-        gw.commit_all(commit_msg)
-
-        if not gw.has_commits_since_base():
-            body = (f"I looked into this but made no changes.\n\n{result.summary}\n\n"
-                    f"If changes are needed, add detail and remove the `{L.needs_info}` label.\n\n{self._footer(result)}")
-            self._labels(issue, add=[L.needs_info], remove=[L.in_progress], dry_run=dry_run)
-            self._comment(issue, body, dry_run)
-            return Outcome(NO_CHANGES, issue.ref, detail=result.summary, agent=result), gw, result
+        stop = self._unfinished(issue, result, dry_run)
+        if stop:
+            return stop, gw, result
+        reverted, stop = self._commit(issue, gw, result, dry_run)
+        if stop:
+            return stop, gw, result
 
         stat = gw.git("diff", "--stat", f"{gw.base_sha}..HEAD")
         if dry_run:
@@ -247,3 +276,80 @@ class IssueWorker:
         self._comment(issue, f"✅ I've opened {mr.web_url} for review.\n\n{result.summary[:2000]}\n\n{self._footer(result)}",
                       False)
         return Outcome(MR_OPENED, issue.ref, mr_url=mr.web_url, agent=result), gw, result
+
+    # ------------------------------------------------------------------ related issue -> existing branch
+    def _extend(
+        self, issue: Issue, home: Home, dry_run: bool, holder: dict[str, GitWorkspace]
+    ) -> tuple[Outcome, GitWorkspace | None, AgentResult | None]:
+        """Implement `issue` on the branch of an open merge request for closely related work, and add it there."""
+        cfg, L, mr = self.cfg, self.cfg.labels, home.mr
+        others = ", ".join(i.ref for i in home.issues)
+        src = self.forge.get_repo(mr.source_project_id or mr.project_id)
+
+        gw = self._workspace(f"{project_dir_name(issue.project_path)}-{issue.iid}-on-{mr.iid}")
+        holder["gw"] = gw
+        gw.clone(src.clone_url, mr.source_branch, depth=cfg.runner.clone_depth)
+        gw.adopt_branch(mr.source_branch)
+        tasking = self._prepare(issue, gw)
+
+        done = "\n".join(f"- {i.ref}: {i.title}" for i in home.issues)
+        context = (
+            f"## This issue goes on an existing branch\n"
+            f"It is closely related to work already in progress ({home.reason}), so you are working on the branch "
+            f"`{mr.source_branch}` of merge request {mr.ref} ({mr.title}), which already implements:\n{done}\n\n"
+            "Build on that work: keep it, follow the structure and patterns it already uses, and add what this issue "
+            "needs. Don't redo, rename or remove the earlier issues' work unless this issue asks for it. Look at the "
+            "existing files before you start."
+        )
+        result = self.runner.run(
+            issue=issue, workspace=gw.path, branch=mr.source_branch, target_branch=mr.target_branch,
+            request_kind=self.request_kind, tasking=tasking,
+            transcript_path=self.state.transcript_path(issue),
+            has_changes=lambda: bool(gw.changed_files()),
+            previous_handoff=self.state.load_handoff(issue.ref),
+            branch_context=context,
+        )
+        if result.handoff and not dry_run:
+            self.state.save_handoff(issue.ref, result.handoff)
+        stop = self._unfinished(issue, result, dry_run)
+        if stop:
+            return stop, gw, result
+        reverted, stop = self._commit(issue, gw, result, dry_run)
+        if stop:
+            return stop, gw, result
+
+        stat = gw.git("diff", "--stat", f"{gw.base_sha}..HEAD")
+        if dry_run:
+            return Outcome(DRY_RUN, issue.ref, mr_url=mr.web_url, detail=f"would add to {mr.ref}\n{stat}",
+                           agent=result), gw, result
+
+        gw.push(src.clone_url, force=False)    # fast-forward only: never rewrite the MR's existing commits
+        self.forge.update_mr_description(mr, self._redact(self._extended_description(mr, issue, result, stat, reverted)))
+        self.forge.comment_mr(mr, self._redact(
+            f"### 🤖 Added {issue.ref}: {issue.title}\n\nThis merge request now also implements {issue.ref}, because "
+            f"{home.reason}.\n\n{result.summary[:2000]}\n\n```\n{stat}\n```\n\n---\n{self._footer(result)}"))
+        self.state.clear_handoff(issue.ref)
+        self._labels(issue, add=[L.review], remove=[L.in_progress], dry_run=False)
+        self._comment(issue, f"✅ I've added this to {mr.web_url}, together with {others}, because {home.reason}."
+                             f"\n\n{result.summary[:2000]}\n\n{self._footer(result)}", False)
+        return Outcome(MR_EXTENDED, issue.ref, mr_url=mr.web_url, agent=result,
+                       detail=f"added to {mr.ref} ({home.how}): {home.reason}"), gw, result
+
+    def _extended_description(self, mr, issue: Issue, result: AgentResult, stat: str, reverted: list[str]) -> str:
+        desc = mr.description or ""
+        refs = list(LINKED_ISSUE_RX.finditer(desc))
+        line = f"Closes {issue.ref}"
+        if refs:
+            end = desc.find("\n", refs[-1].end())
+            end = len(desc) if end == -1 else end
+            desc = desc[:end] + "\n" + line + desc[end:]
+        else:
+            desc = line + "\n\n" + desc
+        section = (f"\n\n## {issue.ref}: {issue.title}\n\n{result.summary or '(no summary provided)'}\n\n"
+                   f"```\n{stat}\n```\n")
+        if reverted:
+            section += ("\n> **Note:** changes to these protected paths were discarded by policy: "
+                        + ", ".join(f"`{p}`" for p in reverted) + "\n")
+        marker = "\n---\n🤖"
+        cut = desc.rfind(marker)   # keep the footer last
+        return (desc[:cut] + section + desc[cut:]) if cut != -1 else desc + section

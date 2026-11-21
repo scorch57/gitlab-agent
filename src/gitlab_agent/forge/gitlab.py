@@ -223,6 +223,9 @@ class _ReviewMixin(_FollowUpMixin):
         if data:
             self.gl.projects.get(mr.project_id, lazy=True).mergerequests.update(mr.iid, data)
 
+    def update_mr_description(self, mr: MergeRequest, description: str) -> None:
+        self.gl.projects.get(mr.project_id, lazy=True).mergerequests.update(mr.iid, {"description": description})
+
     def mark_mr_ready(self, mr: MergeRequest) -> str:
         title = strip_draft_prefix(mr.title)
         self.gl.projects.get(mr.project_id, lazy=True).mergerequests.update(mr.iid, {"title": title})

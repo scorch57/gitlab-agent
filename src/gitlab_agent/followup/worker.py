@@ -35,6 +35,7 @@ from ..llm import ToolCall
 from ..state import StateStore
 from ..tasking import project_dir_name, resolve_tasking
 from ..agent.claims import check_evidence, missing_mentions
+from ..grouping import linked_issue_refs
 from .errors import ErrorTracker, split_errors
 from .prompts import FOLLOWUP_INSTRUCTIONS, ONE_ERROR_INSTRUCTIONS, build_followup_task
 from .source import FollowUp, followup_marker
@@ -60,7 +61,6 @@ GIVE_UP_PUSHBACK = (
     "after each. If, after that, something you need is genuinely missing from the requirements, call `give_up` "
     "again and quote the exact requirement that's unclear."
 )
-_LINKED_ISSUE_RX = re.compile(r"(?:Closes|Fixes|Resolves|Refs)\s+([\w.\-/]+)?#(\d+)", re.I)
 _MAX_LOGGED_JOBS = 4
 NO_CHANGES_WITH_FEEDBACK = (
     "Not finished: reviewers raised {n} point(s), but you haven't changed any files. Assume they are right. Your "
@@ -189,15 +189,15 @@ class FollowUpWorker:
     def _upto(self, fu: FollowUp) -> int | None:
         return max((n.id for n in fu.comments), default=None)
 
-    def _linked_issue(self, mr: MergeRequest) -> Issue | None:
-        m = _LINKED_ISSUE_RX.search(mr.description or "")
-        if not m:
-            return None
-        try:
-            return self.forge.get_issue(m.group(1) or mr.project_id, int(m.group(2)))
-        except Exception:
-            log.warning("Could not load linked issue %s for %s", m.group(0), mr.ref)
-            return None
+    def _linked_issues(self, mr: MergeRequest) -> list[Issue]:
+        """Issues the MR implements (several when related issues were grouped onto one branch)."""
+        issues = []
+        for project, iid in linked_issue_refs(mr.description or "", mr.project_id):
+            try:
+                issues.append(self.forge.get_issue(project, iid))
+            except Exception:
+                log.warning("Could not load linked issue %s#%s for %s", project, iid, mr.ref)
+        return issues
 
     def _reply_all(self, fu: FollowUp, replies: dict[str, tuple[str, bool]], default: str, dry_run: bool,
                    allow_resolve: bool) -> int:
@@ -516,7 +516,8 @@ class FollowUpWorker:
         if gw.base_sha != mr.sha:
             raise RetryLater(f"branch moved to {gw.base_sha[:8] if gw.base_sha else '?'} since {mr.sha[:8]}")
 
-        issue = self._linked_issue(mr)
+        linked = self._linked_issues(mr)
+        issue = linked[0] if linked else None
         context_item: Any = issue or mr
         tasking = resolve_tasking(cfg.agent.tasking_dir, context_item, gw.path,
                                   cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None)
@@ -554,7 +555,7 @@ class FollowUpWorker:
         branch_changes = (gw.changes_against(repo.clone_url, mr.target_branch)
                           if fu.threads or fu.comments else None)
         task = build_followup_task(mr, issue, failed_jobs, fu.threads, fu.comments, list(tools), tasking.verify,
-                                   errors=tracker, branch_changes=branch_changes)
+                                   errors=tracker, branch_changes=branch_changes, other_issues=linked[1:])
         previous = self.state.load_handoff(fu.ref)
         if previous:
             task += f"\n\n## Notes from the previous attempt (it ran out of budget)\n{previous}"

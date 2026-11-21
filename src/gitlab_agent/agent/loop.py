@@ -422,6 +422,7 @@ class AgentRunner:
         transcript_path: Path | None = None,
         has_changes: Callable[[], bool] | None = None,
         previous_handoff: str | None = None,
+        branch_context: str | None = None,
     ) -> AgentResult:
         transcript = Transcript(transcript_path)
         base = builtin_tools(self.cfg.allow_shell, self.cfg.denied_command_patterns)
@@ -430,6 +431,8 @@ class AgentRunner:
         tools = merge_tools(base, tasking, {FINISH, GIVE_UP})
         ctx = self.make_context(workspace, issue, tasking)
         task = build_task_message(issue, tasking, list(tools))
+        if branch_context:
+            task += "\n\n" + branch_context
         if previous_handoff:
             task += ("\n\n## Notes from the previous attempt (it ran out of budget)\n"
                      f"{previous_handoff}\n\nThe repository is fresh; earlier changes were not kept.")

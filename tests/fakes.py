@@ -339,6 +339,8 @@ class _GitLabHandler(_JSONHandler):
                 users = {u["id"]: u for u in [app.user, app.alice, *app.tokens.values()]}
                 return 200, {**mr, "reviewers": [users.get(i, {"id": i}) for i in mr["reviewer_ids"]]}
             if not sub and method == "PUT":
+                if "description" in body:
+                    mr["description"] = str(body["description"])
                 if "title" in body:
                     mr["title"] = str(body["title"])
                     mr["draft"] = mr["title"].lower().startswith(("draft:", "[draft]", "(draft)", "draft "))
