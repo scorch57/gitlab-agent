@@ -42,8 +42,9 @@ def review_tools() -> list[Tool]:
 SUBMIT_REVIEW_TOOL = Tool(
     name=SUBMIT_REVIEW,
     description=(
-        "Submit your review (call exactly once). If both `comments` and `general_concerns` are empty the merge "
-        "request is approved automatically, so include every real concern and nothing else."
+        "Submit your review. If `comments` and `general_concerns` are empty and no earlier finding is still open, "
+        "the merge request is approved automatically, so include every real problem and nothing else. If you're "
+        "asked to call it again, send only what's new: what you already submitted is kept."
     ),
     parameters={
         "type": "object",
@@ -66,6 +67,19 @@ SUBMIT_REVIEW_TOOL = Tool(
             "general_concerns": {
                 "type": "array", "items": {"type": "string"},
                 "description": "Concerns not tied to a single line",
+            },
+            "previous_findings": {
+                "type": "array",
+                "description": "Re-reviews: the status of each of your earlier findings listed in the task message",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string"},
+                        "status": {"type": "string", "enum": ["fixed", "not_fixed", "obsolete"]},
+                        "note": {"type": "string", "description": "One sentence: what you checked"},
+                    },
+                    "required": ["id", "status"],
+                },
             },
         },
         "required": ["summary"],

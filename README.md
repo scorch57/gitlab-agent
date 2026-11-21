@@ -327,15 +327,45 @@ empty storage won't re-review anything, and nobody can suppress a review by past
    forks) and checks out the exact commit the pipeline passed.
 2. Gives the model read-only tools (`read_file`, `search`, `list_files`, `list_changed_files`,
    `get_mr_diff`). There is no shell by default (`review.allow_shell`); the pipeline already ran the code.
-3. The model calls `submit_review(summary, comments[], general_concerns[])`.
+3. The model calls `submit_review(summary, comments[], general_concerns[], previous_findings[])`.
 4. Line comments become inline diff discussions when the line is in the diff. Otherwise they're
-   listed in the summary note.
-5. **No comments and no general concerns → approve** (`review.approve_when_clean`). The approval
+   listed in the summary note, as are any beyond `review.max_comments` (30). Nothing is dropped.
+5. **No comments, no general concerns and no earlier finding still open → approve** (`review.approve_when_clean`). The approval
    is pinned to the reviewed commit, so GitLab rejects it if the MR moved on mid-review. Then the
    agent hands off to humans; see below.
 6. **Any concern → no approval.** It withdraws an approval it gave an earlier commit
    (`review.unapprove_on_concerns`).
 7. Posts a summary note and sets `agent-review::approved` or `agent-review::concerns`.
+
+**Complete reviews** (`review.thoroughness: complete`, the default). Anything the reviewer would raise on
+a later commit should be raised in the first review, so fixes come in one round instead of trickling in:
+
+* The prompt asks for every problem worth fixing before merge, in one pass, using severity to rank
+  items rather than to filter them. Style that linters catch, untouched code and vague suggestions are
+  still out.
+* **Every changed file must be read.** The reviewer tracks which changed files it looked at (the inline
+  diff, `get_mr_diff`, `read_file`). Submitting with files unread sends it back, up to twice. Files it
+  never reads are named in the summary and **block the approval**. Lock files and minified or generated
+  assets are skipped (`review.coverage_ignore`).
+* **Final check** (`review.final_check`): before anything is posted, it's asked once whether there's
+  anything else it would flag on a later review, and adds it. After a push-back, the model sends only
+  what's new; earlier submissions are kept and merged.
+* If a run ends during these checks after items were found, those items are posted (never approved).
+
+`review.thoroughness: focused` restores the old quick pass that keeps only the most important items.
+
+**Re-reviews build on the previous review** (`review.use_previous_reviews`). On a new commit the reviewer
+gets its earlier findings (inline threads with their resolved state and the replies, plus items from
+its last summary note) and the diff since the commit it last reviewed. It must report each finding as
+`fixed`, `not_fixed` or `obsolete`; it's sent back if it doesn't, and unchecked findings block approval.
+
+* Fixed or obsolete: it replies "✅ Fixed in `abc12345`" and resolves its thread
+  (`review.resolve_fixed_findings`).
+* Not fixed: it replies "⚠️ Still present" and reopens the thread if it had been marked resolved. The
+  merge request isn't approved.
+* Summary-only items that are still open carry over into the new summary.
+* New comments should be about code changed since the last review. Anything in unchanged code has to
+  start with "Missed earlier:", so you can see how much the first pass missed.
 
 The approval rule is enforced in code, not left to the model's wording. A run that ends any
 other way (iteration limit, gateway error, the model never calling `submit_review`) never

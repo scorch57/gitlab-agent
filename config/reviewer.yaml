@@ -36,9 +36,14 @@ review:
   request_reviewers_on_approve: []   # e.g. ["alice"] -> added as MR reviewer ("review requested" email)
   mention_on_approve: []             # e.g. ["@alice", "@platform/reviewers"] -> mention notification
   inline_comments: true
-  max_comments: 15
+  thoroughness: complete    # report everything worth fixing in one pass; "focused" = quick, top items only
+  max_comments: 30          # inline comments; any more are listed in the summary note (never dropped)
   max_inline_diff_chars: 60000
-  max_iterations: 30
+  require_full_coverage: true   # send it back if it hasn't read every changed file; unread files block approval
+  final_check: true             # ask once "anything else you'd flag later?" before posting
+  use_previous_reviews: true    # re-reviews check earlier findings and see the changes since
+  resolve_fixed_findings: true
+  max_iterations: 50
   allow_shell: false
   max_attempts: 3
   labels:

@@ -299,9 +299,26 @@ class ReviewSection(BaseModel):
     # email notification, so this is the dependable way to hand off to a human. (GitLab Free: one reviewer.)
     request_reviewers_on_approve: list[str] = Field(default_factory=list)
     inline_comments: bool = True        # post line comments as diff discussions where possible
-    max_comments: int = 15
+    # complete: report every problem worth fixing before merge, in one pass (anything it would raise on a later
+    # commit belongs in this review). focused: a quick first pass that keeps only the most important items.
+    thoroughness: Literal["complete", "focused"] = "complete"
+    # Inline comments posted on the diff. In `complete` mode any more are listed in the summary note, never
+    # dropped; in `focused` mode the least severe beyond this are omitted.
+    max_comments: int = 30
     max_inline_diff_chars: int = 60_000  # larger diffs are read file-by-file through tools
-    max_iterations: int = 30
+    # Send the reviewer back (up to twice) if it submits without having looked at every changed file, or
+    # without reporting on each of its earlier findings. Files it still hasn't seen block the approval.
+    require_full_coverage: bool = True
+    coverage_ignore: list[str] = Field(default_factory=lambda: [
+        "*.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "*.min.js", "*.min.css", "*.map", "*.svg"])
+    # Before posting, ask once: "anything else you'd flag on a later review? add it now".
+    final_check: bool = True
+    # Re-reviews see the earlier findings (with thread status and replies) and the changes since the last
+    # reviewed commit, and report each finding as fixed / not fixed / obsolete.
+    use_previous_reviews: bool = True
+    resolve_fixed_findings: bool = True  # reply "fixed" and resolve the reviewer's own thread when it is
+    max_interdiff_chars: int = 30_000
+    max_iterations: int = 50
     allow_shell: bool = False           # running code from an MR is risky; the pipeline already ran it
     max_attempts: int = 3               # per head commit, before posting a "could not review" note
     labels: ReviewLabels = Field(default_factory=ReviewLabels)

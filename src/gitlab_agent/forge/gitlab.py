@@ -97,8 +97,8 @@ class _FollowUpMixin:
     def reply_to_discussion(self, mr: MergeRequest, discussion_id: str, body: str) -> None:
         self._mr(mr).discussions.get(discussion_id, lazy=True).notes.create({"body": body})
 
-    def resolve_discussion(self, mr: MergeRequest, discussion_id: str) -> None:
-        self._mr(mr).discussions.update(discussion_id, {"resolved": True})
+    def resolve_discussion(self, mr: MergeRequest, discussion_id: str, resolved: bool = True) -> None:
+        self._mr(mr).discussions.update(discussion_id, {"resolved": resolved})
 
     def list_mr_pipelines(self, mr: MergeRequest) -> list[Pipeline]:
         pipes = [_to_pipeline(p.attributes) for p in self._mr(mr).pipelines.list(iterator=True)]

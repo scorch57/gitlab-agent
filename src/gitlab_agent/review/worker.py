@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+import re
 import time
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -14,12 +17,13 @@ from ..agent.loop import TOOL_CALLING_PROBLEM
 from ..agent.tools import readonly_tools
 from ..config import Config
 from ..forge.base import Forge, MergeRequest
-from ..git_ops import GitIdentity, GitWorkspace
+from ..git_ops import GitError, GitIdentity, GitWorkspace
 from ..llm import ToolCall
 from ..state import StateStore
 from ..tasking import project_dir_name, resolve_tasking
 from .diff import ParsedDiff, parse_diff
-from .prompts import build_review_system_prompt, build_review_task_message
+from .prompts import (MARKER_RX, Finding, PreviousReview, build_review_system_prompt,
+                      build_review_task_message)
 from .tools import SUBMIT_REVIEW, SUBMIT_REVIEW_TOOL, review_tools
 
 log = logging.getLogger(__name__)
@@ -33,6 +37,20 @@ FAILED = "failed"                  # failed max_attempts times for this commit; 
 DRY_RUN = "dry_run"
 
 _SEVERITY_ORDER = {"blocker": 0, "major": 1, "minor": 2, "question": 3}
+_FINDING_STATUSES = {"fixed", "not_fixed", "obsolete"}
+_SUMMARY_ITEM_RX = re.compile(r"^- (?:`(?P<where>[^`]+)` \*\*\w+\*\*: )?(?P<body>.+)$")
+
+COVERAGE_PUSHBACK = (
+    "Not submitted yet: the review isn't complete.\n\n{problems}\n\nDo that, then call `submit_review` again "
+    "with only what's new (new comments or concerns, and `previous_findings` statuses). What you already "
+    "submitted is kept."
+)
+FINAL_CHECK = (
+    "Before this review is posted: you've reported {n} item(s). Go through the changed files once more. Is there "
+    "anything you would raise on a later review of this merge request? Raise it now: anything you leave for "
+    "later costs another round of fixes. Call `submit_review` again with only the additional items, or with "
+    "empty lists if there's nothing more. What you already submitted is kept."
+)
 
 
 class ReviewIncomplete(Exception):
@@ -174,16 +192,33 @@ class ReviewWorker:
             cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None,
         )
         max_comments = tasking.max_comments or rv.max_comments
+        complete = rv.thoroughness == "complete"
+        previous = self._previous_review(mr, me.username, gw) if rv.use_previous_reviews else None
         base = readonly_tools(rv.allow_shell, cfg.runner.denied_command_patterns) + review_tools() + [SUBMIT_REVIEW_TOOL]
         tools = merge_tools(base, tasking, {SUBMIT_REVIEW})
+        viewed: set[str] = set()
+        if parsed.total_chars <= rv.max_inline_diff_chars:
+            viewed.update(f.path for f in parsed.files)       # the whole diff is in the task message
+        tools = self._track_views(tools, parsed, viewed)
         ctx = self.runner.make_context(gw.path, mr, tasking)
         ctx.state["diff"] = parsed
 
+        def unviewed() -> list[str]:
+            return [f.path for f in parsed.files
+                    if f.status != "deleted" and f.path not in viewed
+                    and not any(fnmatch(f.path, pat) or fnmatch(Path(f.path).name, pat) for pat in rv.coverage_ignore)]
+
+        # Submissions accumulate: after a push-back the model sends only what's new.
+        acc: dict[str, Any] = {"summary": "", "comments": [], "concerns": [], "previous": {}, "calls": 0}
+        keys: set[tuple[str, ...]] = set()
+        checks = {"coverage_left": 2 if (complete and rv.require_full_coverage) else 0,
+                  "final_done": not (complete and rv.final_check)}
         submitted: dict[str, Any] = {}
 
-        def on_submit(call: ToolCall) -> Control:
-            args = call.arguments
-            comments = []
+        def absorb(args: dict[str, Any]) -> None:
+            acc["calls"] += 1
+            if str(args.get("summary") or "").strip():
+                acc["summary"] = str(args["summary"]).strip()
             for c in args.get("comments") or []:
                 if not isinstance(c, dict) or not str(c.get("body", "")).strip():
                     continue
@@ -192,11 +227,51 @@ class ReviewWorker:
                 except (TypeError, ValueError):
                     line = 0
                 sev = str(c.get("severity") or "minor").lower()
-                comments.append(ReviewComment(str(c.get("path", "")), line, str(c["body"]).strip(),
-                                              sev if sev in _SEVERITY_ORDER else "minor"))
-            submitted["summary"] = str(args.get("summary", "")).strip()
-            submitted["comments"] = comments
-            submitted["concerns"] = [str(x).strip() for x in args.get("general_concerns") or [] if str(x).strip()]
+                item = ReviewComment(str(c.get("path", "")), line, str(c["body"]).strip(),
+                                     sev if sev in _SEVERITY_ORDER else "minor")
+                key = ("c", item.path, str(item.line), " ".join(item.body.lower().split()))
+                if key not in keys:
+                    keys.add(key)
+                    acc["comments"].append(item)
+            for x in args.get("general_concerns") or []:
+                text = str(x).strip()
+                key = ("g", " ".join(text.lower().split()))
+                if text and key not in keys:
+                    keys.add(key)
+                    acc["concerns"].append(text)
+            for pf in args.get("previous_findings") or []:
+                if isinstance(pf, dict) and pf.get("id"):
+                    status = str(pf.get("status") or "").lower()
+                    acc["previous"][str(pf["id"]).strip("` ")] = (
+                        status if status in _FINDING_STATUSES else "not_fixed", str(pf.get("note") or "").strip())
+
+        def finalize() -> None:
+            submitted.update(summary=acc["summary"], comments=acc["comments"], concerns=acc["concerns"],
+                             previous=acc["previous"], not_reviewed=unviewed() if complete else [])
+
+        def on_submit(call: ToolCall) -> Control:
+            absorb(call.arguments)
+            if checks["coverage_left"] > 0:
+                problems = []
+                missing = unviewed()
+                if missing:
+                    problems.append("You haven't looked at these changed files yet: "
+                                    + ", ".join(f"`{p}`" for p in missing)
+                                    + ". Read each one's diff with `get_mr_diff` (and the code around it).")
+                unreported = [f.id for f in (previous.findings if previous else []) if f.id not in acc["previous"]]
+                if unreported:
+                    problems.append("You haven't reported on these earlier findings: "
+                                    + ", ".join(f"`{i}`" for i in unreported)
+                                    + ". Check each against the current code and give its status in `previous_findings`.")
+                if problems:
+                    checks["coverage_left"] -= 1
+                    transcript.write("steer", {"kind": "review_coverage", "problems": problems})
+                    return Control(COVERAGE_PUSHBACK.format(problems="\n".join(f"- {p}" for p in problems)), False)
+            if not checks["final_done"]:
+                checks["final_done"] = True
+                transcript.write("steer", {"kind": "review_final_check"})
+                return Control(FINAL_CHECK.format(n=len(acc["comments"]) + len(acc["concerns"])), False)
+            finalize()
             return Control("Review submitted.", True)
 
         transcript = Transcript(self.state.transcript_path(mr))
@@ -205,9 +280,11 @@ class ReviewWorker:
         loop = self.runner.run_loop(
             messages=[
                 {"role": "system", "content": build_review_system_prompt(
-                    agent_name=cfg.agent.name, mr=mr, max_comments=max_comments, tasking=tasking)},
+                    agent_name=cfg.agent.name, mr=mr, max_comments=max_comments, tasking=tasking,
+                    thoroughness=rv.thoroughness)},
                 {"role": "user", "content": build_review_task_message(
-                    mr, parsed, rv.max_inline_diff_chars, me.username)},
+                    mr, parsed, rv.max_inline_diff_chars, me.username, previous=previous,
+                    max_interdiff_chars=rv.max_interdiff_chars)},
             ],
             tools=tools, controls={SUBMIT_REVIEW: on_submit}, ctx=ctx, transcript=transcript,
             max_iterations=tasking.max_iterations or rv.max_iterations,
@@ -217,38 +294,183 @@ class ReviewWorker:
             user=f"{cfg.agent.name}:{mr.ref}",
             nudge="Continue reviewing with the tools, then call `submit_review`.",
         )
-        # Never approve on anything other than an explicit, completed submit_review.
-        if loop.status != DONE or "summary" not in submitted:
+        # Never approve on anything other than an explicit, completed submit_review. If the run ended during the
+        # coverage/final checks after items were submitted, post those items (they never lead to an approval).
+        if (loop.status != DONE or "summary" not in submitted) and acc["calls"] and (acc["comments"] or acc["concerns"]):
+            finalize()
+            submitted["interrupted"] = loop.detail or loop.status
+        if loop.status != DONE and not submitted.get("interrupted") or "summary" not in submitted:
             if loop.status == TEXT_ONLY and loop.text_tool_call_failures:
                 raise ReviewIncomplete(TOOL_CALLING_PROBLEM)
             raise ReviewIncomplete(loop.detail or f"model stopped without calling submit_review ({loop.status})")
 
         outcome = self._publish(mr, parsed, submitted, max_comments, loop.iterations, loop.usage, dry_run,
-                                model_text=loop.model_text)
+                                model_text=loop.model_text, previous=previous)
         transcript.write("result", {"status": outcome.status, "review": outcome.review})
         return outcome
 
+    @staticmethod
+    def _track_views(tools: dict[str, Any], parsed: ParsedDiff, viewed: set[str]) -> dict[str, Any]:
+        """Record which changed files the reviewer actually looked at (for review.require_full_coverage)."""
+        def wrap(tool: Any, record: Any) -> Any:
+            original = tool.handler
+
+            def handler(ctx: Any, **kwargs: Any) -> Any:
+                out = original(ctx, **kwargs)
+                record(kwargs, str(out))
+                return out
+            return dataclasses.replace(tool, handler=handler)
+
+        def on_diff(kwargs: dict[str, Any], out: str) -> None:
+            path = str(kwargs.get("path") or "").removeprefix("./")
+            if path:
+                f = parsed.file(path)
+                if f:
+                    viewed.add(f.path)
+            else:   # whole diff: count the files whose diff made it into the (possibly truncated) output
+                viewed.update(f.path for f in parsed.files if f.text[:300] and f.text[:300] in out)
+
+        def on_read(kwargs: dict[str, Any], out: str) -> None:
+            f = parsed.file(str(kwargs.get("path") or "").removeprefix("./"))
+            if f:
+                viewed.add(f.path)
+
+        tools = dict(tools)
+        if "get_mr_diff" in tools:
+            tools["get_mr_diff"] = wrap(tools["get_mr_diff"], on_diff)
+        if "read_file" in tools:
+            tools["read_file"] = wrap(tools["read_file"], on_read)
+        return tools
+
+    def _previous_review(self, mr: MergeRequest, me: str, gw: GitWorkspace) -> PreviousReview | None:
+        """The reviewer's last review of an earlier commit of this MR: its open findings and the changes since."""
+        prev_sha, prev_note = None, None
+        for n in mr.notes:
+            m = MARKER_RX.search(n.body) if n.author_username == me else None
+            if m and m.group(1) != mr.sha:
+                prev_sha, prev_note = m.group(1), n
+        if not prev_sha:
+            return None
+        findings: list[Finding] = []
+        try:
+            discussions = self.forge.list_mr_discussions(mr)
+        except Exception:
+            log.warning("Could not load discussions of %s", mr.ref, exc_info=True)
+            discussions = []
+        for d in discussions:
+            if d.individual_note or not d.notes:
+                continue
+            first = d.notes[0]
+            if first.author_username != me or "automated review of `" not in first.body:
+                continue
+            settled = any(n.author_username == me and n.body.startswith(("✅ Fixed", "No longer applies"))
+                          for n in d.notes[1:])
+            if settled and not d.unresolved:
+                continue
+            pos = first.position or {}
+            where = f"{pos.get('new_path')}:{pos.get('new_line')}" if pos.get("new_path") else ""
+            body = re.sub(r"\s*<sub>.*?</sub>\s*$", "", first.body, flags=re.S).strip()
+            replies = [f"@{n.author_username}: {n.body.strip()}" for n in d.notes[1:]
+                       if n.author_username != me and not n.system]
+            findings.append(Finding(d.id, where, body, open=d.unresolved, replies=replies))
+        # Items that were only in the summary note (general concerns, line comments that couldn't go inline).
+        section, n_items = None, 0
+        for line in (prev_note.body if prev_note else "").splitlines():
+            if line.startswith("**General concerns") or line.startswith("**Line comments"):
+                section = line
+                continue
+            if section and line.startswith("- "):
+                m = _SUMMARY_ITEM_RX.match(line)
+                if m:
+                    n_items += 1
+                    body = re.sub(r"^(?:(?:Still open|Not re-checked) from the previous review: )+", "",
+                                  m.group("body").strip())
+                    findings.append(Finding(f"s{n_items}", m.group("where") or "", body, thread=False))
+            elif section and not line.strip():
+                section = None
+        interdiff, changed = None, []
+        try:
+            gw.git("cat-file", "-e", f"{prev_sha}^{{commit}}")
+            changed = [l for l in gw.git("diff", "--name-only", prev_sha, "HEAD").splitlines() if l]
+            interdiff = gw.git("diff", "--no-color", "--no-ext-diff", prev_sha, "HEAD")
+        except GitError:
+            log.info("%s: previously reviewed commit %s isn't available; no interdiff", mr.ref, prev_sha[:8])
+        return PreviousReview(prev_sha, findings, interdiff, changed)
+
     def _publish(self, mr: MergeRequest, parsed: ParsedDiff, review: dict[str, Any], max_comments: int,
-                 iterations: int, usage: dict[str, int], dry_run: bool, model_text: str = "") -> ReviewOutcome:
+                 iterations: int, usage: dict[str, int], dry_run: bool, model_text: str = "",
+                 previous: PreviousReview | None = None) -> ReviewOutcome:
         rv = self.cfg.review
+        complete = rv.thoroughness == "complete"
         comments: list[ReviewComment] = sorted(review["comments"], key=lambda c: _SEVERITY_ORDER[c.severity])
-        omitted = max(0, len(comments) - max_comments)
-        comments = comments[:max_comments]
-        concerns: list[str] = review["concerns"]
-        has_concerns = bool(comments or concerns)
+        overflow: list[ReviewComment] = []
+        omitted = 0
+        if len(comments) > max_comments:
+            if complete:
+                comments, overflow = comments[:max_comments], comments[max_comments:]   # listed, never dropped
+            else:
+                omitted = len(comments) - max_comments
+                comments = comments[:max_comments]
+        concerns: list[str] = list(review["concerns"])
+
+        # Earlier findings: what the reviewer reported for each, and what it didn't get to.
+        statuses: dict[str, tuple[str, str]] = review.get("previous") or {}
+        settled, still_open, unchecked = [], [], []
+        for f in (previous.findings if previous else []):
+            st = statuses.get(f.id)
+            if st is None:
+                unchecked.append(f)
+            elif st[0] in ("fixed", "obsolete"):
+                settled.append((f, st))
+            else:
+                still_open.append((f, st))
+        for f, (st, note) in still_open:          # summary-only items carry forward as concerns
+            if not f.thread:
+                concerns.append(f"Still open from the previous review: {f.body}" + (f" ({note})" if note else ""))
+        for f in unchecked:
+            if not f.thread:
+                concerns.append(f"Not re-checked from the previous review: {f.body}")
+        open_threads = [x for x in still_open if x[0].thread]
+        unchecked_threads = [f for f in unchecked if f.thread]
+        not_reviewed: list[str] = review.get("not_reviewed") or []
+        interrupted = review.get("interrupted")
+
+        has_concerns = bool(comments or overflow or concerns or open_threads or unchecked_threads or not_reviewed
+                            or interrupted)
         approve = not has_concerns and rv.approve_when_clean
 
         placed, unplaced = [], []
         for c in comments:
             pos = parsed.position(c.path, c.line, mr.diff_refs) if rv.inline_comments else None
             (placed if pos else unplaced).append((c, pos))
+        unplaced += [(c, None) for c in overflow]
 
         record = {"summary": review["summary"], "concerns": concerns,
-                  "comments": [c.__dict__ for c in comments], "approve": approve}
+                  "comments": [c.__dict__ for c in comments + overflow], "approve": approve,
+                  "previous": {k: list(v) for k, v in statuses.items()}, "not_reviewed": not_reviewed}
         if dry_run:
             return ReviewOutcome(DRY_RUN, mr.ref, mr.sha, review=record,
                                  detail=f"approve={approve} inline={len(placed)} other={len(unplaced)} "
                                         f"concerns={len(concerns)}")
+
+        sha8 = mr.sha[:8]
+        for f, (st, note) in settled:
+            if not f.thread:
+                continue
+            try:
+                head = "✅ Fixed" if st == "fixed" else "No longer applies"
+                self.forge.reply_to_discussion(mr, f.id, self._redact(f"{head} in `{sha8}`." + (f" {note}" if note else "")))
+                if rv.resolve_fixed_findings or not f.open:   # a reply can reopen a thread; set the state explicitly
+                    self.forge.resolve_discussion(mr, f.id, True)
+            except Exception:
+                log.warning("Could not update earlier finding %s on %s", f.id, mr.ref, exc_info=True)
+        for f, (st, note) in open_threads:
+            try:
+                self.forge.reply_to_discussion(mr, f.id, self._redact(f"⚠️ Still present in `{sha8}`."
+                                                                      + (f" {note}" if note else "")))
+                self.forge.resolve_discussion(mr, f.id, False)   # open, even if it had been marked resolved
+            except Exception:
+                log.warning("Could not update earlier finding %s on %s", f.id, mr.ref, exc_info=True)
 
         posted = 0
         for c, pos in placed:
@@ -282,7 +504,8 @@ class ReviewWorker:
             except Exception:
                 log.exception("Could not check or withdraw approval on %s", mr.ref)
 
-        n_items = len(comments) + len(concerns)
+        n_items = (len(comments) + len(overflow) + len(concerns) + len(open_threads) + len(unchecked_threads)
+                   + (1 if not_reviewed else 0))
         if has_concerns:
             title, verdict, status = (f"⚠️ {n_items} item{'s' if n_items != 1 else ''} to look at", "concerns", CONCERNS)
         elif approval == "approved":
@@ -300,6 +523,21 @@ class ReviewWorker:
                       *[f"- `{c.path}:{c.line}` **{c.severity}**: {c.body}" for c, _ in unplaced]]
         elif posted:
             parts += ["", f"I left {posted} inline comment{'s' if posted != 1 else ''} on the diff."]
+        if previous and previous.findings:
+            n_fixed = sum(1 for _, (st, _n) in settled if st == "fixed")
+            line = f"**Earlier findings:** {n_fixed} fixed"
+            if len(settled) > n_fixed:
+                line += f", {len(settled) - n_fixed} no longer apply"
+            line += f", {len(still_open)} still open" + (f", {len(unchecked)} not re-checked" if unchecked else "") + "."
+            parts += ["", line]
+            parts += [f"- ⚠️ still open{f' `{f.where}`' if f.where else ''}: {f.body[:200]}" for f, _ in open_threads]
+            parts += [f"- ❔ not re-checked{f' `{f.where}`' if f.where else ''}: {f.body[:200]}" for f in unchecked_threads]
+        if not_reviewed:
+            parts += ["", "**Not reviewed:** I didn't get to " + ", ".join(f"`{p}`" for p in not_reviewed)
+                      + ", so I'm not approving this commit."]
+        if interrupted:
+            parts += ["", f"_The review ended early ({self._redact(str(interrupted))[:200]}); these are the items "
+                          "found so far._"]
         if omitted:
             parts += ["", f"_{omitted} lower-priority comment(s) omitted to keep this review focused._"]
         if approval == "withdrawn":

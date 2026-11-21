@@ -46,6 +46,7 @@ def open_mr(gl: FakeGitLab, tmp: Path, branch: str, files: dict[str, str], title
 
 
 def reviewer(build, script, **overrides):
+    overrides.setdefault("review__final_check", False)   # covered in test_review_complete.py
     return build(script, agent__role="reviewer", gitlab__token=REVIEWER_TOKEN, **overrides)
 
 
@@ -232,7 +233,7 @@ def test_review_tasking_layers(build, gl, tmp_path):
     (tmp_path / "tasking" / "global").mkdir(parents=True)
     (tmp_path / "tasking" / "global" / "config.yaml").write_text("max_comments: 3\n")
     open_mr(gl, tmp_path, "feature/greet", {"greet.py": GREET})
-    service, *_, llm = reviewer(build, CLEAN)
+    service, *_, llm = reviewer(build, CLEAN, review__thoroughness="focused")
     service.run_once()
     system = llm.requests[0]["messages"][0]["content"]
     assert "Pay special attention to SQL injection." in system and "At most 3 comments" in system

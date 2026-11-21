@@ -104,7 +104,10 @@ def test_developer_and_reviewer_loop(build, gl, tmp_path):  # noqa: F811
     gl.refresh_mr(mr)
     assert mr["sha"] == followup.pushed_sha
     gl.set_pipeline(mr, "success")                    # CI passes on the fix
-    rev2, *_ = reviewer(build, [[("submit_review", {"summary": "Looks right now."})]], review__skip_drafts=True)
+    rev2, *_, llm2 = reviewer(build, [[("submit_review", {"summary": "Looks right now.", "previous_findings": [
+        {"id": thread["id"], "status": "fixed", "note": "add() now adds."}]})]], review__skip_drafts=True)
     (again,) = rev2.run_once()
     assert again.status in ("approved", "clean")
+    assert "Your previous review" in llm2.requests[0]["messages"][1]["content"]     # it saw its earlier finding
+    assert thread["notes"][-1]["body"].startswith("✅ Fixed in")
     assert dev_service.run_once() == []               # an approval needs no response

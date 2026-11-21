@@ -53,7 +53,8 @@ def test_review_note_shows_served_model(build, gitlab, tmp_path):
     gitlab.tokens[REVIEWER_TOKEN] = {"id": 100, "username": "review-bot", "name": "Review Bot", "email": "r@x"}
     mr = open_mr(gitlab, tmp_path, "feature/greet", {"greet.py": "def greet():\n    return 'hi'\n"})
     service, *_, llm = build([[("submit_review", {"summary": "fine"})]],
-                             agent__role="reviewer", gitlab__token=REVIEWER_TOKEN)
+                             agent__role="reviewer", gitlab__token=REVIEWER_TOKEN,
+                             review__final_check=False)
     llm.served_model = SERVED
     service.run_once()
     assert f"model `coding-agent` → `{SERVED}`" in mr["notes"][-1]["body"]
