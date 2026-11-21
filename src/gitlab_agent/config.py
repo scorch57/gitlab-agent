@@ -171,6 +171,10 @@ class RunnerSection(BaseModel):
     # Some models (often small local ones) write tool calls as text instead of using tool calling.
     # When such text is a complete, valid call to a known tool, run it as a normal tool call.
     parse_text_tool_calls: bool = True
+    # Refuse a `finish` whose summary or replies name files (in backticks) that don't exist in the workspace,
+    # e.g. "added `src/token.rs`" when it was never written. The model is told and can correct; after two
+    # refusals the finish is accepted anyway.
+    check_claims: bool = True
     allow_shell: bool = True
     # Regexes; a run_command matching any of these is refused. The orchestrator owns all pushes.
     denied_command_patterns: list[str] = Field(
@@ -241,6 +245,11 @@ class FollowUpSection(BaseModel):
     # `review.skip_drafts: true`) know it's ready. Done once per head commit, so a human who turns it
     # back into a draft isn't overridden until the agent pushes again.
     mark_ready_when_pipeline_passes: bool = True
+    # Treat review findings as correct until the files on the branch prove otherwise. Finishing a round with
+    # review feedback but no file changes is pushed back once, and then every thread reply must quote the
+    # line(s) that already handle it (checked against the files); replies that can't are posted with a
+    # warning and the thread stays open.
+    presume_reviewer_correct: bool = True
     one_error_at_a_time: bool = True
     max_fixes_per_round: int = 0         # stop and push after this many confirmed fixes; 0 = as many as the budget allows
     # Rounds that push confirmed fixes don't count towards max_consecutive_failed_pipelines (they are making

@@ -34,6 +34,7 @@ from ..git_ops import GitIdentity, GitWorkspace
 from ..llm import ToolCall
 from ..state import StateStore
 from ..tasking import project_dir_name, resolve_tasking
+from ..agent.claims import check_evidence, missing_mentions
 from .errors import ErrorTracker, split_errors
 from .prompts import FOLLOWUP_INSTRUCTIONS, ONE_ERROR_INSTRUCTIONS, build_followup_task
 from .source import FollowUp, followup_marker
@@ -61,6 +62,20 @@ GIVE_UP_PUSHBACK = (
 )
 _LINKED_ISSUE_RX = re.compile(r"(?:Closes|Fixes|Resolves|Refs)\s+([\w.\-/]+)?#(\d+)", re.I)
 _MAX_LOGGED_JOBS = 4
+NO_CHANGES_WITH_FEEDBACK = (
+    "Not finished: reviewers raised {n} point(s), but you haven't changed any files. Assume they are right. Your "
+    "workspace is exactly what was pushed: if something the description or an earlier comment mentions isn't in "
+    "these files, it was never written, committed or pushed. Go through each point, open the files involved and "
+    "check. Do the missing work. Only for a point the files show is already handled, reply without changes and "
+    "quote the proving line(s) in that thread's `evidence` (path + exact text)."
+)
+UNSUPPORTED_CLAIMS = (
+    "Not finished: some of what you wrote isn't supported by the files on the branch.\n\n{problems}\n\n"
+    "Check the files, do any missing work, and correct your replies. Name only files that exist, and give "
+    "`evidence` (path + exact text from the file) for each thread you answer without changing code."
+)
+UNVERIFIED_REPLY_NOTE = ("\n\n> ⚠️ I couldn't point to where this is handled in the code on this branch, so I've "
+                         "left this thread open for a human to check.")
 FINISH_WITH_ERRORS_LEFT = (
     "Not finished yet: the checks still fail, and these pipeline errors are still open:\n\n{overview}\n\n"
     "Keep going with the current error (`commit_fix` after fixing it, or `skip_error` if you're stuck). If you really "
@@ -114,6 +129,15 @@ FOLLOWUP_FINISH_TOOL = Tool(
                 "discussion_id": {"type": "string"},
                 "reply": {"type": "string", "description": "Your reply in the thread"},
                 "resolved": {"type": "boolean", "description": "True only if you fully addressed the thread"},
+                "evidence": {
+                    "type": "array",
+                    "description": ("Required when you did NOT change code for this thread (you say it's already "
+                                    "handled or the request is wrong): the exact line(s) in the branch's files that "
+                                    "show it. Checked against the files."),
+                    "items": _obj({"path": {"type": "string"},
+                                   "text": {"type": "string", "description": "Text copied exactly from that file"}},
+                                  ["path", "text"]),
+                },
             }, ["discussion_id", "reply", "resolved"]),
         },
     }, ["summary"]),
@@ -527,8 +551,10 @@ class FollowUpWorker:
         system += "\n" + FOLLOWUP_INSTRUCTIONS.format(mr_ref=mr.ref, branch=mr.source_branch)
         if tracker:
             system += "\n" + ONE_ERROR_INSTRUCTIONS
+        branch_changes = (gw.changes_against(repo.clone_url, mr.target_branch)
+                          if fu.threads or fu.comments else None)
         task = build_followup_task(mr, issue, failed_jobs, fu.threads, fu.comments, list(tools), tasking.verify,
-                                   errors=tracker)
+                                   errors=tracker, branch_changes=branch_changes)
         previous = self.state.load_handoff(fu.ref)
         if previous:
             task += f"\n\n## Notes from the previous attempt (it ran out of budget)\n{previous}"
@@ -537,8 +563,47 @@ class FollowUpWorker:
         verify_left = [tasking.max_verify_attempts]
 
         pushed_back = [False]
+        feedback = len(fu.threads) + len(fu.comments)
+        claims = {"pushed_back": False, "left": 2, "unverified": set()}
+
+        def check_claims(a: dict[str, Any]) -> Control | None:
+            """Hold the reply to what's on the branch (see followup.presume_reviewer_correct)."""
+            changed = gw.has_uncommitted_changes() or gw.has_commits_since_base()
+            if F.presume_reviewer_correct and feedback and not changed and not claims["pushed_back"]:
+                claims["pushed_back"] = True
+                transcript.write("steer", {"kind": "no_changes_with_feedback"})
+                return Control(NO_CHANGES_WITH_FEEDBACK.format(n=feedback), False)
+            problems, unverified = [], set()
+            if cfg.runner.check_claims:
+                texts = [str(a.get("summary") or "")] + [str(r.get("reply") or "") for r in
+                                                         a.get("thread_responses") or [] if isinstance(r, dict)]
+                missing = sorted({p for t in texts for p in missing_mentions(t, gw.path)})
+                if missing:
+                    problems.append("You mention files that don't exist on the branch: "
+                                    + ", ".join(f"`{p}`" for p in missing) + ".")
+            if F.presume_reviewer_correct:
+                for r in a.get("thread_responses") or []:
+                    if not isinstance(r, dict) or not r.get("discussion_id"):
+                        continue
+                    if r.get("evidence") or not changed:
+                        ok, why = check_evidence(r.get("evidence"), gw.path)
+                        if not ok:
+                            unverified.add(str(r["discussion_id"]))
+                            problems.append(f"Thread `{r['discussion_id']}`: " + "; ".join(why) + ".")
+            if not problems:
+                return None
+            if claims["left"] > 0:
+                claims["left"] -= 1
+                transcript.write("steer", {"kind": "unsupported_claims", "problems": problems})
+                return Control(UNSUPPORTED_CLAIMS.format(problems="\n".join(f"- {p}" for p in problems)), False)
+            claims["unverified"] = unverified       # out of attempts: post, but flag them and keep them open
+            transcript.write("claims_unverified", {"problems": problems})
+            return None
 
         def on_finish(call: ToolCall) -> Control:
+            refused = check_claims(call.arguments)
+            if refused:
+                return refused
             if tasking.verify:
                 ok, report = self.runner.run_verify(ctx, tasking.verify)
                 if not ok and tracker and tracker.fixed:
@@ -559,8 +624,12 @@ class FollowUpWorker:
             replies = {}
             for r in a.get("thread_responses") or []:
                 if isinstance(r, dict) and r.get("discussion_id"):
-                    replies[str(r["discussion_id"])] = (str(r.get("reply") or "").strip() or "Addressed.",
-                                                        bool(r.get("resolved")))
+                    did = str(r["discussion_id"])
+                    reply = str(r.get("reply") or "").strip() or "Addressed."
+                    if did in claims["unverified"]:
+                        replies[did] = (reply + UNVERIFIED_REPLY_NOTE, False)
+                    else:
+                        replies[did] = (reply, bool(r.get("resolved")))
             result.update(kind="finish", summary=str(a.get("summary", "")).strip(),
                           commit_message=str(a.get("commit_message") or "").strip(),
                           assessment=str(a.get("pipeline_assessment") or "not_applicable"),

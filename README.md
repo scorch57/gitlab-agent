@@ -136,6 +136,22 @@ into draft it stays that way until the agent pushes again. It also leaves the dr
 for help or gave up on that commit. With `review.skip_drafts: true` on the reviewer agent, the reviewer
 waits for this before reviewing.
 
+**Review findings are presumed correct** (`followup.presume_reviewer_correct`). Models sometimes
+describe work that never reached a commit and then defend that description. In a round with review
+feedback, the developer is told its workspace is exactly what was pushed and is the only evidence, and it
+sees **what the merge request actually changes** (the files in `target...head`, next to the description,
+which is labelled "claims, not evidence"). Then, when it calls `finish`:
+
+* No file changes despite feedback: refused once, asking it to check each point against the files.
+* A thread answered without changing code ("already done", "not needed") needs `evidence`: the path and
+  the exact text from that file. The text is checked against the file.
+* Summary or replies naming files (in backticks) that don't exist on the branch are refused
+  (`runner.check_claims`; issue runs get the same check on the merge request description).
+
+Each refusal explains what didn't check out. After two refusals the replies are posted anyway, but any
+reply without valid evidence gets a "⚠️ couldn't point to where this is handled" note and the thread is
+left open for a human.
+
 **Reviewer findings come back to the developer.** The reviewer agent's inline comments are unresolved
 threads and its "concerns" summary is a general comment, both from another user, so the developer's next
 poll picks them up like any human feedback: it fixes or explains, replies in each thread, and pushes.

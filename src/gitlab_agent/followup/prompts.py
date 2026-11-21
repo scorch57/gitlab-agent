@@ -24,10 +24,18 @@ original issue's requirements (included below), and correct it. The requirements
 an image or tool missing on the runner, infrastructure timeouts), don't change code to work around it. \
 Set `pipeline_assessment` to `environment` and explain what you saw.
    - You can't change CI configuration. If the pipeline definition itself is wrong, say so in the summary.
-2. **Review threads and comments** (if listed below): make each requested change. If you think a request \
-is wrong or doesn't apply, don't change the code; explain why in your reply instead. Never mark a thread \
-resolved unless you actually addressed it.
+2. **Review threads and comments** (if listed below): **assume the reviewer is right.** Your workspace is \
+a fresh checkout of exactly what was pushed, so it is the only evidence of what was done. The merge request \
+description, your earlier comments and your memory of the work are not: work you described may never have been \
+written, committed or pushed. For every point:
+   - Open the files involved with `read_file`/`list_files` and check what is really there.
+   - If something is missing or wrong, do the work now, even if an earlier comment says it was done.
+   - Only if the files show it's already handled (or the request is wrong), reply without changing code and put \
+the exact line(s) that prove it in `evidence` (`path` + the `text` copied from that file). Replies are checked \
+against the files.
+   - Never mark a thread resolved unless you actually addressed it.
 3. Keep changes focused on the failures and feedback. Don't rework unrelated code.
+4. Only name files in your summary and replies that really exist on the branch after your changes.
 
 Call `finish` when done with a summary, a commit message (if you changed files), the pipeline assessment, \
 and one entry in `thread_responses` for **every** thread listed, using its `discussion_id`. Answer \
@@ -84,6 +92,7 @@ def build_followup_task(
     tool_names: list[str],
     verify: list[str],
     errors: ErrorTracker | None = None,
+    branch_changes: list[tuple[str, str]] | None = None,
 ) -> str:
     lines = [
         f"# Follow-up on merge request {mr.ref}: {mr.title}",
@@ -107,6 +116,21 @@ def build_followup_task(
         for job, log_tail in failed_jobs:
             lines += ["", f"### Job `{job.name}` (stage `{job.stage}`, failure reason `{job.failure_reason}`)",
                       "```", log_tail.strip() or "(empty log)", "```"]
+
+    if branch_changes is not None and (threads or comments):
+        status = {"A": "added", "M": "modified", "D": "deleted", "T": "type changed"}
+        lines += ["", "## What this merge request actually changes",
+                  f"Files changed by the pushed commits (`{mr.target_branch}`...`{mr.sha[:12]}`). This is the ground "
+                  "truth: anything the description or earlier comments mention that isn't here was never pushed."]
+        if branch_changes:
+            lines += [f"- {status.get(st[:1], st)}: `{path}`" for st, path in branch_changes[:80]]
+            if len(branch_changes) > 80:
+                lines.append(f"- … and {len(branch_changes) - 80} more")
+        else:
+            lines.append("- **No files.** The branch has no changes compared with the target branch.")
+        if mr.description.strip():
+            lines += ["", "<details><summary>Merge request description (claims, not evidence)</summary>", "",
+                      mr.description.strip()[:4000], "", "</details>"]
 
     if threads:
         lines += ["", "## Open review threads"]

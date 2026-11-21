@@ -104,9 +104,11 @@ def test_failed_pipeline_and_review_feedback_are_addressed(build, gitlab, tmp_pa
 def test_new_human_comment_starts_another_round(build, gitlab, tmp_path):
     mr = agent_mr(gitlab, tmp_path, pipeline="success", jobs=[])
     mr["notes"].append(gitlab.note(gitlab.alice, "Please also add a docstring."))
+    out_of_scope = [("finish", {"summary": "Will do in a follow-up; docstrings are out of scope here.",
+                                "pipeline_assessment": "not_applicable"})]
     service, *_, llm = build([
-        [("finish", {"summary": "Will do in a follow-up; docstrings are out of scope here.",
-                     "pipeline_assessment": "not_applicable"})],
+        out_of_scope, out_of_scope,      # no file changes with feedback: pushed back once, then accepted
+        [("finish", {"summary": "Answered again.", "pipeline_assessment": "not_applicable"})],
         [("finish", {"summary": "Answered again.", "pipeline_assessment": "not_applicable"})],
     ])
     assert [o.status for o in service.run_once()] == ["responded"]
@@ -174,16 +176,17 @@ def test_give_up_replies_in_threads_and_human_reply_reopens(build, gitlab, tmp_p
     thread = gitlab.add_thread(mr, gitlab.alice, "Use a different algorithm here.")
     service, *_, llm = build([
         [("give_up", {"reason": "Which algorithm do you mean?", "questions": ["Argon2id or bcrypt?"]})],
-        [("finish", {"summary": "Switched as requested.", "thread_responses": [
-            {"discussion_id": thread["id"], "reply": "Done.", "resolved": False}]})],
-    ])
+    ] + [[("finish", {"summary": "Switched as requested.", "thread_responses": [     # claims it, changes nothing
+            {"discussion_id": thread["id"], "reply": "Done.", "resolved": True}]})]] * 4)
     assert [o.status for o in service.run_once()] == ["gave_up"]
     assert "couldn't address this automatically" in thread["notes"][-1]["body"]
     assert "Argon2id or bcrypt?" in mr["notes"][-1]["body"]
     assert service.run_once() == []                       # last word in the thread is the agent's
     thread["notes"].append(gitlab.note(gitlab.alice, "Argon2id.", resolvable=True))
     assert [o.status for o in service.run_once()] == ["responded"]
-    assert not thread["notes"][0]["resolved"]             # agent said resolved=False
+    # pushed back once, refused twice for lack of evidence, then posted with a warning and left open
+    assert "couldn't point to where this is handled" in thread["notes"][-1]["body"]
+    assert not thread["notes"][0]["resolved"]
 
 
 def test_never_overwrites_commits_pushed_by_someone_else(build, gitlab, tmp_path):

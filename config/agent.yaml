@@ -68,6 +68,7 @@ followup:                   # keep working the merge requests this agent opened
   max_attempts: 3
   push_partial_progress: true          # out of budget but checks improved: push a WIP commit
   challenge_first_give_up: true        # don't accept 'can't fix my own build errors' on the first try
+  presume_reviewer_correct: true       # review points are right unless the branch's files prove otherwise
   mark_ready_when_pipeline_passes: true # take green drafts with nothing left to do out of draft
   one_error_at_a_time: true            # split failed pipelines into single errors; commit each confirmed fix
   max_fixes_per_round: 0               # push after this many fixes (0 = as many as the budget allows)
@@ -83,6 +84,7 @@ runner:
   repeat_stop_threshold: 5              # ...this often: end the round as stuck (with a hand-off note)
   consecutive_error_warning: 6
   handoff_on_exhaustion: true           # out of budget/stuck: write a hand-off note for humans and the next try
+  check_claims: true                    # refuse a finish naming files (in backticks) that don't exist
   parse_text_tool_calls: true           # run complete tool calls a model writes as text (common with small local models)
   allow_shell: true
   forbidden_paths:          # changes here are discarded before commit

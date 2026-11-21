@@ -20,6 +20,7 @@ from ..config import RunnerSection
 from ..forge.base import Issue
 from ..llm import LLMClient, ToolCall
 from ..tasking import TaskingContext
+from .claims import missing_mentions
 from .prompts import build_system_prompt, build_task_message
 from .tools import FINISH, GIVE_UP, Tool, ToolContext, ToolError, builtin_tools, make_run_checks, tasking_tools
 from .tools.base import scrubbed_env, truncate
@@ -450,7 +451,18 @@ class AgentRunner:
             result.questions = [str(q) for q in call.arguments.get("questions") or []]
             return Control("Acknowledged.", True)
 
+        claims_left = [2 if self.cfg.check_claims else 0]
+
         def on_finish(call: ToolCall) -> Control:
+            if claims_left[0] > 0:
+                missing = missing_mentions(str(call.arguments.get("summary", "")), ctx.workspace)
+                if missing:
+                    claims_left[0] -= 1
+                    transcript.write("steer", {"kind": "unsupported_claims", "missing": missing})
+                    return Control("Not finished: your summary names files that don't exist in the repository: "
+                                   + ", ".join(f"`{p}`" for p in missing) + ". If you meant to create them, do it "
+                                   "now; otherwise correct the summary. It becomes the merge request description, "
+                                   "so it must match what is actually committed.", False)
             ok, report = True, ""
             if tasking.verify:
                 ok, report = self.run_verify(ctx, tasking.verify)

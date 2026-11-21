@@ -216,6 +216,17 @@ class GitWorkspace:
         files.update(l for l in self.git("ls-files", "--others", "--exclude-standard").splitlines() if l)
         return sorted(files)
 
+    def changes_against(self, url: str, target_branch: str) -> list[tuple[str, str]] | None:
+        """(status, path) for every file the branch changes compared with `target_branch`, from the commits as
+        they are (not the working tree). None if the comparison isn't possible (e.g. a shallow clone)."""
+        try:
+            self.git("fetch", "--no-tags", url, f"+refs/heads/{target_branch}:refs/agent/target", authenticated=True)
+            base = self.git("merge-base", "refs/agent/target", "HEAD")
+            out = self.git("diff", "--name-status", "--no-renames", base, "HEAD")
+        except GitError:
+            return None
+        return [tuple(l.split("\t", 1)) for l in out.splitlines() if "\t" in l]  # type: ignore[misc]
+
     def diff_stat(self) -> str:
         return self.git("diff", "--stat", self.base_sha or "HEAD") if self.base_sha else ""
 
