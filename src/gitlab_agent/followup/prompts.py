@@ -33,7 +33,8 @@ written, committed or pushed. For every point:
    - Only if the files show it's already handled (or the request is wrong), reply without changing code and put \
 the exact line(s) that prove it in `evidence` (`path` + the `text` copied from that file). Replies are checked \
 against the files.
-   - Never mark a thread resolved unless you actually addressed it.
+   - You never resolve threads. In each reply say what you changed and where (`where`: file and line), so the \
+reviewer can check it and resolve the thread itself.
 3. Keep changes focused on the failures and feedback. Don't rework unrelated code.
 4. Only name files in your summary and replies that really exist on the branch after your changes.
 

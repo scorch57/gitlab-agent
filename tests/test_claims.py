@@ -61,7 +61,7 @@ def test_missing_work_is_done_when_the_reviewer_points_it_out(build, gitlab, tmp
     assert "src/token.py" not in task.split("## What this merge request actually changes")[1].split("<details>")[0]
     assert "claims, not evidence" in task
     assert "assume the reviewer is right" in llm.requests[0]["messages"][0]["content"]
-    assert thread["notes"][0]["resolved"]
+    assert "✅ Addressed in" in thread["notes"][-1]["body"] and not thread["notes"][0]["resolved"]
 
 
 def test_insisting_it_is_done_without_changes_is_pushed_back(build, gitlab, tmp_path):

@@ -144,3 +144,61 @@ def test_other_projects_merge_requests_are_not_candidates(build, gitlab, tmp_pat
     (o,) = service.run_once()
     assert o.status == "mr_opened"
     assert not any("choose_branch" in str(r.get("tools")) for r in llm.requests)
+
+
+# ----------------------------------------------------------------------------- ready only after related issues land
+def ready_notes(mr) -> list[str]:
+    return [n["body"] for n in mr["notes"] if "Ready for review" in n["body"]]
+
+
+def green(gitlab, mr):
+    gitlab.refresh_mr(mr)
+    gitlab.set_pipeline(mr, "success", jobs=[])
+
+
+def test_draft_stays_draft_while_a_related_issue_is_queued(build, gitlab):
+    mr = first_mr(build, gitlab)
+    green(gitlab, mr)
+    gitlab.add_issue(1, 2, *G15)
+    service, *_, llm = build([choose(1),                     # ready check: G15 belongs on this MR
+                              choose(1)]                     # the issue worker's own grouping check
+                             + do_issue("dh/modp15.py", "P15 = 1\n", "Added group 15."))
+    (o,) = service.run_once()
+    assert o.status == "mr_extended"
+    assert mr["draft"] and not ready_notes(mr)              # not marked ready before G15 was added
+
+    green(gitlab, mr)                                         # CI passes on the commit with both groups
+    service, *_, llm = build([])
+    assert service.run_once() == []
+    assert not mr["draft"] and len(ready_notes(mr)) == 1     # nothing queued any more: ready now
+    assert llm.requests == []
+
+
+def test_unrelated_queued_issue_does_not_hold_the_draft(build, gitlab):
+    mr = first_mr(build, gitlab)
+    green(gitlab, mr)
+    gitlab.add_issue(1, 2, *LOGGING)
+    service, *_ = build([choose(0, reason="unrelated"), choose(0, reason="unrelated")]
+                        + do_issue("log.py", "x = 1\n", "Added logging."))
+    service.run_once()
+    assert not mr["draft"] and ready_notes(mr)
+
+
+def test_queued_check_is_asked_once_per_commit(build, gitlab):
+    mr = first_mr(build, gitlab)
+    green(gitlab, mr)
+    gitlab.add_issue(1, 2, *G15)
+    service, _, forge, _, llm = build([choose(1)])
+    full = forge.get_merge_request(1, mr["iid"])
+    assert [i.ref for i in service.source.queued_for(full)] == ["group/demo#2"]
+    assert [i.ref for i in service.source.queued_for(full)] == ["group/demo#2"]   # cached
+    assert len(llm.requests) == 1
+
+
+def test_shared_group_label_holds_the_draft_without_a_model_call(build, gitlab):
+    mr = first_mr(build, gitlab, labels=["agent-group::modp"])
+    green(gitlab, mr)
+    gitlab.add_issue(1, 2, *G15, labels=["agent-group::modp"])
+    service, _, forge, _, llm = build([], grouping__mode="labels")
+    assert service.source.followups.mark_ready_if_green(forge.get_merge_request(1, mr["iid"]), []) is False
+    assert mr["draft"] and llm.requests == []

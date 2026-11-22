@@ -243,7 +243,9 @@ class FollowUpSection(BaseModel):
     ])
     retry_environment_failures: bool = True
     max_job_log_chars: int = 12_000      # tail of each failed job's log shown to the agent
-    resolve_addressed_threads: bool = True
+    # Ignored, kept so older configs still load: the developer never resolves review threads. It replies with
+    # what it changed and where, and the reviewer (agent or human) checks that and resolves the thread.
+    resolve_addressed_threads: bool = False
     ignore_comment_authors: list[str] = Field(default_factory=list)  # e.g. bots whose comments need no action
     max_attempts: int = 3                # per MR head commit, when a round errors or hits limits
     # When a round runs out of budget but its changes make more verify commands pass than before,

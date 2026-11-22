@@ -153,8 +153,11 @@ with the CI jobs (for rusty-auth: `cargo fmt --check`, `cargo clippy … -D warn
 Without `verify` commands, `commit_fix` commits without checking.
 
 **Review feedback:** the agent makes each requested change, or explains in its reply why it
-didn't. It replies in **every** open thread and resolves only the ones it actually addressed;
-general comments are answered in its summary note.
+didn't. It replies in **every** open thread but **never resolves one**. When it changed code for a
+thread, the reply says "✅ Addressed in `abc12345`" with **where** it made the change (file and line,
+or the files the commit touched), and that it's left open for the reviewer. The reviewer, agent or
+human, checks the change and resolves the thread itself. General comments are answered in its
+summary note.
 
 **Ready for review.** The developer opens merge requests as drafts. When a draft's pipeline passes for
 its head commit and there's nothing left to follow up, the developer takes it out of draft (removes the
@@ -163,6 +166,13 @@ its head commit and there's nothing left to follow up, the developer takes it ou
 into draft it stays that way until the agent pushes again. It also leaves the draft alone when it asked
 for help or gave up on that commit. With `review.skip_drafts: true` on the reviewer agent, the reviewer
 waits for this before reviewing.
+
+It also **stays a draft while related issues are queued**. Before marking it ready, the developer runs
+the grouping check (see [Related issues share a branch](#related-issues-share-a-branch-grouping)) for
+each issue it hasn't started yet in that project. If any would be added to this merge request, the
+draft waits until they've been added and the new commit's pipeline has passed. That way the reviewer
+doesn't review a commit that's about to change. Each answer is cached per issue and head commit, so
+waiting doesn't repeat the model call on every poll.
 
 **Review findings are presumed correct** (`followup.presume_reviewer_correct`). Models sometimes
 describe work that never reached a commit and then defend that description. In a round with review
@@ -183,7 +193,8 @@ left open for a human.
 **Reviewer findings come back to the developer.** The reviewer agent's inline comments are unresolved
 threads and its "concerns" summary is a general comment, both from another user, so the developer's next
 poll picks them up like any human feedback: it fixes or explains, replies in each thread, and pushes.
-Once the new commit's pipeline passes, the reviewer reviews it again. Approvals need no response. This
+Once the new commit's pipeline passes, the reviewer reviews it again, confirms each fix and resolves
+those threads (or replies "still present" and keeps them open). Approvals need no response. This
 only works if the two agents use **different GitLab users**: the developer ignores its own comments.
 
 **After a round** it pushes a normal fast-forward commit to the same branch. It never force-pushes,

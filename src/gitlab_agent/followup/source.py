@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import Any, Callable, ClassVar
 
 from ..config import Config
 from ..forge.base import Discussion, DiscussionNote, Forge, MergeRequest, Pipeline
@@ -72,10 +72,14 @@ class FollowUp:
 
 
 class FollowUpSource:
-    def __init__(self, config: Config, forge: Forge, state: StateStore):
+    def __init__(self, config: Config, forge: Forge, state: StateStore,
+                 queued_for: Callable[[MergeRequest], list[Any]] | None = None):
         self.cfg = config
         self.forge = forge
         self.state = state
+        # Issues waiting to be started that will be added to this MR's branch (see grouping). The MR stays a
+        # draft until they're in, so the reviewer doesn't review a commit that's about to change.
+        self.queued_for = queued_for
 
     def recover(self) -> None:
         """Nothing to release: follow-up rounds don't claim anything and simply run again."""
@@ -168,6 +172,11 @@ class FollowUpSource:
         mine = [m for d in discussions for n in d.notes
                 if n.author_username == me.username and not n.system for m in parse_markers(n.body)]
         if any(m.get("sha") == mr.sha and m.get("action") in ("ready", "gave_up", "error", "limit") for m in mine):
+            return False
+        queued = self.queued_for(mr) if self.queued_for else []
+        if queued:
+            log.info("Keeping %s as a draft: related issue(s) %s will be added to it first", mr.ref,
+                     ", ".join(i.ref for i in queued))
             return False
         title = self.forge.mark_mr_ready(mr)
         self.forge.comment_mr(mr, (f"### 🤖 Ready for review\n\n[Pipeline #{p.id}]({p.web_url}) passed for "

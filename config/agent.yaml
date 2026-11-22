@@ -71,7 +71,7 @@ followup:                   # keep working the merge requests this agent opened
   max_consecutive_failed_pipelines: 3   # then stop and ask a human
   retry_environment_failures: true      # runner/infra failures: retry once, then report
   max_job_log_chars: 12000
-  resolve_addressed_threads: true
+  resolve_addressed_threads: false     # ignored: the developer never resolves threads; reviewers do
   ignore_comment_authors: []            # e.g. ["renovate-bot"]
   max_attempts: 3
   push_partial_progress: true          # out of budget but checks improved: push a WIP commit

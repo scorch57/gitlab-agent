@@ -35,14 +35,15 @@ def discussion_ids(req: dict) -> list[str]:
     return re.findall(r"discussion_id: `([^`]+)`", req["messages"][1]["content"])
 
 
-def fix_and_finish(resolved: bool = True):
+def fix_and_finish(addressed: bool = True):
     """Script: fix calc.py, then finish answering every thread found in the task message."""
     def finish(req):
         return [("finish", {
             "summary": "Fixed `add()` to add. @alice: the build failure was this bug.",
             "commit_message": "fix: add() returned a - b",
             "pipeline_assessment": "fixed", "pipeline_explanation": "add() subtracted",
-            "thread_responses": [{"discussion_id": d, "reply": "Good catch, fixed.", "resolved": resolved}
+            "thread_responses": [{"discussion_id": d, "reply": "Good catch, fixed.", "addressed": addressed,
+                                  "where": ["calc.py:2"]}
                                  for d in discussion_ids(req)],
         })]
     return [[("read_file", {"path": "calc.py"})],
@@ -81,11 +82,14 @@ def test_failed_pipeline_and_review_feedback_are_addressed(build, gitlab, tmp_pa
     assert "Make add() add" in task  # linked issue context
     assert "This is a follow-up round" in llm.requests[0]["messages"][0]["content"]
 
-    # Thread answered and resolved; summary note carries the bookkeeping marker.
+    # Thread answered with what changed and where, but left open for the reviewer to resolve.
     reply = thread["notes"][-1]
     assert reply["author"]["username"] == "agent-bot" and "Good catch, fixed." in reply["body"]
-    assert all(n["resolved"] for n in thread["notes"] if n["resolvable"])
+    assert f"✅ Addressed in `{outcome.pushed_sha[:8]}`" in reply["body"] and "**Where:** `calc.py:2`" in reply["body"]
+    assert "Left open for the reviewer" in reply["body"]
+    assert not thread["notes"][0]["resolved"]
     summary = mr["notes"][-1]["body"]
+    assert "left them open for the reviewer" in summary
     assert "### 🤖 Follow-up" in summary and "@alice" in summary and "fixed in this push" in summary
     pid = mr["head_pipeline"]["id"]
     assert f"action=fixed pipeline={pid} sha={before} upto={comment['id']}" in summary

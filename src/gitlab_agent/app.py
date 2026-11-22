@@ -51,7 +51,8 @@ def build_app(cfg: Config) -> App:
     cfg.agent.workspace_dir.mkdir(parents=True, exist_ok=True)
     state = StateStore(cfg.agent.state_dir)
     forge = GitLabForge(cfg)
-    runner = AgentRunner(LLMClient(cfg.llm), cfg.runner, cfg.agent.name, cfg.agent.instance_id)
+    llm = LLMClient(cfg.llm)
+    runner = AgentRunner(llm, cfg.runner, cfg.agent.name, cfg.agent.instance_id)
     if cfg.agent.role == "reviewer":
         from .review import ReviewSource, ReviewWorker
 
@@ -70,5 +71,5 @@ def build_app(cfg: Config) -> App:
     def dispatch(item: Any) -> Any:
         return followup_worker.process(item) if isinstance(item, FollowUp) else worker.process(item)
 
-    service = AgentService(cfg, DeveloperSource(cfg, forge, state), dispatch, state)
+    service = AgentService(cfg, DeveloperSource(cfg, forge, state, llm), dispatch, state)
     return App(cfg, forge, state, worker, service, followup_worker)

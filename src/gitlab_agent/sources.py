@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from .config import Config
-from .forge.base import Forge, Issue
+from .forge.base import Forge, Issue, MergeRequest
 from .state import StateStore
 
 log = logging.getLogger(__name__)
@@ -66,11 +67,47 @@ class DeveloperSource:
     starting new work, so one issue's MR is driven to green before the next issue starts.
     """
 
-    def __init__(self, config: Config, forge: Forge, state: StateStore):
+    def __init__(self, config: Config, forge: Forge, state: StateStore, llm: Any = None):
         from .followup import FollowUpSource
 
+        self.cfg = config
+        self.forge = forge
+        self.llm = llm
         self.issues = IssueSource(config, forge, state)
-        self.followups = FollowUpSource(config, forge, state)
+        self.followups = FollowUpSource(config, forge, state, queued_for=self.queued_for)
+        self._grouping_cache: dict[tuple[str, str, str], bool] = {}
+
+    def queued_for(self, mr: MergeRequest) -> list[Issue]:
+        """Eligible issues that haven't been started yet and that grouping would put on `mr`'s branch.
+
+        Asked before taking a draft out of draft, so related issues land before the review starts. Each
+        decision is cached per (issue, MR head commit): a poll doesn't repeat the model call, a new commit does.
+        """
+        if self.cfg.grouping.mode == "off" or (self.cfg.grouping.mode == "auto" and self.llm is None):
+            return []
+        from .grouping import IssueGrouper
+
+        grouper = IssueGrouper(self.cfg, self.forge, self.llm)
+        queued = []
+        try:
+            pending = [i for i in self.forge.list_assigned_issues()
+                       if i.project_id == mr.project_id and self.issues.is_eligible(i, set())[0]]
+        except Exception:
+            log.exception("Could not list queued issues for %s", mr.ref)
+            return []
+        for issue in pending:
+            key = (issue.ref, mr.ref, mr.sha)
+            if key not in self._grouping_cache:
+                try:
+                    home = grouper.find_home(issue)
+                    self._grouping_cache[key] = bool(home and home.mr.project_id == mr.project_id
+                                                     and home.mr.iid == mr.iid)
+                except Exception:
+                    log.exception("Grouping check of %s against %s failed", issue.ref, mr.ref)
+                    self._grouping_cache[key] = False
+            if self._grouping_cache[key]:
+                queued.append(issue)
+        return queued
 
     def recover(self) -> None:
         self.issues.recover()

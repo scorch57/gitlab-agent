@@ -127,8 +127,12 @@ FOLLOWUP_FINISH_TOOL = Tool(
             "description": "One entry per open review thread",
             "items": _obj({
                 "discussion_id": {"type": "string"},
-                "reply": {"type": "string", "description": "Your reply in the thread"},
-                "resolved": {"type": "boolean", "description": "True only if you fully addressed the thread"},
+                "reply": {"type": "string", "description": "Your reply in the thread: what you changed, or why not"},
+                "addressed": {"type": "boolean",
+                              "description": "True if you changed code for this thread. You never resolve threads: "
+                                             "the reviewer checks your change and resolves it."},
+                "where": {"type": "array", "items": {"type": "string"},
+                          "description": "Where you made the change for this thread: `path` or `path:line` entries"},
                 "evidence": {
                     "type": "array",
                     "description": ("Required when you did NOT change code for this thread (you say it's already "
@@ -138,7 +142,7 @@ FOLLOWUP_FINISH_TOOL = Tool(
                                    "text": {"type": "string", "description": "Text copied exactly from that file"}},
                                   ["path", "text"]),
                 },
-            }, ["discussion_id", "reply", "resolved"]),
+            }, ["discussion_id", "reply", "addressed"]),
         },
     }, ["summary"]),
     handler=lambda ctx, **kw: "ok",
@@ -199,21 +203,28 @@ class FollowUpWorker:
                 log.warning("Could not load linked issue %s#%s for %s", project, iid, mr.ref)
         return issues
 
-    def _reply_all(self, fu: FollowUp, replies: dict[str, tuple[str, bool]], default: str, dry_run: bool,
-                   allow_resolve: bool) -> int:
-        resolved = 0
+    def _reply_all(self, fu: FollowUp, replies: dict[str, tuple[str, bool, list[str]]], default: str,
+                   dry_run: bool, pushed_sha: str | None = None, changed_files: list[str] | None = None) -> int:
+        """Reply in every open thread. Threads are never resolved here: that's for the reviewer, once it has
+        checked the change. Returns how many replies say the thread was addressed with a code change."""
+        addressed = 0
         for d in fu.threads:
-            text, resolve = replies.get(d.id, (default, False))
+            text, did_change, where = replies.get(d.id, (default, False, []))
+            body = f"🤖 {text}"
+            if did_change and pushed_sha:
+                addressed += 1
+                spots = where or (changed_files or [])[:10]
+                body = f"🤖 ✅ Addressed in `{pushed_sha[:8]}`: {text}"
+                if spots:
+                    body += "\n\n**Where:** " + ", ".join(f"`{s}`" for s in spots)
+                body += "\n\n_Left open for the reviewer to check and resolve._"
             if dry_run:
                 continue
             try:
-                self.forge.reply_to_discussion(fu.mr, d.id, self._redact(f"🤖 {text}"))
-                if resolve and allow_resolve and self.cfg.followup.resolve_addressed_threads:
-                    self.forge.resolve_discussion(fu.mr, d.id)
-                    resolved += 1
+                self.forge.reply_to_discussion(fu.mr, d.id, self._redact(body))
             except Exception:
                 log.exception("Failed to reply to discussion %s on %s", d.id, fu.ref)
-        return resolved
+        return addressed
 
     # ------------------------------------------------------------------ entry point
     def process(self, fu: FollowUp, *, dry_run: bool = False) -> FollowUpOutcome:
@@ -242,7 +253,7 @@ class FollowUpWorker:
         if attempts < self.cfg.followup.max_attempts:
             return FollowUpOutcome(RETRY, fu.ref, fu.mr.sha, detail=detail)
         self._reply_all(fu, {}, "I couldn't address this automatically; it needs a human. See my comment on "
-                                "the merge request.", dry_run, allow_resolve=False)
+                                "the merge request.", dry_run)
         notes = f"**Where I got to:**\n\n{handoff}\n\n" if handoff else ""
         body = (f"### 🤖 Follow-up: couldn't complete\n\nI tried {attempts} times to work on this merge request "
                 f"and couldn't finish, so it needs a human.\n\n```\n{detail[-1500:]}\n```\n\n{notes}{self._footer(loop=loop)}\n"
@@ -376,7 +387,7 @@ class FollowUpWorker:
         if handoff:
             parts += ["", "**Where I got to:**", "", handoff]
         self._reply_all(fu, {}, f"Not addressed yet: I pushed partial pipeline fixes in {sha[:8]} and will "
-                                "come back to this.", dry_run, allow_resolve=False)
+                                "come back to this.", dry_run)
         parts += ["", "---", self._footer(loop.iterations, loop.usage, loop),
                   followup_marker(action=PARTIAL, pipeline=fu.pipeline.id if fu.pipeline else None, sha=fu.mr.sha,
                                   upto=self._upto(fu), fixes=len(tracker.fixed))]
@@ -627,10 +638,11 @@ class FollowUpWorker:
                 if isinstance(r, dict) and r.get("discussion_id"):
                     did = str(r["discussion_id"])
                     reply = str(r.get("reply") or "").strip() or "Addressed."
+                    where = [str(w).strip("` ") for w in r.get("where") or [] if str(w).strip()][:10]
                     if did in claims["unverified"]:
-                        replies[did] = (reply + UNVERIFIED_REPLY_NOTE, False)
-                    else:
-                        replies[did] = (reply, bool(r.get("resolved")))
+                        replies[did] = (reply + UNVERIFIED_REPLY_NOTE, False, [])
+                    else:   # "resolved" is accepted from models that still send it, but only means "addressed"
+                        replies[did] = (reply, bool(r.get("addressed", r.get("resolved"))), where)
             result.update(kind="finish", summary=str(a.get("summary", "")).strip(),
                           commit_message=str(a.get("commit_message") or "").strip(),
                           assessment=str(a.get("pipeline_assessment") or "not_applicable"),
@@ -696,7 +708,7 @@ class FollowUpWorker:
         if result["kind"] == "give_up":
             fixes_sha = self._push_fixes(gw, repo.clone_url, dry_run) if tracker and tracker.fixed else None
             questions = "\n".join(f"- {q}" for q in result["questions"])
-            self._reply_all(fu, {}, f"I couldn't address this automatically: {result['reason']}", dry_run, False)
+            self._reply_all(fu, {}, f"I couldn't address this automatically: {result['reason']}", dry_run)
             body = f"### 🤖 Follow-up: I need help\n\n{result['reason']}"
             if questions:
                 body += f"\n\n**Questions:**\n{questions}"
@@ -722,9 +734,11 @@ class FollowUpWorker:
                                    detail=f"changed={changed} assessment={result['assessment']} "
                                           f"replies={len(result['replies'])}/{len(fu.threads)}")
 
-        default_reply = (f"Addressed in {pushed_sha[:8]}; see my summary comment." if changed
+        default_reply = (f"I pushed {pushed_sha[:8]}; see my summary comment for what changed." if changed
                          else "See my summary comment on the merge request.")
-        resolved = self._reply_all(fu, result["replies"], default_reply, dry_run, allow_resolve=True)
+        round_files = gw.git("diff", "--name-only", f"{gw.base_sha}..HEAD").splitlines() if changed else []
+        addressed = self._reply_all(fu, result["replies"], default_reply, dry_run,
+                                    pushed_sha=pushed_sha if changed else None, changed_files=round_files)
 
         action = FIXED if changed else (ENVIRONMENT if result["assessment"] == "environment" else RESPONDED)
         parts = ["### 🤖 Follow-up", "", result["summary"] or "(no summary)"]
@@ -738,12 +752,13 @@ class FollowUpWorker:
         if changed:
             parts += ["", f"Pushed {pushed_sha[:8]} to `{mr.source_branch}`; a new pipeline will run."]
         if fu.threads:
-            parts += ["", f"Replied to {len(fu.threads)} thread(s), resolved {resolved}."]
+            parts += ["", f"Replied to {len(fu.threads)} thread(s) ({addressed} addressed with a code change). "
+                          "I've left them open for the reviewer to check and resolve."]
         if reverted:
             parts += ["", "Changes to protected paths were discarded by policy: " + ", ".join(f"`{p}`" for p in reverted)]
         parts += ["", "---", footer, followup_marker(action=action, pipeline=pipeline_id, sha=mr.sha, upto=upto,
                                                      fixes=len(tracker.fixed) if tracker and changed else None)]
         self._note(fu, "\n".join(parts), dry_run)
         return FollowUpOutcome(action, fu.ref, mr.sha, pushed_sha=pushed_sha,
-                               detail=f"{len(fu.threads)} threads ({resolved} resolved), {len(fu.comments)} comments, "
+                               detail=f"{len(fu.threads)} threads ({addressed} addressed), {len(fu.comments)} comments, "
                                       f"pipeline={result['assessment']}")

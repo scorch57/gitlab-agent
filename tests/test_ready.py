@@ -99,7 +99,7 @@ def test_developer_and_reviewer_loop(build, gl, tmp_path):  # noqa: F811
     assert followup.status == "fixed" and followup.pushed_sha
     assert thread["notes"][-1]["author"]["username"] == gl.user["username"]
     assert "Good catch, fixed." in thread["notes"][-1]["body"]
-    assert all(n["resolved"] for n in thread["notes"] if n["resolvable"])
+    assert not thread["notes"][0]["resolved"]          # the developer leaves resolving to the reviewer
 
     gl.refresh_mr(mr)
     assert mr["sha"] == followup.pushed_sha
