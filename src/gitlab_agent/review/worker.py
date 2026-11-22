@@ -33,6 +33,7 @@ CONCERNS = "concerns"
 CLEAN = "clean"                    # no concerns, approval disabled
 APPROVAL_FAILED = "approval_failed"
 RETRY = "retry"                    # failed; will be retried on a later poll
+STOPPED = "stopped"                # a human took over (labels.human_override) mid-review; nothing was posted
 FAILED = "failed"                  # failed max_attempts times for this commit; "could not review" posted
 DRY_RUN = "dry_run"
 
@@ -294,6 +295,14 @@ class ReviewWorker:
             user=f"{cfg.agent.name}:{mr.ref}",
             nudge="Continue reviewing with the tools, then call `submit_review`.",
         )
+        try:
+            taken_over = cfg.labels.human_override in self.forge.current_labels(mr.project_id, mr.iid)
+        except Exception:
+            log.warning("Could not re-check labels on %s", mr.ref, exc_info=True)
+            taken_over = False
+        if taken_over:
+            log.info("%s: a human took over during the review; not posting it", mr.ref)
+            return ReviewOutcome(STOPPED, mr.ref, mr.sha, detail="human override set during the review")
         # Never approve on anything other than an explicit, completed submit_review. If the run ended during the
         # coverage/final checks after items were submitted, post those items (they never lead to an approval).
         if (loop.status != DONE or "summary" not in submitted) and acc["calls"] and (acc["comments"] or acc["concerns"]):

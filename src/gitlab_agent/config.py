@@ -105,9 +105,13 @@ class LabelsSection(BaseModel):
     review: str = "agent::review"
     failed: str = "agent::failed"
     needs_info: str = "agent::needs-info"
+    # A human is taking over. On a merge request: the agents stop working on it (no follow-up rounds, pushes,
+    # replies, reviews, approvals or "ready" changes, and no new issues added to its branch) until the label
+    # is removed. On an issue: the developer won't start or finish it.
+    human_override: str = "agent::human_override"
 
     def state_labels(self) -> list[str]:
-        return [self.in_progress, self.review, self.failed, self.needs_info]
+        return [self.in_progress, self.review, self.failed, self.needs_info, self.human_override]
 
 
 class SubmissionSection(BaseModel):

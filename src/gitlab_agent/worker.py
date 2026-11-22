@@ -6,6 +6,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 from .agent import COMPLETED, GAVE_UP, AgentResult, AgentRunner
@@ -21,6 +22,7 @@ log = logging.getLogger(__name__)
 
 MR_OPENED = "mr_opened"
 MR_EXISTS = "mr_exists"
+STOPPED = "stopped"           # a human took over (labels.human_override) during the run; nothing was pushed
 MR_EXTENDED = "mr_extended"   # added to the branch/merge request of closely related work
 NEEDS_INFO = "needs_info"
 NO_CHANGES = "no_changes"
@@ -115,6 +117,11 @@ class IssueWorker:
         finally:
             if not dry_run:
                 self.state.clear_inflight(issue.ref)
+        if outcome.status == STOPPED and not dry_run:
+            self._labels(issue, add=[], remove=[L.in_progress], dry_run=False)
+            self._comment(issue, f"🛑 Stopped: `{L.human_override}` was set while I was working (on this issue, or on "
+                                 "the merge request I was adding it to), so I didn't push anything or open or update "
+                                 "a merge request.", False)
         gw = holder.get("gw")
         if gw and not (self.cfg.runner.keep_workspaces or dry_run):
             gw.cleanup()
@@ -152,6 +159,17 @@ class IssueWorker:
                 if res.exit_code != 0:
                     raise RuntimeError(f"Setup command failed: {cmd}\n{res.render()[-2000:]}")
         return tasking
+
+    def _taken_over(self, issue: Issue, mr: Any = None) -> bool:
+        """Has a human set the override label on the issue (or the MR being extended) since the run started?"""
+        label = self.cfg.labels.human_override
+        try:
+            if label in self.forge.current_labels(issue.project_id, issue.iid, kind="issue"):
+                return True
+            return bool(mr) and label in self.forge.current_labels(mr.project_id, mr.iid)
+        except Exception:
+            log.warning("Could not re-check labels on %s", issue.ref, exc_info=True)
+            return False
 
     def _unfinished(self, issue: Issue, result: AgentResult, dry_run: bool) -> Outcome | None:
         """Report a run that gave up or didn't complete; None if it completed."""
@@ -233,6 +251,9 @@ class IssueWorker:
             has_changes=lambda: bool(gw.changed_files()),
             previous_handoff=self.state.load_handoff(issue.ref),
         )
+        if self._taken_over(issue):
+            log.info("%s: a human took over during the run; not pushing anything", issue.ref)
+            return Outcome(STOPPED, issue.ref, detail="human override set during the run", agent=result), gw, result
         if result.handoff and not dry_run:
             self.state.save_handoff(issue.ref, result.handoff)
         stop = self._unfinished(issue, result, dry_run)
@@ -309,6 +330,9 @@ class IssueWorker:
             previous_handoff=self.state.load_handoff(issue.ref),
             branch_context=context,
         )
+        if self._taken_over(issue, mr):
+            log.info("%s: a human took over during the run; not pushing to %s", issue.ref, mr.ref)
+            return Outcome(STOPPED, issue.ref, detail="human override set during the run", agent=result), gw, result
         if result.handoff and not dry_run:
             self.state.save_handoff(issue.ref, result.handoff)
         stop = self._unfinished(issue, result, dry_run)

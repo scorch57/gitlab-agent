@@ -213,6 +213,10 @@ class Forge(Protocol):
 
     def update_mr_description(self, mr: MergeRequest, description: str) -> None: ...
 
+    def current_labels(self, project_id: int | str, iid: int, kind: str = "merge_request") -> list[str]:
+        """Labels as they are right now (not as they were when the item was listed)."""
+        ...
+
     def mark_mr_ready(self, mr: MergeRequest) -> str:
         """Take the merge request out of draft. Returns the new title."""
         ...

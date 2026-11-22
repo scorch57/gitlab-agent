@@ -32,6 +32,7 @@ labels:                     # state labels the agent manages on issues
   review: agent::review
   failed: agent::failed
   needs_info: agent::needs-info
+  human_override: agent::human_override   # set by a human: the agents leave that MR/issue alone until removed
 
 submission:
   mode: ${SUBMISSION_MODE:-merge_request}   # merge_request | pull_request (fork-based)

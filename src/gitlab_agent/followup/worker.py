@@ -50,6 +50,7 @@ LIMIT = "limit"              # too many consecutive failed pipelines; handed to 
 GAVE_UP = "gave_up"
 PARTIAL = "partial"          # pushed some progress (WIP commit or confirmed error fixes) but not everything
 RETRY = "retry"              # round failed; will be retried on a later poll
+STOPPED = "stopped"          # a human took over (labels.human_override) during the round; nothing was written
 FAILED = "failed"            # round failed max_attempts times for this commit
 DRY_RUN = "dry_run"
 
@@ -202,6 +203,13 @@ class FollowUpWorker:
             except Exception:
                 log.warning("Could not load linked issue %s#%s for %s", project, iid, mr.ref)
         return issues
+
+    def _taken_over(self, mr: MergeRequest) -> bool:
+        try:
+            return self.cfg.labels.human_override in self.forge.current_labels(mr.project_id, mr.iid)
+        except Exception:
+            log.warning("Could not re-check labels on %s", mr.ref, exc_info=True)
+            return False
 
     def _reply_all(self, fu: FollowUp, replies: dict[str, tuple[str, bool, list[str]]], default: str,
                    dry_run: bool, pushed_sha: str | None = None, changed_files: list[str] | None = None) -> int:
@@ -677,6 +685,9 @@ class FollowUpWorker:
             user=f"{cfg.agent.name}:{mr.ref}",
             nudge="Continue working with the tools, then call `finish` (or `give_up`).",
         )
+        if self._taken_over(mr):
+            log.info("%s: a human took over during the round; not pushing or posting anything", fu.ref)
+            return FollowUpOutcome(STOPPED, fu.ref, mr.sha, detail="human override set during the round")
         if tracker and tracker.fixed and result.get("kind") == "partial":
             self.state.clear_handoff(fu.ref)
             return self._partial_fixes(fu, gw, repo.clone_url, tracker, loop, "Some pipeline errors are still open.",

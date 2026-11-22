@@ -71,10 +71,30 @@ Assign an issue to the agent's GitLab user. Within one poll interval it gets the
 | `agent::review` | MR opened, waiting for review | Review/merge the MR |
 | `agent::needs-info` | Agent gave up and posted questions, or made no changes | Answer, then remove the label to retry |
 | `agent::failed` | Error, iteration/time limit, or verification failed | Fix the cause, then remove the label to retry |
+| `agent::human_override` | **Set by a human:** you're taking over (see below) | Remove the label to hand it back |
 
 Labels are the source of truth for task state. The only local state is a small claims file
 in the data volume: if the container is killed mid-task, it uses that file on the next start
 to release its own claims and retry them.
+
+## Taking over from the agents (`agent::human_override`)
+
+When the agents aren't getting anywhere, put the **`agent::human_override`** label on the merge request
+(or on the issue) and they leave it alone. There's no need to stop the containers or change any config.
+Remove the label to hand it back. The label name is configurable (`labels.human_override`).
+
+On a **merge request**:
+* The developer runs no follow-up rounds: no pushes, replies, or draft/ready changes. It doesn't add other
+  issues to that branch, and grouping treats the merge request as unavailable. It posts one "🤖 Stopped: a
+  human has taken over" comment, and posts it again only if the label is removed and later re-added.
+* The reviewer doesn't review it, approve it, or withdraw an approval.
+
+On an **issue**: the developer won't pick it up, like any other `agent::` state label.
+
+**Mid-run:** if the label appears while an agent is already working, it's checked again just before
+anything is written. The developer then pushes nothing and posts nothing, and on an issue it removes
+`agent::in-progress` and leaves a short "stopped" comment. The reviewer doesn't post the review, and it
+reviews that commit normally once the label is removed.
 
 ## Related issues share a branch (`grouping`)
 

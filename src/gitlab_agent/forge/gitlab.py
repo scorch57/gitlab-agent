@@ -223,6 +223,11 @@ class _ReviewMixin(_FollowUpMixin):
         if data:
             self.gl.projects.get(mr.project_id, lazy=True).mergerequests.update(mr.iid, data)
 
+    def current_labels(self, project_id: int | str, iid: int, kind: str = "merge_request") -> list[str]:
+        project = self.gl.projects.get(project_id, lazy=True)
+        obj = project.mergerequests.get(iid) if kind == "merge_request" else project.issues.get(iid)
+        return list(obj.labels or [])
+
     def update_mr_description(self, mr: MergeRequest, description: str) -> None:
         self.gl.projects.get(mr.project_id, lazy=True).mergerequests.update(mr.iid, {"description": description})
 

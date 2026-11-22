@@ -156,6 +156,25 @@ class FollowUpSource:
             streak += 1
         return streak
 
+    # ------------------------------------------------------------------ human override
+    def acknowledge_override(self, mr: MergeRequest) -> bool:
+        """Say once that the agent has stopped (again after each time the label is removed and re-added)."""
+        if not self.cfg.agent.post_status_comments:
+            return False
+        me = self.forge.whoami()
+        mine = [m for d in self.forge.list_mr_discussions(mr) for n in d.notes
+                if n.author_username == me.username and not n.system for m in parse_markers(n.body)]
+        if mine and mine[-1].get("action") == "override":
+            return False
+        label = self.cfg.labels.human_override
+        self.forge.comment_mr(mr, (
+            f"### 🤖 Stopped: a human has taken over\n\n`{label}` is set, so I've stopped working on this merge "
+            "request: no follow-up rounds, pushes, replies or draft/ready changes, and I won't add other issues to "
+            f"its branch. Remove the label to hand it back to me.\n\n"
+            + followup_marker(action="override", sha=mr.sha)))
+        log.info("Acknowledged the human override on %s", mr.ref)
+        return True
+
     # ------------------------------------------------------------------ draft -> ready
     def mark_ready_if_green(self, mr: MergeRequest, discussions: list[Discussion]) -> bool:
         """Take a draft MR out of draft once its head commit's pipeline passed and nothing is left to do.
@@ -193,6 +212,13 @@ class FollowUpSource:
         ready: list[FollowUp] = []
         for summary in self.forge.list_my_open_merge_requests():
             if summary.ref in active or not summary.source_branch.startswith(prefix):
+                continue
+            if self.cfg.labels.human_override in summary.labels:
+                log.debug("Skipping %s: %s is set", summary.ref, self.cfg.labels.human_override)
+                try:
+                    self.acknowledge_override(summary)
+                except Exception:
+                    log.exception("Could not acknowledge the human override on %s", summary.ref)
                 continue
             mr = self.forge.get_merge_request(summary.project_id, summary.iid)
             discussions = self.forge.list_mr_discussions(mr)

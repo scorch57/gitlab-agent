@@ -43,6 +43,8 @@ class ReviewSource:
         if rv.skip_drafts and mr.draft:
             return "draft"
         labels = set(mr.labels)
+        if self.cfg.labels.human_override in labels:
+            return "a human has taken over"
         if any(l not in labels for l in sel.required_labels):
             return "missing required label"
         if any(l in labels for l in sel.exclude_labels):

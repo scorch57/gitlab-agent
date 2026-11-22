@@ -107,6 +107,8 @@ class IssueGrouper:
         for mr in self.forge.list_my_open_merge_requests():
             if mr.project_id != issue.project_id or not mr.source_branch.startswith(prefix):
                 continue
+            if self.cfg.labels.human_override in mr.labels:
+                continue                     # a human has taken it over: don't add work to it
             issues = self._issues_of(mr)
             if not issues or any(i.project_id == issue.project_id and i.iid == issue.iid for i in issues):
                 continue
@@ -115,6 +117,8 @@ class IssueGrouper:
                 continue
             if G.skip_failed_pipelines:
                 full = self.forge.get_merge_request(mr.project_id, mr.iid)
+                if self.cfg.labels.human_override in full.labels:
+                    continue
                 if full.head_pipeline and full.head_pipeline.status == "failed":
                     log.debug("%s has a failed pipeline; not adding work to it", mr.ref)
                     continue
