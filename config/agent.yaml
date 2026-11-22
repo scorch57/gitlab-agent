@@ -57,6 +57,15 @@ llm:
   extra_headers: {}
   extra_body: {}
 
+learning:                   # reflection: a learning.md per project and role, maintained from feedback
+  enabled: true
+  dir: /learning                       # mounted from the host, so you can read and edit the files
+  max_lessons: 30
+  max_lesson_chars: 300
+  from_pipeline_failures: true         # developer: also learn from pipeline errors it fixed
+  trusted_authors: []                  # if set, only learn from these users' comments
+  # model: ${LEARNING_MODEL}           # optional: a different model for the reflection calls
+
 grouping:                   # put closely related issues on one branch / merge request
   mode: auto                           # auto (label, else ask the model) | labels | off
   group_label_prefix: "agent-group::"  # issues sharing e.g. agent-group::modp always go together

@@ -37,6 +37,7 @@ from ..tasking import project_dir_name, resolve_tasking
 from ..agent.claims import check_evidence, missing_mentions
 from ..agent.test_guard import PROTECTED_TESTS_REFUSAL, TESTS_RULE
 from ..grouping import linked_issue_refs
+from ..learning import LearningStore, Reflector, is_agent_note, trusted
 from .errors import ErrorTracker, split_errors
 from .prompts import FOLLOWUP_INSTRUCTIONS, ONE_ERROR_INSTRUCTIONS, build_followup_task
 from .source import FollowUp, followup_marker
@@ -204,6 +205,47 @@ class FollowUpWorker:
             except Exception:
                 log.warning("Could not load linked issue %s#%s for %s", project, iid, mr.ref)
         return issues
+
+    def _reflect(self, fu: FollowUp, result: dict[str, Any], tracker: ErrorTracker | None,
+                 changed_files: list[str]) -> list[str]:
+        """Learning step: turn the feedback this round handled into general lessons (learning.md)."""
+        cfg = self.cfg
+        if not cfg.learning.enabled:
+            return []
+        me = self.forge.whoami().username
+        feedback: list[str] = []
+        for d in fu.threads:
+            notes = [n for n in d.notes if n.author_username != me and not n.system and not is_agent_note(n.body)
+                     and trusted(n.author_username, cfg)]
+            if not notes:
+                continue
+            first = d.notes[0]
+            pos = first.position or {}
+            where = f" on `{pos.get('new_path')}:{pos.get('new_line')}`" if pos.get("new_path") else ""
+            text = "\n".join(f"@{n.author_username}{where}: {n.body.strip()}" for n in notes)
+            reply = (result.get("replies") or {}).get(d.id)
+            if reply:
+                text += f"\nThe developer replied: {reply[0][:800]}"
+            feedback.append(text)
+        for c in fu.comments:
+            if c.author_username != me and not is_agent_note(c.body) and trusted(c.author_username, cfg):
+                feedback.append(f"@{c.author_username}: {c.body.strip()}")
+        if cfg.learning.from_pipeline_failures and tracker:
+            for e in tracker.errors:
+                if e.status in ("fixed", "skipped"):
+                    feedback.append(f"The pipeline failed with ({e.item.kind}) {e.item.headline}"
+                                    + (f" in `{e.item.where}`" if e.item.where else "") + f"; the developer {e.status} it.")
+        if not feedback:
+            return []
+        context = (f"Merge request {fu.mr.ref}: {fu.mr.title}\nWhat the developer did: "
+                   f"{result.get('summary') or '(no summary)'}\nFiles it changed: "
+                   + (", ".join(changed_files[:30]) or "none"))
+        try:
+            return Reflector(cfg, self.runner.llm).reflect("developer", fu.mr.project_path, feedback, context,
+                                                            source=fu.mr.ref)
+        except Exception:
+            log.warning("Learning step failed for %s", fu.ref, exc_info=True)
+            return []
 
     def _taken_over(self, mr: MergeRequest) -> bool:
         try:
@@ -567,6 +609,7 @@ class FollowUpWorker:
         context_item: Any = issue or mr
         tasking = resolve_tasking(cfg.agent.tasking_dir, context_item, gw.path,
                                   cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None)
+        tasking.learned = LearningStore(cfg).prompt_section("developer", mr.project_path)
         ctx = self.runner.make_context(gw.path, context_item, tasking)
         for cmd in tasking.setup:
             res = ctx.run(cmd)
@@ -809,6 +852,8 @@ class FollowUpWorker:
         parts += ["", "---", footer, followup_marker(action=action, pipeline=pipeline_id, sha=mr.sha, upto=upto,
                                                      fixes=len(tracker.fixed) if tracker and changed else None)]
         self._note(fu, "\n".join(parts), dry_run)
+        if not dry_run:
+            self._reflect(fu, result, tracker, round_files)
         return FollowUpOutcome(action, fu.ref, mr.sha, pushed_sha=pushed_sha,
                                detail=f"{len(fu.threads)} threads ({addressed} addressed), {len(fu.comments)} comments, "
                                       f"pipeline={result['assessment']}")

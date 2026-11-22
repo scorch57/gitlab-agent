@@ -57,7 +57,7 @@ def build_app(cfg: Config) -> App:
         from .review import ReviewSource, ReviewWorker
 
         worker: Any = ReviewWorker(cfg, forge, runner, state)
-        source: Any = ReviewSource(cfg, forge, state)
+        source: Any = ReviewSource(cfg, forge, state, llm)
         service = AgentService(cfg, source, worker.process, state)
         return App(cfg, forge, state, worker, service)
 

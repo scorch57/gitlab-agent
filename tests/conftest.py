@@ -56,6 +56,7 @@ def build(make_config):
     def _build(script: list, **overrides: Any):
         llm = FakeLLM(script)
         servers.append(llm)
+        overrides.setdefault("learning__enabled", False)   # covered in test_learning.py
         cfg = make_config(llm.url, **overrides)
         app = build_app(cfg)
         return app.service, app.worker, app.forge, cfg, llm

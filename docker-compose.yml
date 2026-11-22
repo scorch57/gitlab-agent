@@ -24,6 +24,7 @@ services:
     volumes:
       - ./config/agent.yaml:/etc/gitlab-agent/agent.yaml:ro
       - ./tasking:/tasking:ro
+      - ./learning:/learning              # learning.md files: read and edit them here
       - agent-data:/var/lib/gitlab-agent
     depends_on:
       litellm:
@@ -46,6 +47,7 @@ services:
     volumes:
       - ./config/reviewer.yaml:/etc/gitlab-agent/agent.yaml:ro
       - ./tasking-review:/tasking:ro
+      - ./learning:/learning              # shared with the developer; each role has its own sub-folder
       - reviewer-data:/var/lib/gitlab-agent
     depends_on:
       litellm:

@@ -16,6 +16,7 @@ from .forge.base import ChangeRequestSpec, Forge, Issue
 from .git_ops import GitIdentity, GitWorkspace, branch_name_for
 from .agent.test_guard import PROTECTED_TESTS_REFUSAL
 from .grouping import LINKED_ISSUE_RX, Home, IssueGrouper
+from .learning import LearningStore
 from .state import StateStore
 from .tasking import project_dir_name, resolve_tasking
 
@@ -149,6 +150,7 @@ class IssueWorker:
             cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None,
         )
         log.info("%s: tasking layers: %s", issue.ref, tasking.describe())
+        tasking.learned = LearningStore(cfg).prompt_section("developer", issue.project_path)
         if tasking.setup:
             ctx = ToolContext(
                 workspace=gw.path, issue=issue,

@@ -77,6 +77,40 @@ Labels are the source of truth for task state. The only local state is a small c
 in the data volume: if the container is killed mid-task, it uses that file on the next start
 to release its own claims and retry them.
 
+## Reflection and learning (`learning.md`)
+
+Both roles keep a **`learning.md` per project** and learn from feedback, so the same feedback doesn't have
+to be given twice. The files are in `learning.dir` (the compose files mount `./learning`), as
+`developer/<group__project>.md` and `reviewer/<group__project>.md`.
+
+* **Developer:** after a follow-up round that handled review threads or comments (and, with
+  `learning.from_pipeline_failures`, pipeline errors it fixed or skipped), one short model call reflects
+  on that feedback and what the developer did about it. It proposes general lessons for future work in
+  the project: a convention, a check to run before finishing, a mistake it keeps making. Most feedback
+  teaches nothing general, and then nothing changes.
+* **Reviewer:** when humans comment on a merge request the reviewer has already reviewed, one call
+  compares their points with the reviewer's own findings. Kinds of problems it missed become items on
+  its review checklist. It only loads a merge request's comments when its `updated_at` changed, learns
+  from each comment once, and reflects on at most `learning.max_reflections_per_poll` merge requests per
+  poll.
+
+The lessons are added to every later prompt for that project and role (issue runs, follow-ups and
+reviews). They come last, as a lower-priority section that never overrides the operator instructions,
+the safety rules or the task.
+
+Feedback is untrusted, so:
+* the model can only propose small edits (add, update or remove a bullet, at most `learning.max_lessons`);
+* each lesson is length-capped and screened, so instructions to skip checks, approve, force-push, touch CI,
+  fetch URLs or leak credentials are rejected (security *topics* like constant-time comparison are fine);
+* every lesson records where it came from (`_(group/proj!12)_`), and every change is appended to
+  `<project>.log.jsonl` next to the file;
+* agent comments are never treated as human feedback, and `learning.trusted_authors` can restrict
+  learning to named people.
+
+**Edit the files freely:** the agent only changes the bullets it adds, updates or removes. Anything else
+you write is kept. A `_global.md` in a role's folder is read for every project and never changed by the
+agent. Delete a line to drop a lesson, or set `learning.enabled: false` to turn it all off.
+
 ## Taking over from the agents (`agent::human_override`)
 
 When the agents aren't getting anywhere, put the **`agent::human_override`** label on the merge request

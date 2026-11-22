@@ -217,6 +217,19 @@ class TaskingSection(BaseModel):
     max_issue_notes: int = 50
 
 
+class LearningSection(BaseModel):
+    """Reflection and continuous learning: a learning.md per project and role (see learning.py)."""
+    enabled: bool = True
+    dir: Path | None = None              # default: <agent.state_dir>/learning (mount it to read/edit the files)
+    max_lessons: int = 30                # per project and role
+    max_lesson_chars: int = 300
+    max_prompt_chars: int = 6000         # lessons added to a prompt
+    from_pipeline_failures: bool = True  # developer: also learn from the pipeline errors a round fixed
+    trusted_authors: list[str] = Field(default_factory=list)  # if set, only learn from these users' comments
+    max_reflections_per_poll: int = 3    # reviewer: merge requests reflected on per poll
+    model: str | None = None             # model for reflection calls (default: llm.model)
+
+
 class GroupingSection(BaseModel):
     """Put closely related issues on one branch/merge request (developer role).
 
@@ -356,6 +369,7 @@ class Config(BaseModel):
     review: ReviewSection = Field(default_factory=ReviewSection)
     followup: FollowUpSection = Field(default_factory=FollowUpSection)
     grouping: GroupingSection = Field(default_factory=GroupingSection)
+    learning: LearningSection = Field(default_factory=LearningSection)
     logging: LoggingSection = Field(default_factory=LoggingSection)
 
     @model_validator(mode="after")

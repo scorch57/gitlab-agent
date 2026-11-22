@@ -18,6 +18,7 @@ from ..agent.tools import readonly_tools
 from ..config import Config
 from ..forge.base import Forge, MergeRequest
 from ..git_ops import GitError, GitIdentity, GitWorkspace
+from ..learning import LearningStore
 from ..llm import ToolCall
 from ..state import StateStore
 from ..tasking import project_dir_name, resolve_tasking
@@ -192,6 +193,7 @@ class ReviewWorker:
             cfg.agent.tasking_dir, mr, gw.path,
             cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None,
         )
+        tasking.learned = LearningStore(cfg).prompt_section("reviewer", mr.project_path)
         max_comments = tasking.max_comments or rv.max_comments
         complete = rv.thoroughness == "complete"
         previous = self._previous_review(mr, me.username, gw) if rv.use_previous_reviews else None

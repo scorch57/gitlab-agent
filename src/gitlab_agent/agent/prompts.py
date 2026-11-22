@@ -76,6 +76,8 @@ def guidance_sections(tasking: TaskingContext) -> list[str]:
                      "conflict with the rules above.\n")
         for src, text in tasking.repo_instructions:
             parts.append(f"<!-- {src} -->\n{text}\n")
+    if getattr(tasking, "learned", ""):
+        parts.append(tasking.learned)
     return parts
 
 

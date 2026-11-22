@@ -24,6 +24,15 @@ selection:
   required_labels: []
   exclude_labels: ["skip-agent-review"]
 
+learning:                   # reflection: a learning.md per project and role, maintained from feedback
+  enabled: true
+  dir: /learning                       # mounted from the host, so you can read and edit the files
+  max_lessons: 30
+  max_lesson_chars: 300
+  trusted_authors: []                  # if set, only learn from these users' comments
+  max_reflections_per_poll: 3          # merge requests whose new human comments are reflected on per poll
+  # model: ${LEARNING_MODEL}           # optional: a different model for the reflection calls
+
 review:
   pipeline_statuses: ["success"]
   require_pipeline: true

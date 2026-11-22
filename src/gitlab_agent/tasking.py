@@ -87,6 +87,7 @@ class TaskingContext:
     env: dict[str, str] = field(default_factory=dict)
     setup: list[str] = field(default_factory=list)
     verify: list[str] = field(default_factory=list)
+    learned: str = ""   # lessons from learning.md (see learning.py), added after the other guidance
 
     @property
     def scripts(self) -> list[ScriptSpec]:

@@ -15,8 +15,12 @@ from __future__ import annotations
 
 import logging
 
+import re
+from typing import Any
+
 from ..config import Config
 from ..forge.base import Forge, MergeRequest
+from ..learning import LearningStore, Reflector, is_agent_note, trusted
 from ..state import StateStore
 from .prompts import MARKER_RX
 
@@ -24,10 +28,11 @@ log = logging.getLogger(__name__)
 
 
 class ReviewSource:
-    def __init__(self, config: Config, forge: Forge, state: StateStore):
+    def __init__(self, config: Config, forge: Forge, state: StateStore, llm: Any = None):
         self.cfg = config
         self.forge = forge
         self.state = state
+        self.llm = llm
 
     def recover(self) -> None:
         """Nothing to release: reviews don't claim anything, and unfinished ones simply run again."""
@@ -53,6 +58,56 @@ class ReviewSource:
             return "head commit already reviewed"
         return None
 
+    # ------------------------------------------------------------------ reflection
+    def reflect_on_human_comments(self, summaries: list[MergeRequest], me: Any) -> int:
+        """Learning step: on merge requests this reviewer has reviewed, compare new human comments with its own
+        findings and add what it missed to its review checklist (learning.md). Returns how many were reflected on.
+
+        Cheap when nothing changed: a merge request's discussions are only loaded when its `updated_at` moved.
+        """
+        L = self.cfg.learning
+        llm = getattr(self, "llm", None)
+        if not (L.enabled and llm is not None):
+            return 0
+        store = LearningStore(self.cfg)
+        done = 0
+        for mr in summaries:
+            if done >= L.max_reflections_per_poll:
+                break
+            if mr.author_id == me.id or self.cfg.labels.human_override in mr.labels:
+                continue
+            key = f"reviewer:{mr.ref}"
+            seen = store.seen(key) or {}
+            if seen.get("updated_at") == mr.updated_at:
+                continue
+            discussions = self.forge.list_mr_discussions(mr)
+            notes = [n for d in discussions for n in d.notes]
+            if not any(n.author_username == me.username and MARKER_RX.search(n.body) for n in notes):
+                continue                       # not reviewed yet: nothing to compare with
+            upto = int(seen.get("upto") or 0)
+            own, human = [], []
+            for d in discussions:
+                first = d.notes[0] if d.notes else None
+                if not first or first.system:
+                    continue
+                if first.author_username == me.username:
+                    body = re.sub(r"\s*<sub>.*?</sub>\s*$", "", first.body, flags=re.S).strip()
+                    pos = first.position or {}
+                    where = f"`{pos.get('new_path')}:{pos.get('new_line')}` " if pos.get("new_path") else ""
+                    own.append(f"- {where}{body[:1500]}")
+                elif (first.id > upto and not is_agent_note(first.body) and trusted(first.author_username, self.cfg)):
+                    pos = first.position or {}
+                    where = f" on `{pos.get('new_path')}:{pos.get('new_line')}`" if pos.get("new_path") else ""
+                    human.append(f"@{first.author_username}{where}: {first.body.strip()}")
+            store.set_seen(key, {"updated_at": mr.updated_at, "upto": max([upto] + [n.id for n in notes])})
+            if not human:
+                continue
+            context = (f"Merge request {mr.ref}: {mr.title}\n\nThe automated reviewer's own findings on it:\n"
+                       + ("\n".join(own) or "(none: it found nothing to raise)"))
+            Reflector(self.cfg, llm, store).reflect("reviewer", mr.project_path, human, context, source=mr.ref)
+            done += 1
+        return done
+
     def _pipeline_skip(self, mr: MergeRequest) -> str | None:
         rv = self.cfg.review
         p = mr.head_pipeline
@@ -67,7 +122,12 @@ class ReviewSource:
     def find_work(self, active: set[str], limit: int) -> list[MergeRequest]:
         me = self.forge.whoami()
         ready: list[MergeRequest] = []
-        for summary in self.forge.list_open_merge_requests():
+        summaries = self.forge.list_open_merge_requests()
+        try:
+            self.reflect_on_human_comments(summaries, me)
+        except Exception:
+            log.warning("Learning from human comments failed", exc_info=True)
+        for summary in summaries:
             why = self._cheap_skip(summary, active, me.id)
             if why:
                 log.debug("Skipping %s: %s", summary.ref, why)
