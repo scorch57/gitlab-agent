@@ -179,6 +179,14 @@ class RunnerSection(BaseModel):
     # e.g. "added `src/token.rs`" when it was never written. The model is told and can correct; after two
     # refusals the finish is accepted anyway.
     check_claims: bool = True
+    # Tests that already exist on the target branch must not be changed, weakened or deleted (tests added on
+    # the agent's own branch may be). Checked when the agent finishes, and before any commit is pushed.
+    protect_existing_tests: bool = True
+    # Files treated as test files, for languages whose test functions aren't parsed (Rust, Python and Go are):
+    # in these, existing lines may not be removed or changed. Matched against the path and the file name.
+    test_file_patterns: list[str] = Field(default_factory=lambda: [
+        "tests/*", "test/*", "spec/*", "*/tests/*", "*/test/*", "*/__tests__/*", "*_test.*", "test_*.*",
+        "*.test.*", "*.spec.*", "*Test.java", "*Tests.java", "*Test.kt", "*Tests.cs"])
     allow_shell: bool = True
     # Regexes; a run_command matching any of these is refused. The orchestrator owns all pushes.
     denied_command_patterns: list[str] = Field(

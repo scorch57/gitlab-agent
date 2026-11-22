@@ -35,6 +35,7 @@ from ..llm import ToolCall
 from ..state import StateStore
 from ..tasking import project_dir_name, resolve_tasking
 from ..agent.claims import check_evidence, missing_mentions
+from ..agent.test_guard import PROTECTED_TESTS_REFUSAL, TESTS_RULE
 from ..grouping import linked_issue_refs
 from .errors import ErrorTracker, split_errors
 from .prompts import FOLLOWUP_INSTRUCTIONS, ONE_ERROR_INSTRUCTIONS, build_followup_task
@@ -343,8 +344,19 @@ class FollowUpWorker:
         script = [j for j in jobs if j.status == "failed" and not j.allow_failure and (j.failure_reason or "") not in env]
         return self._job_logs(project, script)
 
+    def _tests_problem(self, gw: GitWorkspace, base: str | None, target: str) -> str | None:
+        """The refusal message if pre-existing tests were changed (runner.protect_existing_tests), else None."""
+        if not base or not self.cfg.runner.protect_existing_tests:
+            return None
+        found = gw.protected_test_changes(base, self.cfg.runner.test_file_patterns)
+        if not found:
+            return None
+        return PROTECTED_TESTS_REFUSAL.format(target=target, base=base[:12],
+                                              items="\n".join(f"- {v.describe()}" for v in found[:20]))
+
     def _out_of_budget(self, fu: FollowUp, gw: GitWorkspace, push_url: str, loop: Any, tools: dict[str, Tool],
-                       tasking: Any, ctx: Any, baseline_passing: int | None, dry_run: bool) -> FollowUpOutcome:
+                       tasking: Any, ctx: Any, baseline_passing: int | None, dry_run: bool,
+                       tests_base: str | None = None) -> FollowUpOutcome:
         """The round ran out of budget or got stuck: keep what was learned, and any measurable progress."""
         mr = fu.mr
         handoff = self.runner.handoff_note(loop, model=tasking.model, tools=tools,
@@ -359,6 +371,9 @@ class FollowUpWorker:
             passing = sum(ctx.run(c).exit_code == 0 for c in tasking.verify)
             improved = passing > baseline_passing
             log.info("%s: out of budget; checks passing %d -> %d", fu.ref, baseline_passing, passing)
+        if improved and self._tests_problem(gw, tests_base, mr.target_branch):
+            log.info("%s: not pushing partial progress: it changes tests that exist on %s", fu.ref, mr.target_branch)
+            improved = False
         if improved and not dry_run:
             gw.revert_paths(self.cfg.runner.forbidden_paths)
             gw.commit_all(f"WIP: partial progress on !{mr.iid} (agent ran out of budget)")
@@ -404,7 +419,7 @@ class FollowUpWorker:
                                detail=f"fixed {len(tracker.fixed)} of {len(tracker.errors)} errors: {why}")
 
     def _error_tools(self, gw: GitWorkspace, tracker: ErrorTracker, verify: list[str],
-                     transcript_ref: list[Any]) -> list[Tool]:
+                     transcript_ref: list[Any], tests_check: Any = None) -> list[Tool]:
         cfg = self.cfg
 
         def dirty_files() -> list[str]:
@@ -437,6 +452,9 @@ class FollowUpWorker:
                     return ("Not committed: the current error is gone, but your change seems to have introduced new "
                             f"error(s) in the file(s) you edited:\n\n{shown}\n\nFix these as part of this fix, "
                             "then call `commit_fix` again.")
+            problem = tests_check() if tests_check else None
+            if problem:
+                return problem.replace("Not finished:", "Not committed:", 1)
             reverted = gw.revert_paths(cfg.runner.forbidden_paths)
             message = (commit_message or "").strip() or f"fix: {cur.item.headline[:60]}"
             sha = gw.commit_all(message)
@@ -534,6 +552,15 @@ class FollowUpWorker:
         gw.adopt_branch(mr.source_branch)
         if gw.base_sha != mr.sha:
             raise RetryLater(f"branch moved to {gw.base_sha[:8] if gw.base_sha else '?'} since {mr.sha[:8]}")
+        tests_base = None
+        if cfg.runner.protect_existing_tests:
+            tests_base = gw.merge_base_with(self.forge.get_repo(mr.project_id).clone_url, mr.target_branch)
+            if not tests_base:
+                log.warning("%s: couldn't find where the branch forked from %s; existing tests aren't guarded this round",
+                            fu.ref, mr.target_branch)
+
+        def tests_check() -> str | None:
+            return self._tests_problem(gw, tests_base, mr.target_branch)
 
         linked = self._linked_issues(mr)
         issue = linked[0] if linked else None
@@ -555,7 +582,7 @@ class FollowUpWorker:
         if F.one_error_at_a_time and fu.pipeline and failed_jobs:
             tracker = ErrorTracker.from_logs([text for _, text in failed_jobs], F.max_fixes_per_round)
             if tracker:
-                base += self._error_tools(gw, tracker, tasking.verify, transcript_ref)
+                base += self._error_tools(gw, tracker, tasking.verify, transcript_ref, tests_check)
                 log.info("%s: split the failed pipeline into %d error(s)", fu.ref, len(tracker.errors))
         # Baseline for "did this round make progress?" if it runs out of budget.
         baseline_passing = None
@@ -568,7 +595,8 @@ class FollowUpWorker:
         system = build_system_prompt(agent_name=cfg.agent.name, issue=prompt_issue, branch=mr.source_branch,
                                      target_branch=mr.target_branch,
                                      request_kind="follow-up commit on the existing merge request", tasking=tasking)
-        system += "\n" + FOLLOWUP_INSTRUCTIONS.format(mr_ref=mr.ref, branch=mr.source_branch)
+        system += "\n" + FOLLOWUP_INSTRUCTIONS.format(mr_ref=mr.ref, branch=mr.source_branch,
+                                                      tests_rule=TESTS_RULE.format(target=mr.target_branch))
         if tracker:
             system += "\n" + ONE_ERROR_INSTRUCTIONS
         branch_changes = (gw.changes_against(repo.clone_url, mr.target_branch)
@@ -620,7 +648,17 @@ class FollowUpWorker:
             transcript.write("claims_unverified", {"problems": problems})
             return None
 
+        guard_left = [2]
+
         def on_finish(call: ToolCall) -> Control:
+            problem = tests_check()       # hard rule: refused twice, then the round fails without pushing
+            if problem:
+                transcript.write("steer", {"kind": "protected_tests", "problem": problem[:2000]})
+                if guard_left[0] > 0:
+                    guard_left[0] -= 1
+                    return Control(problem, False)
+                result.update(kind="error", detail=problem)
+                return Control("Not accepted, and no attempts remain.", True)
             refused = check_claims(call.arguments)
             if refused:
                 return refused
@@ -702,7 +740,8 @@ class FollowUpWorker:
                                        f"I ran out of budget ({loop.detail or loop.status}) before finishing.",
                                        dry_run, handoff=handoff)
         if loop.status in (EXHAUSTED, STUCK):
-            return self._out_of_budget(fu, gw, repo.clone_url, loop, tools, tasking, ctx, baseline_passing, dry_run)
+            return self._out_of_budget(fu, gw, repo.clone_url, loop, tools, tasking, ctx, baseline_passing, dry_run,
+                                       tests_base=tests_base)
         if tracker and tracker.fixed and (loop.status != DONE or result.get("kind") not in ("finish", "give_up")):
             return self._partial_fixes(fu, gw, repo.clone_url, tracker, loop,
                                        f"The round stopped early ({result.get('detail') or loop.detail or loop.status}).",

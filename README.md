@@ -457,6 +457,20 @@ The model never gets a direct path to change a remote:
   `pre-push` hook adds a second line of defence.
 * **Protected paths.** `runner.forbidden_paths` changes are reverted and flagged in the MR, so
   the agent can't, for example, edit CI to exfiltrate CI secrets.
+* **Existing tests are off limits** (`runner.protect_existing_tests`). Tests the agent added on its
+  own branch are its work, and it may change them, for example to address review findings. Tests that
+  already exist on the target branch may not be changed, weakened, skipped or deleted; if one fails, the
+  code is what needs fixing. The developer is told this, and it's checked against the branch's fork point
+  with the target branch before anything is committed or pushed. That covers `finish`, the implicit
+  finish, `commit_fix`, and the out-of-budget partial push.
+  * Test functions are compared one by one, ignoring formatting: Rust `#[test]` functions (including
+    `mod tests` inside source files), Python `test_*` and Go `TestXxx`. Removing a test, or its `#[test]`
+    attribute, counts as a change.
+  * In other languages' test files (`runner.test_file_patterns`), existing lines may not change, but new
+    tests may be added.
+  * A violation is refused twice with a list of what changed. After that the run fails without pushing
+    anything (issue: `agent::failed`). If a pre-existing test really is wrong, the agent has to say so
+    and leave it to a human.
 * **Prompt-injection hygiene.** Issue text, comments and repo files are framed as untrusted
   data. Operator instructions outrank repository guidance, and repository scripts are never
   auto-registered as tools.

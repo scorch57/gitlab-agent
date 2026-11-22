@@ -26,6 +26,7 @@ import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -226,6 +227,31 @@ class GitWorkspace:
         except GitError:
             return None
         return [tuple(l.split("\t", 1)) for l in out.splitlines() if "\t" in l]  # type: ignore[misc]
+
+    def merge_base_with(self, url: str, target_branch: str) -> str | None:
+        """The commit this branch forked from `target_branch` (fetched from `url`), or None if unknown."""
+        try:
+            self.git("fetch", "--no-tags", url, f"+refs/heads/{target_branch}:refs/agent/target", authenticated=True)
+            return self.git("merge-base", "refs/agent/target", "HEAD")
+        except GitError:
+            return None
+
+    def changes_since(self, base: str) -> list[tuple[str, str]]:
+        """(status, path) of files that differ from `base` in the working tree, including new untracked files."""
+        out = self.git("diff", "--name-status", "--no-renames", base)
+        changes = [tuple(l.split("\t", 1)) for l in out.splitlines() if "\t" in l]
+        changes += [("A", l) for l in self.git("ls-files", "--others", "--exclude-standard").splitlines() if l]
+        return changes  # type: ignore[return-value]
+
+    def read_at(self, ref: str, path: str) -> str | None:
+        try:
+            return self.git("show", f"{ref}:{path}")
+        except GitError:
+            return None
+
+    def protected_test_changes(self, base: str, patterns: list[str]) -> list[Any]:
+        from .agent.test_guard import protected_test_changes
+        return protected_test_changes(self.path, self.changes_since(base), lambda p: self.read_at(base, p), patterns)
 
     def diff_stat(self) -> str:
         return self.git("diff", "--stat", self.base_sha or "HEAD") if self.base_sha else ""

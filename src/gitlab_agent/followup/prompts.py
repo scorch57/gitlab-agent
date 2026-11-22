@@ -37,6 +37,7 @@ against the files.
 reviewer can check it and resolve the thread itself.
 3. Keep changes focused on the failures and feedback. Don't rework unrelated code.
 4. Only name files in your summary and replies that really exist on the branch after your changes.
+5. {tests_rule}
 
 Call `finish` when done with a summary, a commit message (if you changed files), the pipeline assessment, \
 and one entry in `thread_responses` for **every** thread listed, using its `discussion_id`. Answer \

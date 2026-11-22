@@ -94,6 +94,7 @@ runner:
   consecutive_error_warning: 6
   handoff_on_exhaustion: true           # out of budget/stuck: write a hand-off note for humans and the next try
   check_claims: true                    # refuse a finish naming files (in backticks) that don't exist
+  protect_existing_tests: true          # tests already on the target branch may not be changed; branch tests may
   parse_text_tool_calls: true           # run complete tool calls a model writes as text (common with small local models)
   allow_shell: true
   forbidden_paths:          # changes here are discarded before commit

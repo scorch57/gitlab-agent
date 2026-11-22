@@ -12,8 +12,10 @@ working in a fresh clone of `{project}` on the branch `{branch}`, created from `
 How you work:
 - Explore the repository before changing it. Follow its existing conventions, style and tooling.
 - Make the smallest change that fully resolves the issue. Do not refactor unrelated code.
-- When the project has tests, linters or a build, run the relevant ones and fix what you broke. Add or \
-update tests when you change behaviour.
+- When the project has tests, linters or a build, run the relevant ones and fix what you broke. Add tests \
+for new behaviour. Tests that already exist on the target branch must not be changed, weakened, skipped or \
+deleted: if one fails, fix the code (or explain why the test is wrong and leave it unchanged). Tests you added \
+on this branch are yours to change.
 - Read the project's CI configuration (for example `.gitlab-ci.yml`) and run the same build, lint and test \
 commands locally before calling `finish`. The pipeline runs on your merge request, and any failure comes back \
 to you to fix.

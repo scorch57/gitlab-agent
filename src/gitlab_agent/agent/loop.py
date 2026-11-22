@@ -423,6 +423,7 @@ class AgentRunner:
         has_changes: Callable[[], bool] | None = None,
         previous_handoff: str | None = None,
         branch_context: str | None = None,
+        finish_check: Callable[[], str | None] | None = None,
     ) -> AgentResult:
         transcript = Transcript(transcript_path)
         base = builtin_tools(self.cfg.allow_shell, self.cfg.denied_command_patterns)
@@ -455,8 +456,18 @@ class AgentRunner:
             return Control("Acknowledged.", True)
 
         claims_left = [2 if self.cfg.check_claims else 0]
+        guard_left = [2]
 
         def on_finish(call: ToolCall) -> Control:
+            if finish_check:          # hard rules (e.g. existing tests unchanged): refused twice, then the run fails
+                problem = finish_check()
+                if problem:
+                    transcript.write("steer", {"kind": "finish_check", "problem": problem[:2000]})
+                    if guard_left[0] > 0:
+                        guard_left[0] -= 1
+                        return Control(problem, False)
+                    result.status, result.detail = ERROR, problem
+                    return Control("Not accepted, and no attempts remain.", True)
             if claims_left[0] > 0:
                 missing = missing_mentions(str(call.arguments.get("summary", "")), ctx.workspace)
                 if missing:
@@ -508,6 +519,8 @@ class AgentRunner:
                 result.status, result.detail = ERROR, TOOL_CALLING_PROBLEM
             elif not changed:
                 result.status = GAVE_UP
+            elif finish_check and (problem := finish_check()):
+                result.status, result.detail = ERROR, problem
             else:
                 # The model stopped without calling `finish`: its changes still have to pass verification.
                 ok, report = self.run_verify(ctx, tasking.verify) if tasking.verify else (True, "")

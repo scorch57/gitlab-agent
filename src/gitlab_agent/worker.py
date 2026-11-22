@@ -14,6 +14,7 @@ from .agent.tools.base import ToolContext, scrubbed_env
 from .config import Config
 from .forge.base import ChangeRequestSpec, Forge, Issue
 from .git_ops import GitIdentity, GitWorkspace, branch_name_for
+from .agent.test_guard import PROTECTED_TESTS_REFUSAL
 from .grouping import LINKED_ISSUE_RX, Home, IssueGrouper
 from .state import StateStore
 from .tasking import project_dir_name, resolve_tasking
@@ -160,6 +161,19 @@ class IssueWorker:
                     raise RuntimeError(f"Setup command failed: {cmd}\n{res.render()[-2000:]}")
         return tasking
 
+    def _tests_check(self, gw: GitWorkspace, base: str | None, target: str) -> Any:
+        """Finish-time check that tests existing on `target` are untouched (runner.protect_existing_tests)."""
+        if not base or not self.cfg.runner.protect_existing_tests:
+            return None
+
+        def check() -> str | None:
+            found = gw.protected_test_changes(base, self.cfg.runner.test_file_patterns)
+            if not found:
+                return None
+            return PROTECTED_TESTS_REFUSAL.format(target=target, base=base[:12],
+                                                  items="\n".join(f"- {v.describe()}" for v in found[:20]))
+        return check
+
     def _taken_over(self, issue: Issue, mr: Any = None) -> bool:
         """Has a human set the override label on the issue (or the MR being extended) since the run started?"""
         label = self.cfg.labels.human_override
@@ -250,6 +264,7 @@ class IssueWorker:
             transcript_path=self.state.transcript_path(issue),
             has_changes=lambda: bool(gw.changed_files()),
             previous_handoff=self.state.load_handoff(issue.ref),
+            finish_check=self._tests_check(gw, gw.base_sha, target),
         )
         if self._taken_over(issue):
             log.info("%s: a human took over during the run; not pushing anything", issue.ref)
@@ -329,6 +344,9 @@ class IssueWorker:
             has_changes=lambda: bool(gw.changed_files()),
             previous_handoff=self.state.load_handoff(issue.ref),
             branch_context=context,
+            finish_check=self._tests_check(
+                gw, gw.merge_base_with(self.forge.get_repo(mr.project_id).clone_url, mr.target_branch)
+                if cfg.runner.protect_existing_tests else None, mr.target_branch),
         )
         if self._taken_over(issue, mr):
             log.info("%s: a human took over during the run; not pushing to %s", issue.ref, mr.ref)
