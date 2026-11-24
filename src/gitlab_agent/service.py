@@ -1,5 +1,8 @@
 """The polling loop: every ``poll.interval_seconds`` ask the role's work source for ready items
-and hand them to the role's handler, up to ``poll.max_concurrent_tasks`` at a time."""
+and hand them to the role's handler, up to ``poll.max_concurrent_tasks`` at a time.
+
+With ``poll.repoll_on_completion`` a task that finishes successfully triggers another check right away
+(at most every ``poll.repoll_min_gap_seconds``), so queued work doesn't wait for the next interval."""
 
 from __future__ import annotations
 
@@ -14,6 +17,9 @@ from .config import Config
 from .state import StateStore
 
 log = logging.getLogger(__name__)
+
+# Outcomes after which the loop doesn't check again early: the same failure would likely repeat at once.
+NO_REPOLL_STATUSES = {"failed", "retry", "error", "stopped"}
 
 
 class WorkSource(Protocol):
@@ -35,6 +41,18 @@ class AgentService:
         self._active: dict[str, Future[Any]] = {}
         self._cycles = 0
         self._last_error: str | None = None
+        self._wake = threading.Event()        # set whenever a task finishes
+        self._repoll = False                  # a task finished successfully since the last poll
+
+    def _on_done(self, fut: Future[Any]) -> None:
+        try:
+            status = getattr(fut.result(), "status", None)
+            ok = status not in NO_REPOLL_STATUSES
+        except BaseException:                 # crashed or cancelled
+            ok = False
+        if ok:
+            self._repoll = True
+        self._wake.set()
 
     def _reap(self) -> None:
         for ref, fut in list(self._active.items()):
@@ -64,6 +82,7 @@ class AgentService:
         for item in items[:capacity]:
             fut = self._executor.submit(self.handler, item)
             self._active[item.ref] = fut
+            fut.add_done_callback(self._on_done)
             submitted.append(fut)
         log.info("Poll #%d: %d started, %d running", self._cycles, len(submitted), len(self._active))
         self._heartbeat()
@@ -80,16 +99,29 @@ class AgentService:
         self.source.recover()
         log.info("Agent loop started: role %s, polling every %ss, up to %d concurrent task(s)",
                  self.cfg.agent.role, self.cfg.poll.interval_seconds, self.cfg.poll.max_concurrent_tasks)
+        P = self.cfg.poll
         while not self.stop_event.is_set():
+            self._repoll = False
             started = time.monotonic()
             self.poll_once()
-            remaining = self.cfg.poll.interval_seconds - (time.monotonic() - started)
-            # Keep the heartbeat fresh while waiting so health checks reflect a live loop.
-            while remaining > 0 and not self.stop_event.is_set():
-                step = min(remaining, 5)
-                self.stop_event.wait(step)
-                remaining -= step
+            deadline = started + P.interval_seconds
+            # Wait for the next interval, keeping the heartbeat fresh so health checks see a live loop; check
+            # early when a task has finished successfully and there's room for another.
+            while not self.stop_event.is_set():
+                now = time.monotonic()
+                if now >= deadline:
+                    break
                 self._reap()
+                early = (P.repoll_on_completion and self._repoll
+                         and len(self._active) < P.max_concurrent_tasks)
+                if early and now - started >= P.repoll_min_gap_seconds:
+                    log.info("A task finished; checking for more work now")
+                    break
+                timeout = min(5.0, deadline - now)
+                if early:
+                    timeout = min(timeout, max(0.05, started + P.repoll_min_gap_seconds - now))
+                self._wake.wait(timeout)
+                self._wake.clear()
                 self._heartbeat()
         self.shutdown()
 

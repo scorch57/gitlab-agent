@@ -20,6 +20,8 @@ gitlab:
 poll:
   interval_seconds: ${POLL_INTERVAL_SECONDS:-300}
   max_concurrent_tasks: 1
+  repoll_on_completion: true           # check again as soon as a task finishes (not after failures)
+  repoll_min_gap_seconds: 10           # but never more often than this
   shutdown_grace_seconds: 600
 
 selection:

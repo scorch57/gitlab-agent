@@ -18,6 +18,8 @@ gitlab:
 poll:
   interval_seconds: ${REVIEW_POLL_INTERVAL_SECONDS:-120}
   max_concurrent_tasks: 2
+  repoll_on_completion: true           # check again as soon as a task finishes (not after failures)
+  repoll_min_gap_seconds: 10           # but never more often than this
 
 selection:
   projects: []              # empty = every open MR the reviewer can see; list projects to narrow it

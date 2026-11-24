@@ -90,6 +90,11 @@ class GitLabSection(BaseModel):
 class PollSection(BaseModel):
     interval_seconds: int = Field(default=300, ge=5)
     max_concurrent_tasks: int = Field(default=1, ge=1)
+    # When a task finishes successfully, check for more work right away instead of waiting for the next
+    # interval (back to the normal interval once nothing is ready). Not after a task that failed, crashed or
+    # will be retried, so an outage doesn't burn through the queue.
+    repoll_on_completion: bool = True
+    repoll_min_gap_seconds: int = Field(default=10, ge=1)   # never check more often than this
     shutdown_grace_seconds: int = 600
 
 

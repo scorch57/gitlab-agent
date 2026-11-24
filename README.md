@@ -464,6 +464,8 @@ instances, because `scope=all` includes every public and internal project the us
 |---|---|---|
 | `poll.interval_seconds` | 300 | How often to check for work (per deployment) |
 | `poll.max_concurrent_tasks` | 1 | Issues worked in parallel |
+| `poll.repoll_on_completion` | true | When a task finishes successfully, check for more work right away instead of waiting for the next interval. Queued issues, follow-ups and reviews run back to back, and the normal interval resumes once nothing is ready. Not after a task that failed, crashed or will be retried, so an outage can't burn through the queue |
+| `poll.repoll_min_gap_seconds` | 10 | Minimum time between two checks |
 | `selection.projects` / `required_labels` / `exclude_labels` | – | Which assigned issues are eligible |
 | `submission.mode` | `merge_request` | `merge_request` or `pull_request` (fork) |
 | `submission.branch_prefix` | `agent/` | The only namespace the agent may push to |
