@@ -222,6 +222,22 @@ class TaskingSection(BaseModel):
     max_issue_notes: int = 50
 
 
+class RetryPolicy(BaseModel):
+    retries: int = Field(default=1, ge=0)            # automatic retries for this kind of failure
+    wait_minutes: list[int] = Field(default_factory=lambda: [30])   # wait before retry 1, 2, … (last repeats)
+
+
+class AutoRetrySection(BaseModel):
+    """Developer: retry `agent::failed` issues by itself when the failure looks recoverable (see failures.py)."""
+    enabled: bool = True
+    temporary: RetryPolicy = Field(default_factory=lambda: RetryPolicy(retries=3, wait_minutes=[10, 30, 120]))
+    budget: RetryPolicy = Field(default_factory=lambda: RetryPolicy(retries=1, wait_minutes=[30]))
+    checks: RetryPolicy = Field(default_factory=lambda: RetryPolicy(retries=1, wait_minutes=[30]))
+    # Before retrying a temporary failure, check the model gateway answers; while it doesn't, keep waiting
+    # without using up a retry.
+    check_services_first: bool = True
+
+
 class LearningSection(BaseModel):
     """Reflection and continuous learning: a learning.md per project and role (see learning.py)."""
     enabled: bool = True
@@ -375,6 +391,7 @@ class Config(BaseModel):
     followup: FollowUpSection = Field(default_factory=FollowUpSection)
     grouping: GroupingSection = Field(default_factory=GroupingSection)
     learning: LearningSection = Field(default_factory=LearningSection)
+    auto_retry: AutoRetrySection = Field(default_factory=AutoRetrySection)
     logging: LoggingSection = Field(default_factory=LoggingSection)
 
     @model_validator(mode="after")

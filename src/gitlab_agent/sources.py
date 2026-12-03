@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 from .config import Config
@@ -13,10 +14,55 @@ log = logging.getLogger(__name__)
 
 
 class IssueSource:
-    def __init__(self, config: Config, forge: Forge, state: StateStore):
+    def __init__(self, config: Config, forge: Forge, state: StateStore, llm: Any = None):
         self.cfg = config
         self.forge = forge
         self.state = state
+        self.llm = llm                      # used to check the model gateway before retrying temporary failures
+
+    def auto_retry(self, issues: list[Issue]) -> list[Issue]:
+        """Take `agent::failed` off issues whose failure looked recoverable, once their wait is over.
+
+        Uses the kind recorded when the issue failed (failures.json). Temporary failures are only retried once the
+        model gateway answers again; until then they keep waiting without using up a retry. Returns the issues
+        released for another attempt (their labels are updated in place, so they're picked up this poll).
+        """
+        from .failures import KIND_TEXT, FailureLog, plan
+
+        R, L = self.cfg.auto_retry, self.cfg.labels
+        if not R.enabled:
+            return []
+        failures = FailureLog(self.cfg.agent.state_dir)
+        released: list[Issue] = []
+        gateway_up: bool | None = None
+        for issue in issues:
+            if L.failed not in issue.labels or L.human_override in issue.labels:
+                continue
+            rec = failures.get(issue.ref)
+            if rec is None or rec.pending_retry:
+                continue                                   # no recorded reason (older failure), or already released
+            used = rec.used.get(rec.kind, 0)
+            will_retry, wait = plan(R, rec.kind, used)
+            if not will_retry or time.time() < rec.at + wait * 60:
+                continue
+            if rec.kind == "temporary" and R.check_services_first and self.llm is not None:
+                if gateway_up is None:
+                    gateway_up = self.llm.reachable()
+                if not gateway_up:
+                    log.info("Not retrying %s yet: the model gateway still isn't answering", issue.ref)
+                    continue
+            policy = getattr(R, rec.kind)
+            rec.used[rec.kind] = used + 1
+            rec.pending_retry = True
+            failures.put(issue.ref, rec)
+            self.forge.update_labels(issue, add=[], remove=[L.failed])
+            issue.labels = [l for l in issue.labels if l != L.failed]
+            self.forge.comment(issue, (
+                f"🔁 Retrying automatically (attempt {used + 1} of {policy.retries}): the last failure looked "
+                f"recoverable ({KIND_TEXT[rec.kind]}: {rec.reason or 'see above'})."))
+            log.info("Auto-retrying %s (%s, attempt %d of %d)", issue.ref, rec.kind, used + 1, policy.retries)
+            released.append(issue)
+        return released
 
     def is_eligible(self, issue: Issue, active: set[str]) -> tuple[bool, str]:
         L, sel = self.cfg.labels, self.cfg.selection
@@ -36,7 +82,12 @@ class IssueSource:
 
     def find_work(self, active: set[str], limit: int) -> list[Issue]:
         ready = []
-        for issue in self.forge.list_assigned_issues():
+        issues = self.forge.list_assigned_issues()
+        try:
+            self.auto_retry(issues)
+        except Exception:
+            log.exception("Automatic retry check failed")
+        for issue in issues:
             ok, why = self.is_eligible(issue, active)
             if not ok:
                 log.debug("Skipping %s: %s", issue.ref, why)
@@ -73,7 +124,7 @@ class DeveloperSource:
         self.cfg = config
         self.forge = forge
         self.llm = llm
-        self.issues = IssueSource(config, forge, state)
+        self.issues = IssueSource(config, forge, state, llm)
         self.followups = FollowUpSource(config, forge, state, queued_for=self.queued_for)
         self._grouping_cache: dict[tuple[str, str, str], bool] = {}
 

@@ -77,6 +77,34 @@ Labels are the source of truth for task state. The only local state is a small c
 in the data volume: if the container is killed mid-task, it uses that file on the next start
 to release its own claims and retry them.
 
+## Automatic retries (`auto_retry`)
+
+When the developer marks an issue `agent::failed`, it records **why**: a hidden marker in the failure
+comment, and an entry in its state (`failures.json`). The comment says what happens next. Failures that
+look recoverable are retried by the developer itself:
+
+| Kind | Examples | Automatic retries (default) |
+|---|---|---|
+| `temporary` | model gateway unreachable, timed out, rate-limited (429) or 5xx; GitLab 5xx; network errors on clone/fetch/push | 3, after about 10, 30 and 120 minutes, and only once the gateway answers again |
+| `budget` | iteration or time limit, stuck in a loop | 1, after 30 minutes, starting from its hand-off notes |
+| `checks` | its own build/lint/tests still failing at the end | 1, after 30 minutes, from its notes |
+| `human` | protected test changed, permission denied or protected branch, setup command failed, model not making real tool calls, request errors (e.g. unknown model), anything it can't classify | never |
+
+When it retries, it removes `agent::failed` itself and comments, for example "🔁 Retrying automatically
+(attempt 2 of 3): the last failure looked recoverable (model gateway: APIConnectionError)". It then
+picks the issue up in the same poll. Once the retries for that kind are used up, the issue stays failed
+for a person, and the failure comment says so.
+
+* For `temporary` failures it first checks that the model gateway answers. While it doesn't, the issue
+  keeps waiting and no retry is used up (`auto_retry.check_services_first`).
+* Removing `agent::failed` by hand works as before, and resets the automatic retry counts.
+* `agent::human_override` wins: an overridden issue is never retried.
+* Failures recorded before this feature have no reason, so they stay failed until you remove the label.
+* Follow-up rounds on merge requests already retry up to `followup.max_attempts` times. A round that
+  fails because the gateway or GitLab is down no longer uses up one of those attempts.
+
+Set the retries for a kind to 0, or `auto_retry.enabled: false`, to leave every failure to a person.
+
 ## Reflection and learning (`learning.md`)
 
 Both roles keep a **`learning.md` per project** and learn from feedback, so the same feedback doesn't have

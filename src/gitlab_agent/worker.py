@@ -16,6 +16,7 @@ from .forge.base import ChangeRequestSpec, Forge, Issue
 from .git_ops import GitIdentity, GitWorkspace, branch_name_for
 from .agent.test_guard import PROTECTED_TESTS_REFUSAL
 from .grouping import LINKED_ISSUE_RX, Home, IssueGrouper
+from .failures import FailureLog, FailureRecord, KIND_TEXT, classify_exception, classify_result, marker, plan
 from .learning import LearningStore
 from .state import StateStore
 from .tasking import project_dir_name, resolve_tasking
@@ -48,6 +49,7 @@ class IssueWorker:
         self.forge = forge
         self.runner = runner
         self.state = state
+        self.failures = FailureLog(config.agent.state_dir)
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -102,6 +104,7 @@ class IssueWorker:
         if not dry_run:
             self._labels(issue, add=[L.in_progress], remove=[L.failed, L.needs_info, L.review], dry_run=False)
             self.state.mark_inflight(issue)
+            self.failures.started(issue.ref)
             if self.cfg.agent.post_status_comments:
                 self._comment(issue, f"🤖 I've picked this up and I'm working on it. Changes will arrive as a "
                                      f"{self.request_kind} for review.", dry_run)
@@ -112,13 +115,16 @@ class IssueWorker:
         except Exception as exc:
             log.exception("Task %s failed", issue.ref)
             detail = self._redact(f"{type(exc).__name__}: {exc}")
+            kind, reason = classify_exception(exc)
             self._labels(issue, add=[L.failed], remove=[L.in_progress], dry_run=dry_run)
             self._comment(issue, f"⚠️ I hit an error and couldn't finish this task.\n\n```\n{detail[:3000]}\n```\n\n"
-                                 f"Remove the `{L.failed}` label to have me retry.\n\n{self._footer(result)}", dry_run)
+                                 f"{self._failure_plan(issue, kind, reason, dry_run)}\n\n{self._footer(result)}", dry_run)
             outcome = Outcome(FAILED, issue.ref, detail=detail)
         finally:
             if not dry_run:
                 self.state.clear_inflight(issue.ref)
+        if outcome.status != FAILED and not dry_run:
+            self.failures.clear(issue.ref)
         if outcome.status == STOPPED and not dry_run:
             self._labels(issue, add=[], remove=[L.in_progress], dry_run=False)
             self._comment(issue, f"🛑 Stopped: `{L.human_override}` was set while I was working (on this issue, or on "
@@ -163,6 +169,28 @@ class IssueWorker:
                     raise RuntimeError(f"Setup command failed: {cmd}\n{res.render()[-2000:]}")
         return tasking
 
+    def _failure_plan(self, issue: Issue, kind: str, reason: str, dry_run: bool) -> str:
+        """Record why it failed and say what happens next (an automatic retry, or nothing until a human acts)."""
+        L = self.cfg.labels
+        prev = self.failures.get(issue.ref)
+        used = dict(prev.used) if prev else {}
+        will_retry, wait = plan(self.cfg.auto_retry, kind, used.get(kind, 0))
+        if not dry_run:
+            self.failures.put(issue.ref, FailureRecord(kind=kind, reason=reason, at=time.time(), used=used))
+        if will_retry:
+            policy = getattr(self.cfg.auto_retry, kind)
+            again = "from these notes" if kind in ("budget", "checks") else "once the services answer again"
+            text = (f"**This looks recoverable** ({KIND_TEXT[kind]}), so I'll try again automatically in about "
+                    f"{wait} minutes, {again} (automatic retry {used.get(kind, 0) + 1} of {policy.retries}). "
+                    f"Remove the `{L.failed}` label to retry sooner, or add `{L.human_override}` to stop me.")
+        elif kind == "human":
+            text = (f"**This needs a person** ({reason or 'not something I can retry by myself'}), so I won't retry it "
+                    f"automatically. Remove the `{L.failed}` label once it's sorted out and I'll try again.")
+        else:
+            text = (f"I've already retried this automatically {used.get(kind, 0)} time(s) ({KIND_TEXT[kind]}), so I'm "
+                    f"leaving it for a person now. Remove the `{L.failed}` label to have me try again.")
+        return text + "\n" + marker(kind, used.get(kind, 0), reason)
+
     def _tests_check(self, gw: GitWorkspace, base: str | None, target: str) -> Any:
         """Finish-time check that tests existing on `target` are untouched (runner.protect_existing_tests)."""
         if not base or not self.cfg.runner.protect_existing_tests:
@@ -204,8 +232,8 @@ class IssueWorker:
             body = f"⚠️ I couldn't finish this task (`{result.status}`).\n\n```\n{result.detail[-3000:]}\n```\n\n"
             if result.handoff:
                 body += f"**Where I got to:**\n\n{result.handoff}\n\n"
-            body += (f"Remove the `{L.failed}` label to have me retry; I'll start from these notes.\n\n"
-                     f"{self._footer(result)}")
+            kind, reason = classify_result(result.status, result.detail)
+            body += f"{self._failure_plan(issue, kind, reason, dry_run)}\n\n{self._footer(result)}"
             self._labels(issue, add=[L.failed], remove=[L.in_progress], dry_run=dry_run)
             self._comment(issue, body, dry_run)
             return Outcome(FAILED, issue.ref, detail=result.detail, agent=result)

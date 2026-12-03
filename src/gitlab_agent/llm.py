@@ -57,6 +57,14 @@ class LLMClient:
             default_headers=cfg.extra_headers or None,
         )
 
+    def reachable(self, timeout: float = 10.0) -> bool:
+        """Does the model gateway answer at all? (Lists models; doesn't run one, unlike `ping`.)"""
+        try:
+            self.client.with_options(timeout=timeout, max_retries=0).models.list()
+            return True
+        except Exception:
+            return False
+
     def chat(
         self,
         messages: list[dict[str, Any]],

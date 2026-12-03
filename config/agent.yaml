@@ -59,6 +59,19 @@ llm:
   extra_headers: {}
   extra_body: {}
 
+auto_retry:                 # retry agent::failed issues by itself when the failure looks recoverable
+  enabled: true
+  temporary:                           # gateway/GitLab/network unavailable (timeouts, 429, 5xx)
+    retries: 3
+    wait_minutes: [10, 30, 120]
+  budget:                              # iteration/time limit or stuck: retried from its hand-off notes
+    retries: 1
+    wait_minutes: [30]
+  checks:                              # its own build/lint/tests still failing at the end
+    retries: 1
+    wait_minutes: [30]
+  check_services_first: true           # wait (without using a retry) while the model gateway is down
+
 learning:                   # reflection: a learning.md per project and role, maintained from feedback
   enabled: true
   dir: /learning                       # mounted from the host, so you can read and edit the files

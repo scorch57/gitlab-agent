@@ -485,6 +485,11 @@ class FakeLLM(_Server):
 
 
 class _LLMHandler(_JSONHandler):
+    def do_GET(self) -> None:
+        if self.path.endswith("/models"):
+            return self._send(200, {"object": "list", "data": [{"id": "fake-model", "object": "model"}]})
+        return self._send(404, {"error": "not found"})
+
     def do_POST(self) -> None:
         app: FakeLLM = self.server.app  # type: ignore[attr-defined]
         if not self.path.endswith("/chat/completions"):

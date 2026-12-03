@@ -36,6 +36,7 @@ from ..state import StateStore
 from ..tasking import project_dir_name, resolve_tasking
 from ..agent.claims import check_evidence, missing_mentions
 from ..agent.test_guard import PROTECTED_TESTS_REFUSAL, TESTS_RULE
+from ..failures import TEMPORARY, classify_exception
 from ..grouping import linked_issue_refs
 from ..learning import LearningStore, Reflector, is_agent_note, trusted
 from .errors import ErrorTracker, split_errors
@@ -288,7 +289,14 @@ class FollowUpWorker:
             outcome = FollowUpOutcome(RETRY, fu.ref, fu.mr.sha, detail=str(exc))
         except Exception as exc:
             log.exception("Follow-up on %s failed", fu.ref)
-            outcome = self._failed(fu, self._redact(f"{type(exc).__name__}: {exc}"), dry_run)
+            kind, _ = classify_exception(exc)
+            if (kind == TEMPORARY and not dry_run and self.cfg.auto_retry.enabled
+                    and self.cfg.auto_retry.check_services_first and not self._services_ok()):
+                # The gateway or GitLab is down: try again later without using up one of the round's attempts.
+                log.info("%s: a service is unavailable; retrying later without counting an attempt", fu.ref)
+                outcome = FollowUpOutcome(RETRY, fu.ref, fu.mr.sha, detail=f"service unavailable: {exc}")
+            else:
+                outcome = self._failed(fu, self._redact(f"{type(exc).__name__}: {exc}"), dry_run)
         gw = holder.get("gw")
         if gw and not (self.cfg.runner.keep_workspaces or dry_run):
             gw.cleanup()
@@ -296,6 +304,13 @@ class FollowUpWorker:
             outcome.workspace = gw.path
         log.info("Follow-up on %s: %s %s", fu.ref, outcome.status, outcome.detail[:200])
         return outcome
+
+    def _services_ok(self) -> bool:
+        try:
+            self.forge.whoami()
+        except Exception:
+            return False
+        return bool(self.runner.llm.reachable())
 
     def _failed(self, fu: FollowUp, detail: str, dry_run: bool, handoff: str = "", loop: Any = None) -> FollowUpOutcome:
         if dry_run:
