@@ -181,6 +181,17 @@ class RunnerSection(BaseModel):
     # Some models (often small local ones) write tool calls as text instead of using tool calling.
     # When such text is a complete, valid call to a known tool, run it as a normal tool call.
     parse_text_tool_calls: bool = True
+    # Unfinished work (see progress.py). When a run fails, gives up or is interrupted, its changes are
+    # committed to a separate branch <branch_prefix>wip/issue-<iid> (or wip/mr-<iid> for follow-ups) and kept
+    # as a patch in <state_dir>/progress; the next attempt applies them before it continues.
+    save_progress_on_failure: bool = True
+    progress_skip_ci: bool = True        # push unfinished work with `-o ci.skip` (no pipeline for it)
+    # Before continuing, look at the remote: resume an issue's own branch if it was already pushed (with no
+    # merge request yet), and tell the model what changed there since the last attempt.
+    resume_from_remote: bool = True
+    # A fast-forward push rejected because the branch moved (someone pushed meanwhile): replay this run's
+    # commits on the new remote commits and push again; on conflicts nothing is pushed.
+    rebase_on_push_rejection: bool = True
     # Refuse a `finish` whose summary or replies name files (in backticks) that don't exist in the workspace,
     # e.g. "added `src/token.rs`" when it was never written. The model is told and can correct; after two
     # refusals the finish is accepted anyway.

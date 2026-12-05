@@ -475,6 +475,14 @@ class GitLabForge(_ReviewMixin):
             )
         return None
 
+    def branch_had_change_request(self, repo: RepoInfo, source_branch: str) -> bool:
+        """Was a merge request from this branch closed or merged? (Then the branch isn't work in progress.)"""
+        upstream = self.gl.projects.get(repo.project_id, lazy=True)
+        for state in ("closed", "merged"):
+            for _ in upstream.mergerequests.list(state=state, source_branch=source_branch, iterator=True):
+                return True
+        return False
+
     def create_change_request(
         self, repo: RepoInfo, push_target: PushTarget, spec: ChangeRequestSpec
     ) -> ChangeRequest:

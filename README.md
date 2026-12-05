@@ -381,6 +381,43 @@ request, if the round's changes make more verify commands pass than at the start
 `WIP:` commit so the next round continues from the better state (`followup.push_partial_progress`). The
 consecutive-failed-pipelines limit still bounds how often that can happen.
 
+### Unfinished work is pushed, and picked up again
+
+When a developer run **fails, gives up or is interrupted**, its work isn't thrown away with the workspace
+(`runner.save_progress_on_failure`):
+
+* Everything the run changed but didn't submit is committed as one `WIP (gitlab-agent)` commit and pushed
+  to a **separate branch**, `agent/wip/issue-<iid>` for an issue or `agent/wip/mr-<iid>` for a follow-up on
+  a merge request. It never goes to a branch with a merge request, so nothing unverified reaches a review
+  or the reviewer. It's pushed with `-o ci.skip` (`runner.progress_skip_ci`), so no pipeline runs for it.
+* In a follow-up, pipeline fixes already confirmed with `commit_fix` are still pushed to the merge request
+  as before. Only the unconfirmed rest goes to the WIP branch.
+* A copy is kept as a patch in `<state_dir>/progress/`, for when GitLab itself was the problem and the push
+  failed.
+* Forbidden paths and changes to tests that exist on the target branch are left out.
+* The failure comment says where the work is.
+* If the container is killed mid-task, the next start finds the abandoned workspace (still on the data
+  volume), saves its work the same way, and comments on the issue or merge request.
+
+**Before continuing, the next attempt checks the remote** (`runner.resume_from_remote`):
+
+* **The issue's branch already exists** with no merge request (for example the push worked but creating
+  the merge request failed, or a person started the work). The agent continues on that branch, keeping its
+  commits, and only fast-forwards it. A branch whose merge request was closed or merged isn't reused.
+* **Saved unfinished work** (WIP branch, or the local copy) is re-applied to the current branch as
+  uncommitted changes, with a three-way merge so it survives new commits. The model is told which files
+  were restored, that they're unverified, and **which commits landed on the branch since** (by whom), so it
+  doesn't undo them. If the work no longer applies, the model is told and starts from the current code.
+  The WIP branch stays for reference.
+* Follow-ups still wait when the merge request's branch moved since the pipeline being handled.
+
+When the work is finally submitted, the WIP branch and the local copy are deleted.
+
+**Pushes never overwrite other people's commits.** When a fast-forward push is rejected because someone
+pushed to the branch during the run, the agent fetches, replays its own new commits on top and pushes again,
+and says so in its comment (`runner.rebase_on_push_rejection`). If they conflict, it pushes nothing to that
+branch and saves the work to the WIP branch instead.
+
 Every run's transcript (including these steering messages and each response's `finish_reason`) is in
 `<state_dir>/runs/`. Copy it out with `docker compose cp <service>:/var/lib/gitlab-agent/state/runs ./runs`.
 
@@ -638,6 +675,9 @@ instances, because `scope=all` includes every public and internal project the us
 | `runner.forbidden_paths` | `.gitlab-ci.yml`, CODEOWNERS… (example) | Changes here are discarded before commit |
 | `runner.denied_command_patterns` | push/remote/credential regexes | Shell commands the agent may not run |
 | `runner.passthrough_env` / `command_env` | – | Deliberately expose env vars to agent commands |
+| `runner.save_progress_on_failure` | true | Push a failed or interrupted run's unfinished work to `agent/wip/…` (see [Unfinished work](#unfinished-work-is-pushed-and-picked-up-again)) |
+| `runner.resume_from_remote` | true | Before continuing, resume an existing issue branch and re-apply saved work |
+| `runner.rebase_on_push_rejection` | true | Replay onto commits pushed meanwhile instead of failing the push |
 
 To run **several deployments** (different agent users, intervals, projects or tasking
 directories), run more containers, each with its own `.env`/config. Use one container per
@@ -743,6 +783,7 @@ src/gitlab_agent/
                     goals are due, releasing blocked issues), worker (cycle, guarded create_issue,
                     status issue), prompts
   git_ops.py        workspace + push guardrails
+  progress.py       unfinished work: save to agent/wip/… on failure, re-apply on the next attempt, crash salvage
   llm.py            OpenAI-compatible gateway client
   tasking.py        tasking-directory layer resolution
   forge/            Forge interface + GitLab implementation (add others here)

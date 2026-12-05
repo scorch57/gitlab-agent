@@ -48,6 +48,29 @@ class StateStore:
             if data.pop(ref, None) is not None:
                 self._atomic_write(self._inflight, data)
 
+    # --- live workspaces: so a restart after a crash can save their unfinished work (progress.salvage)
+    @property
+    def _workspaces(self) -> Path:
+        return self.dir / "workspaces.json"
+
+    def workspaces(self) -> dict[str, dict[str, Any]]:
+        try:
+            return json.loads(self._workspaces.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def register_workspace(self, key: str, **info: Any) -> None:
+        with self._lock:
+            data = self.workspaces()
+            data[key] = {**data.get(key, {}), **info, "since": time.time()}
+            self._atomic_write(self._workspaces, data)
+
+    def unregister_workspace(self, key: str) -> None:
+        with self._lock:
+            data = self.workspaces()
+            if data.pop(key, None) is not None:
+                self._atomic_write(self._workspaces, data)
+
     def heartbeat(self, **info: Any) -> None:
         self._atomic_write(self.heartbeat_path, {"ts": time.time(), **info})
 

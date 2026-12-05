@@ -1,0 +1,260 @@
+"""Unfinished work: save it when a run fails, and pick it up again on the next attempt.
+
+When a developer run fails, gives up, runs out of budget or is interrupted, its uncommitted and unpushed
+changes would otherwise be thrown away with the workspace. ``ProgressKeeper.save`` commits them as one WIP
+commit on top of the run's base and pushes that to a separate agent branch (``<prefix>wip/issue-<iid>`` or
+``<prefix>wip/mr-<iid>``), never to a branch that has a merge request, so nothing unverified reaches a review.
+A copy is also kept as a patch under ``<state_dir>/progress``, for when GitLab itself was the problem.
+
+The next attempt calls ``ProgressKeeper.restore`` after it has checked out the current remote branch: the
+saved changes are re-applied as uncommitted changes (three-way, so they survive new commits on the branch),
+and the model is told what was restored and what changed on the remote since. When the work is finally
+submitted, ``clear`` deletes the WIP branch and the patch.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from typing import Any
+from urllib.parse import urlparse
+
+from .git_ops import GitError, GitIdentity, GitWorkspace
+
+log = logging.getLogger(__name__)
+
+BASE_TRAILER = "Progress-Base"
+_BASE_RX = re.compile(rf"^{BASE_TRAILER}: ([0-9a-f]{{7,40}})$", re.M)
+
+
+def wip_branch(prefix: str, kind: str, iid: int) -> str:
+    return f"{prefix}wip/{kind}-{iid}"
+
+
+@dataclass
+class Saved:
+    branch: str | None          # the WIP branch it was pushed to (None if the push failed)
+    patch: Path | None          # the local copy
+    files: list[str] = field(default_factory=list)
+    error: str = ""
+
+    def describe(self) -> str:
+        n = len(self.files)
+        what = f"my unfinished changes ({n} file{'s' if n != 1 else ''})"
+        if self.branch:
+            return (f"💾 I saved {what} to the branch `{self.branch}` (not part of any merge request, no pipeline). "
+                    "The next attempt continues from them.")
+        return (f"💾 I couldn't push {what} ({self.error[:200]}), so I kept them on the agent's disk; the next "
+                "attempt continues from them.")
+
+
+@dataclass
+class Restored:
+    source: str                 # "branch `x`" or "a local copy"
+    files: list[str]
+    applied: bool
+    saved_at: str = ""
+    remote_changes: list[str] = field(default_factory=list)   # commits on the branch since the save
+    error: str = ""
+
+    def context(self) -> str:
+        """The section added to the model's task."""
+        lines = ["## Unfinished work from the previous attempt"]
+        when = f" (saved {self.saved_at})" if self.saved_at else ""
+        if self.applied:
+            lines.append(f"The changes the previous attempt made but didn't finish{when} have been re-applied to "
+                         f"the working tree as uncommitted changes, from {self.source}. Files: "
+                         + ", ".join(f"`{f}`" for f in self.files[:40]) + (" …" if len(self.files) > 40 else "")
+                         + ". They are unverified: read them, keep what is right, fix what isn't, and finish the "
+                         "task. Don't start over unless they're wrong.")
+        else:
+            lines.append(f"The previous attempt left unfinished changes{when} on {self.source}, but they no longer "
+                         f"apply to the current code ({self.error[:300]}), so you are starting from the current "
+                         "branch. Use them as a reference if helpful.")
+        if self.remote_changes:
+            lines.append("")
+            lines.append("**The branch changed on the remote since then** (newest first). Take these commits into "
+                         "account; don't undo them:")
+            lines += [f"- {c}" for c in self.remote_changes[:20]]
+        return "\n".join(lines)
+
+
+class ProgressKeeper:
+    def __init__(self, state_dir: Path, *, forbidden_paths: list[str], skip_ci: bool = True,
+                 test_patterns: list[str] | None = None):
+        self.dir = Path(state_dir) / "progress"
+        self.forbidden_paths = forbidden_paths
+        self.skip_ci = skip_ci
+        self.test_patterns = test_patterns    # set = don't keep changes to tests that exist on the target
+
+    @classmethod
+    def from_config(cls, cfg: Any) -> "ProgressKeeper":
+        r = cfg.runner
+        return cls(cfg.agent.state_dir, forbidden_paths=r.forbidden_paths, skip_ci=r.progress_skip_ci,
+                   test_patterns=r.test_file_patterns if r.protect_existing_tests else None)
+
+    def _drop_protected_tests(self, gw: GitWorkspace) -> None:
+        tests_base = getattr(gw, "tests_base", None)
+        if not (tests_base and self.test_patterns):
+            return
+        for v in gw.protected_test_changes(tests_base, self.test_patterns):
+            gw.git("checkout", tests_base, "--", v.path, check=False)
+
+    def _paths(self, key: str) -> tuple[Path, Path]:
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", key)
+        return self.dir / f"{safe}.patch", self.dir / f"{safe}.json"
+
+    def has_local(self, key: str) -> bool:
+        return self._paths(key)[1].exists()
+
+    # ------------------------------------------------------------------ save
+    def save(self, gw: GitWorkspace | None, *, key: str, push_url: str | None, branch: str,
+             reason: str) -> Saved | None:
+        """Commit everything changed since the workspace's base as one WIP commit and push it to `branch`.
+        None when there is nothing to save."""
+        if gw is None or not gw.base_sha or not (gw.path / ".git").exists():
+            return None
+        try:
+            gw.git("rebase", "--abort", check=False)   # in case it stopped mid-operation
+            gw.revert_paths(self.forbidden_paths)
+            self._drop_protected_tests(gw)    # the next attempt would only be refused them again
+            gw.git("add", "-A")
+            base = gw.pushed_sha or gw.base_sha   # what the remote already has
+            files = [f for f in gw.git("diff", "--cached", "--name-only", base).splitlines() if f]
+            if not files:
+                return None
+            gw.git("commit", "--no-verify", "--allow-empty", "-m",
+                   f"WIP (gitlab-agent): unfinished work, {reason[:120]}\n\n"
+                   f"Saved automatically so the next attempt can continue from it.\n\n{BASE_TRAILER}: {base}")
+            patch, meta = self._paths(key)
+            self.dir.mkdir(parents=True, exist_ok=True)
+            patch.write_text(gw.git("diff", "--binary", base, "HEAD") + "\n")
+            info = {"base": base, "branch": branch, "files": files, "reason": reason[:500],
+                    "saved_at": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()), "pushed": False}
+            saved = Saved(branch=None, patch=patch, files=files)
+            if push_url:
+                try:
+                    gw.push_progress(push_url, branch, skip_ci=self.skip_ci)
+                    info["pushed"], saved.branch = True, branch
+                except GitError as exc:
+                    log.warning("Could not push unfinished work to %s: %s", branch, exc)
+                    saved.error = str(exc)
+            meta.write_text(json.dumps(info, indent=2))
+            log.info("Saved unfinished work for %s (%d files) %s", key, len(files),
+                     f"to {branch}" if saved.branch else "locally")
+            return saved
+        except Exception:
+            log.exception("Could not save unfinished work for %s", key)
+            return None
+
+    # ------------------------------------------------------------------ restore
+    def restore(self, gw: GitWorkspace, *, key: str, url: str, branch: str) -> Restored | None:
+        """Re-apply saved unfinished work onto the checked-out branch as uncommitted changes."""
+        patch_text, base, source, saved_at = None, None, "", ""
+        patch_path, meta_path = self._paths(key)
+        meta = {}
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text())
+            except ValueError:
+                meta = {}
+        try:
+            remote = gw.remote_sha(url, branch)
+        except GitError:
+            log.warning("Could not check %s for unfinished work", branch, exc_info=True)
+            remote = None
+        if remote:
+            try:
+                gw.fetch_ref(url, branch, "refs/agent/progress")
+                m = _BASE_RX.search(gw.git("log", "-1", "--format=%B", "refs/agent/progress"))
+                base = m.group(1) if m else gw.git("rev-parse", "refs/agent/progress~1")
+                patch_text = gw.git("diff", "--binary", base, "refs/agent/progress") + "\n"
+                source = f"the branch `{branch}`"
+                saved_at = gw.git("log", "-1", "--format=%cd", "--date=format:%Y-%m-%d %H:%M",
+                                  "refs/agent/progress")
+            except GitError:
+                log.warning("Could not read unfinished work from %s", branch, exc_info=True)
+                patch_text = None
+        if patch_text is None and patch_path.exists():
+            patch_text, base = patch_path.read_text(), meta.get("base")
+            source, saved_at = "a copy the agent kept locally", meta.get("saved_at", "")
+        if not patch_text or not patch_text.strip():
+            return None
+
+        files = re.findall(r"^diff --git a/(.+?) b/", patch_text, re.M)
+        remote_changes: list[str] = []
+        if base and subprocess.run(["git", "merge-base", "--is-ancestor", base, "HEAD"], cwd=gw.path,
+                                   capture_output=True).returncode == 0:
+            remote_changes = gw.git("log", "--format=%h %an: %s", f"{base}..HEAD").splitlines()
+        proc = subprocess.run(["git", "apply", "--3way", "--whitespace=nowarn", "-"], cwd=gw.path,
+                              input=patch_text, capture_output=True, text=True)
+        if proc.returncode != 0:
+            gw.git("reset", "-q", "--hard", "HEAD")
+            gw.git("clean", "-fdq")
+            log.warning("Unfinished work for %s doesn't apply any more: %s", key, proc.stderr.strip()[:300])
+            return Restored(source, files, applied=False, saved_at=saved_at, remote_changes=remote_changes,
+                            error=(proc.stderr.strip().splitlines() or ["conflicts"])[-1])
+        gw.git("reset", "-q")         # leave the changes unstaged, like the model's own edits
+        log.info("Restored unfinished work for %s from %s (%d files)", key, source, len(files))
+        return Restored(source, files, applied=True, saved_at=saved_at, remote_changes=remote_changes)
+
+    # ------------------------------------------------------------------ clear
+    def clear(self, gw: GitWorkspace | None, *, key: str, url: str | None, branch: str) -> None:
+        """The work was submitted: drop the WIP branch and the local copy."""
+        for path in self._paths(key):
+            path.unlink(missing_ok=True)
+        if gw is None or not url:
+            return
+        try:
+            if gw.remote_sha(url, branch):
+                gw.delete_remote_branch(url, branch)
+                log.info("Deleted %s (its work has been submitted)", branch)
+        except Exception:
+            log.warning("Could not delete %s", branch, exc_info=True)
+
+
+# ---------------------------------------------------------------------- after a crash
+def salvage(cfg: Any, forge: Any, state: Any) -> int:
+    """At startup: save the unfinished work of runs that were killed mid-task (their workspaces are still on
+    disk) and tell the issue or merge request. Returns how many were saved."""
+    entries = state.workspaces()
+    if not entries:
+        return 0
+    keeper = ProgressKeeper.from_config(cfg)
+    count = 0
+    for key, info in entries.items():
+        path = Path(info.get("path", ""))
+        try:
+            if cfg.runner.save_progress_on_failure and info.get("base") and (path / ".git").exists():
+                me = forge.whoami()
+                host = urlparse(cfg.gitlab.url).hostname or "gitlab.local"
+                gw = GitWorkspace(path, branch_prefix=cfg.submission.branch_prefix,
+                                  identity=GitIdentity(cfg.agent.git_author_name or me.name or me.username,
+                                                       cfg.agent.git_author_email or me.email
+                                                       or f"{me.username}@noreply.{host}"),
+                                  credentials=forge.git_credentials(), helper_dir=cfg.agent.state_dir / "bin",
+                                  ssl_verify=cfg.gitlab.ssl_verify)
+                gw.base_sha, gw.pushed_sha = info["base"], info.get("pushed")
+                gw.tests_base = info.get("tests_base")   # type: ignore[attr-defined]
+                saved = keeper.save(gw, key=info["progress_key"], push_url=info.get("url"), branch=info["wip"],
+                                    reason="the agent restarted in the middle of the task")
+                if saved:
+                    count += 1
+                    body = f"🔄 The agent restarted in the middle of this work. {saved.describe()}"
+                    if info.get("kind") == "mr":
+                        forge.comment_mr(forge.get_merge_request(info["project_id"], info["iid"]), body)
+                    else:
+                        forge.comment(forge.get_issue(info["project_id"], info["iid"]), body)
+            if path.exists() and not cfg.runner.keep_workspaces:
+                shutil.rmtree(path, ignore_errors=True)
+        except Exception:
+            log.exception("Could not save the unfinished work left in %s", path)
+        state.unregister_workspace(key)
+    return count

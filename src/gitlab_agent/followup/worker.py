@@ -31,6 +31,7 @@ from ..agent.tools.base import Tool, truncate
 from ..config import Config
 from ..forge.base import Forge, Issue, Job, MergeRequest
 from ..git_ops import GitIdentity, GitWorkspace
+from ..progress import ProgressKeeper, wip_branch
 from ..llm import ToolCall
 from ..state import StateStore
 from ..tasking import project_dir_name, resolve_tasking
@@ -170,8 +171,19 @@ class FollowUpWorker:
         self.forge = forge
         self.runner = runner
         self.state = state
+        self.progress = ProgressKeeper.from_config(config)
 
     # ------------------------------------------------------------------ helpers
+    def _save(self, gw: GitWorkspace | None, reason: str, dry_run: bool) -> str:
+        """Push the round's unfinished (uncommitted or unpushed) changes to the MR's WIP branch, never to the
+        merge request itself. Returns a paragraph for the note, or ""."""
+        info = getattr(gw, "save_to", None)
+        if dry_run or not info or not self.cfg.runner.save_progress_on_failure:
+            return ""
+        key, url, wip = info
+        saved = self.progress.save(gw, key=key, push_url=url, branch=wip, reason=reason)
+        return f"{saved.describe()}\n\n" if saved else ""
+
     def _redact(self, text: str) -> str:
         for secret in (self.cfg.gitlab.token.get_secret_value(), self.cfg.llm.api_key.get_secret_value()):
             if secret and len(secret) > 4:
@@ -294,13 +306,17 @@ class FollowUpWorker:
         except Exception as exc:
             log.exception("Follow-up on %s failed", fu.ref)
             kind, _ = classify_exception(exc)
+            saved = self._save(holder.get("gw"), f"error: {type(exc).__name__}", dry_run)
             if (kind == TEMPORARY and not dry_run and self.cfg.auto_retry.enabled
                     and self.cfg.auto_retry.check_services_first and not self._services_ok()):
                 # The gateway or GitLab is down: try again later without using up one of the round's attempts.
                 log.info("%s: a service is unavailable; retrying later without counting an attempt", fu.ref)
                 outcome = FollowUpOutcome(RETRY, fu.ref, fu.mr.sha, detail=f"service unavailable: {exc}")
             else:
-                outcome = self._failed(fu, self._redact(f"{type(exc).__name__}: {exc}"), dry_run)
+                outcome = self._failed(fu, self._redact(f"{type(exc).__name__}: {exc}"), dry_run, saved=saved)
+        finally:
+            if not dry_run:
+                self.state.unregister_workspace(f"mr:{fu.ref}")
         gw = holder.get("gw")
         if gw and not (self.cfg.runner.keep_workspaces or dry_run):
             gw.cleanup()
@@ -316,7 +332,8 @@ class FollowUpWorker:
             return False
         return bool(self.runner.llm.reachable())
 
-    def _failed(self, fu: FollowUp, detail: str, dry_run: bool, handoff: str = "", loop: Any = None) -> FollowUpOutcome:
+    def _failed(self, fu: FollowUp, detail: str, dry_run: bool, handoff: str = "", loop: Any = None,
+                saved: str = "") -> FollowUpOutcome:
         if dry_run:
             return FollowUpOutcome(FAILED, fu.ref, fu.mr.sha, detail=detail)
         attempts = self.state.bump_attempts(f"followup:{fu.ref}@{fu.mr.sha}")
@@ -326,7 +343,8 @@ class FollowUpWorker:
                                 "the merge request.", dry_run)
         notes = f"**Where I got to:**\n\n{handoff}\n\n" if handoff else ""
         body = (f"### 🤖 Follow-up: couldn't complete\n\nI tried {attempts} times to work on this merge request "
-                f"and couldn't finish, so it needs a human.\n\n```\n{detail[-1500:]}\n```\n\n{notes}{self._footer(loop=loop)}\n"
+                f"and couldn't finish, so it needs a human.\n\n```\n{detail[-1500:]}\n```\n\n{notes}{saved}"
+                f"{self._footer(loop=loop)}\n"
                 + followup_marker(action="error", pipeline=fu.pipeline.id if fu.pipeline else None,
                                   sha=fu.mr.sha, upto=self._upto(fu)))
         try:
@@ -439,7 +457,7 @@ class FollowUpWorker:
             gw.revert_paths(self.cfg.runner.forbidden_paths)
             gw.commit_all(f"WIP: partial progress on !{mr.iid} (agent ran out of budget)")
             if gw.has_commits_since_base():
-                gw.push(push_url, force=False)
+                gw.push(push_url, force=False, rebase_on_reject=self.cfg.runner.rebase_on_push_rejection)
                 sha = gw.git("rev-parse", "HEAD")
                 notes = f"\n\n**Where I got to:**\n\n{handoff}" if handoff else ""
                 self._note(fu, (f"### 🤖 Follow-up: partial progress\n\nI ran out of budget ({detail}) before "
@@ -447,20 +465,25 @@ class FollowUpWorker:
                                 f"{sha[:8]}. I'll continue from here after the new pipeline runs.{notes}\n\n"
                                 f"{self._footer(loop.iterations, loop.usage, loop)}"), dry_run)
                 return FollowUpOutcome(PARTIAL, fu.ref, mr.sha, pushed_sha=sha, detail=detail)
-        return self._failed(fu, detail, dry_run, handoff=handoff, loop=loop)
+        saved = self._save(gw, f"ran out of budget ({detail[:80]})", dry_run)
+        return self._failed(fu, detail, dry_run, handoff=handoff, loop=loop, saved=saved)
 
-    def _push_fixes(self, gw: GitWorkspace, push_url: str, dry_run: bool) -> str | None:
-        """Push the confirmed fix commits only; uncommitted (unconfirmed) changes are dropped."""
-        gw.git("reset", "--hard", "HEAD")
-        if not gw.has_commits_since_base():
-            return None
-        if not dry_run:
-            gw.push(push_url, force=False)
-        return gw.git("rev-parse", "HEAD")
+    def _push_fixes(self, gw: GitWorkspace, push_url: str, dry_run: bool, reason: str = "") -> tuple[str | None, str]:
+        """Push the confirmed fix commits to the merge request; unconfirmed (uncommitted) changes go to the WIP
+        branch instead (when `reason` is given) and are dropped from the workspace. Returns (sha, saved note)."""
+        sha = None
+        if gw.has_commits_since_base():
+            if not dry_run:
+                gw.push(push_url, force=False, rebase_on_reject=self.cfg.runner.rebase_on_push_rejection)
+            sha = gw.git("rev-parse", "HEAD")
+        saved = self._save(gw, reason, dry_run) if reason else ""
+        if sha:
+            gw.git("reset", "-q", "--hard", sha)
+        return sha, saved
 
     def _partial_fixes(self, fu: FollowUp, gw: GitWorkspace, push_url: str, tracker: ErrorTracker, loop: Any,
                        why: str, dry_run: bool, summary: str = "", handoff: str = "") -> FollowUpOutcome:
-        sha = self._push_fixes(gw, push_url, dry_run)
+        sha, saved = self._push_fixes(gw, push_url, dry_run, reason="unconfirmed work on the next pipeline error")
         if dry_run:
             return FollowUpOutcome(DRY_RUN, fu.ref, fu.mr.sha, pushed_sha=sha, detail=f"partial: {why}")
         parts = ["### 🤖 Follow-up: partial progress on the pipeline", "",
@@ -470,6 +493,8 @@ class FollowUpWorker:
             parts += ["", summary]
         if handoff:
             parts += ["", "**Where I got to:**", "", handoff]
+        if saved:
+            parts += ["", saved.strip()]
         self._reply_all(fu, {}, f"Not addressed yet: I pushed partial pipeline fixes in {sha[:8]} and will "
                                 "come back to this.", dry_run)
         parts += ["", "---", self._footer(loop.iterations, loop.usage, loop),
@@ -613,12 +638,22 @@ class FollowUpWorker:
         gw.adopt_branch(mr.source_branch)
         if gw.base_sha != mr.sha:
             raise RetryLater(f"branch moved to {gw.base_sha[:8] if gw.base_sha else '?'} since {mr.sha[:8]}")
+        wip = wip_branch(cfg.submission.branch_prefix, "mr", mr.iid)
+        gw.save_to = (f"mr:{fu.ref}", None if dry_run else repo.clone_url, wip)   # type: ignore[attr-defined]
+        if not dry_run:
+            self.state.register_workspace(f"mr:{fu.ref}", kind="mr", project_id=mr.project_id, iid=mr.iid,
+                                          path=str(gw.path), base=gw.base_sha, url=repo.clone_url, wip=wip,
+                                          progress_key=f"mr:{fu.ref}")
         tests_base = None
         if cfg.runner.protect_existing_tests:
             tests_base = gw.merge_base_with(self.forge.get_repo(mr.project_id).clone_url, mr.target_branch)
             if not tests_base:
                 log.warning("%s: couldn't find where the branch forked from %s; existing tests aren't guarded this round",
                             fu.ref, mr.target_branch)
+
+        gw.tests_base = tests_base   # type: ignore[attr-defined]
+        if not dry_run:
+            self.state.register_workspace(f"mr:{fu.ref}", tests_base=tests_base)
 
         def tests_check() -> str | None:
             return self._tests_problem(gw, tests_base, mr.target_branch)
@@ -671,6 +706,13 @@ class FollowUpWorker:
         previous = self.state.load_handoff(fu.ref)
         if previous:
             task += f"\n\n## Notes from the previous attempt (it ran out of budget)\n{previous}"
+        if cfg.runner.resume_from_remote:
+            restored = self.progress.restore(gw, key=f"mr:{fu.ref}", url=repo.clone_url, branch=wip)
+            if restored:
+                task += "\n\n" + restored.context()
+                if tracker:
+                    task += ("\nThe re-applied changes are uncommitted: check which error they belong to before "
+                             "`commit_fix` (it commits every changed file).")
 
         result: dict[str, Any] = {}
         verify_left = [tasking.max_verify_attempts]
@@ -828,7 +870,10 @@ class FollowUpWorker:
         upto = self._upto(fu)
 
         if result["kind"] == "give_up":
-            fixes_sha = self._push_fixes(gw, repo.clone_url, dry_run) if tracker and tracker.fixed else None
+            if tracker and tracker.fixed:
+                fixes_sha, saved = self._push_fixes(gw, repo.clone_url, dry_run, reason="gave up")
+            else:
+                fixes_sha, saved = None, self._save(gw, "gave up", dry_run)
             questions = "\n".join(f"- {q}" for q in result["questions"])
             self._reply_all(fu, {}, f"I couldn't address this automatically: {result['reason']}", dry_run)
             body = f"### 🤖 Follow-up: I need help\n\n{result['reason']}"
@@ -837,6 +882,8 @@ class FollowUpWorker:
             if fixes_sha:
                 body += (f"\n\nI pushed the pipeline fixes I could confirm as {fixes_sha[:8]}.\n\n"
                          + tracker.render_summary())
+            if saved:
+                body += f"\n\n{saved.strip()}"
             self._note(fu, body + f"\n\n{footer}\n" + followup_marker(
                 action=GAVE_UP, pipeline=pipeline_id, sha=mr.sha, upto=upto,
                 fixes=len(tracker.fixed) if fixes_sha and tracker else None), dry_run)
@@ -847,9 +894,13 @@ class FollowUpWorker:
         message = result["commit_message"] or f"Address review feedback and CI failures on !{mr.iid}"
         gw.commit_all(message)
         changed = gw.has_commits_since_base()
-        pushed_sha = gw.git("rev-parse", "HEAD") if changed else None
+        round_files = gw.git("diff", "--name-only", f"{gw.base_sha}..HEAD").splitlines() if changed else []
+        replayed = None
         if changed and not dry_run:
-            gw.push(repo.clone_url, force=False)
+            replayed = gw.push(repo.clone_url, force=False, rebase_on_reject=cfg.runner.rebase_on_push_rejection)
+        pushed_sha = gw.git("rev-parse", "HEAD") if changed else None
+        if not dry_run:
+            self.progress.clear(gw, key=f"mr:{fu.ref}", url=repo.clone_url, branch=wip)
 
         if dry_run:
             return FollowUpOutcome(DRY_RUN, fu.ref, mr.sha, pushed_sha=pushed_sha,
@@ -858,7 +909,6 @@ class FollowUpWorker:
 
         default_reply = (f"I pushed {pushed_sha[:8]}; see my summary comment for what changed." if changed
                          else "See my summary comment on the merge request.")
-        round_files = gw.git("diff", "--name-only", f"{gw.base_sha}..HEAD").splitlines() if changed else []
         addressed = self._reply_all(fu, result["replies"], default_reply, dry_run,
                                     pushed_sha=pushed_sha if changed else None, changed_files=round_files)
 
@@ -873,6 +923,8 @@ class FollowUpWorker:
             parts += ["", tracker.render_summary()]
         if changed:
             parts += ["", f"Pushed {pushed_sha[:8]} to `{mr.source_branch}`; a new pipeline will run."]
+            if replayed:
+                parts += ["", f"The branch changed while I was working, so I {replayed}."]
         if fu.threads:
             parts += ["", f"Replied to {len(fu.threads)} thread(s) ({addressed} addressed with a code change). "
                           "I've left them open for the reviewer to check and resolve."]

@@ -201,11 +201,13 @@ def test_never_overwrites_commits_pushed_by_someone_else(build, gitlab, tmp_path
         return [("finish", {"summary": "fixed", "commit_message": "fix", "pipeline_assessment": "fixed"})]
 
     service, *_ = build([[("edit_file", {"path": "calc.py", "old_string": "a - b", "new_string": "a + b"})],
-                         human_pushes_then_finish])
+                         human_pushes_then_finish], runner__rebase_on_push_rejection=False)
     human_head = None
     (outcome,) = service.run_once()
     human_head = head(gitlab)
     assert outcome.status == "retry"                       # push rejected (non-fast-forward), no force
+    # the round's work isn't lost: it's on the WIP branch for the next round (replaying is test_progress.py)
+    assert "a + b" in git("show", "agent/wip/mr-1:calc.py", cwd=gitlab.projects[1]["http_url_to_repo"])
     assert "other.py" in git("ls-tree", "--name-only", human_head, cwd=gitlab.projects[1]["http_url_to_repo"])
     assert not any("Follow-up" in n["body"] for n in mr["notes"])
 

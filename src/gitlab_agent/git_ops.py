@@ -61,6 +61,9 @@ class GitError(Exception):
     pass
 
 
+_REJECTED_RX = re.compile(r"rejected|non-fast-forward|fetch first|stale info", re.I)
+
+
 class GuardrailViolation(GitError):
     pass
 
@@ -105,6 +108,7 @@ class GitWorkspace:
         self._askpass = self._write_askpass(helper_dir)
         self.branch: str | None = None
         self.base_sha: str | None = None
+        self.pushed_sha: str | None = None   # last commit pushed to the branch by this workspace
 
     # ------------------------------------------------------------------ plumbing
     @staticmethod
@@ -316,12 +320,15 @@ class GitWorkspace:
             if rc != 0:
                 raise GuardrailViolation("HEAD no longer descends from the base commit; refusing to push")
 
-    def push(self, url: str, *, force: bool = True) -> None:
+    def push(self, url: str, *, force: bool = True, rebase_on_reject: bool = False) -> str | None:
         """Push HEAD to the agent branch.
 
         ``force=True`` (new work) may replace a stale branch left by an earlier failed attempt;
-        it's limited to the agent's own prefixed branch. ``force=False`` (follow-up commits on an
-        open merge request) only fast-forwards, so it never discards commits someone else pushed.
+        it's limited to the agent's own prefixed branch. ``force=False`` only fast-forwards, so it
+        never discards commits someone else pushed. With ``rebase_on_reject``, a fast-forward push
+        that is rejected because the branch moved on the remote fetches the remote branch, replays
+        this run's new commits on top of it and pushes again; if they conflict, nothing is pushed
+        and GitError is raised. Returns a description of what was replayed, or None.
         """
         self.verify_before_push()
         assert self.branch is not None
@@ -329,8 +336,89 @@ class GitWorkspace:
         # to an explicit URL.
         self.install_guard_hook()
         refspec = f"{'+' if force else ''}HEAD:refs/heads/{self.branch}"
-        self.git("push", "--porcelain", url, refspec, authenticated=True)
+        try:
+            self.git("push", "--porcelain", url, refspec, authenticated=True)
+        except GitError as exc:
+            if force or not rebase_on_reject or not _REJECTED_RX.search(str(exc)):
+                raise
+            note = self.rebase_onto_remote(url, self.branch)
+            self.verify_before_push()
+            self.git("push", "--porcelain", url, refspec, authenticated=True)
+            self.pushed_sha = self.git("rev-parse", "HEAD")
+            log.info("Pushed %s after replaying onto the remote branch (%s)", self.branch, note)
+            return note
+        self.pushed_sha = self.git("rev-parse", "HEAD")
         log.info("Pushed %s", self.branch)
+        return None
+
+    def rebase_onto_remote(self, url: str, branch: str) -> str:
+        """Replay local commits that aren't on the remote `branch` onto its current tip."""
+        self.git("fetch", "--no-tags", url, f"+refs/heads/{branch}:refs/agent/remote", authenticated=True)
+        theirs = self.git("log", "--format=%h %an: %s", "HEAD..refs/agent/remote").splitlines()
+        proc = subprocess.run(["git", "-c", "core.hooksPath=.git/hooks", "rebase", "refs/agent/remote"],
+                              cwd=self.path, env=self._env(False), capture_output=True, text=True)
+        if proc.returncode != 0:
+            self.git("rebase", "--abort", check=False)
+            raise GitError(f"{branch} changed on the remote while I was working ({len(theirs)} new commit(s): "
+                           f"{'; '.join(theirs[:5])}) and my commits conflict with them, so I didn't push.")
+        return f"replayed onto {len(theirs)} new remote commit(s): " + "; ".join(theirs[:5])
+
+    # ------------------------------------------------------------------ remote branches (progress, resume)
+    def remote_sha(self, url: str, branch: str) -> str | None:
+        """The tip of `branch` on the remote, or None if it doesn't exist. Works before cloning."""
+        cwd = self.path if (self.path / ".git").exists() else self.path.parent
+        cwd.mkdir(parents=True, exist_ok=True)
+        out = self.git("ls-remote", "--heads", url, f"refs/heads/{branch}", authenticated=True, cwd=cwd)
+        for line in out.splitlines():
+            sha, _, ref = line.partition("\t")
+            if ref.strip() == f"refs/heads/{branch}":
+                return sha.strip()
+        return None
+
+    def fetch_ref(self, url: str, branch: str, local_ref: str) -> str:
+        self.git("fetch", "--no-tags", url, f"+refs/heads/{branch}:{local_ref}", authenticated=True)
+        return self.git("rev-parse", local_ref)
+
+    def resume_branch(self, url: str, name: str, target_ref: str) -> str:
+        """Continue on the existing remote agent branch `name` (cloned workspace on the target branch):
+        check it out with its commits and make the base the commit it forked from the target.
+        Returns the base sha."""
+        if self.read_only:
+            raise GuardrailViolation("Read-only workspace: branches can't be resumed for pushing")
+        self._assert_agent_branch(name)
+        tip = self.fetch_ref(url, name, "refs/agent/resume")
+        base = self.git("merge-base", target_ref, tip, check=False)
+        if not base and (self.path / ".git" / "shallow").exists():
+            self.git("fetch", "--no-tags", "--unshallow", "origin", authenticated=True, check=False)
+            base = self.git("merge-base", target_ref, tip, check=False)
+        if not base:
+            raise GitError(f"Can't find where {name} forked from the target branch")
+        self.git("checkout", "-B", name, tip)
+        self.branch = name
+        self.base_sha = base
+        return base
+
+    def push_progress(self, url: str, branch: str, *, skip_ci: bool = True) -> None:
+        """Push HEAD to a separate agent branch (unfinished work), replacing what was there."""
+        if self.read_only:
+            raise GuardrailViolation("Read-only workspace: pushing is disabled")
+        self._assert_agent_branch(branch)
+        self.install_guard_hook()
+        args = ["push", "--porcelain"] + (["-o", "ci.skip"] if skip_ci else []) + [url, f"+HEAD:refs/heads/{branch}"]
+        try:
+            self.git(*args, authenticated=True)
+        except GitError as exc:
+            if not (skip_ci and "push options" in str(exc)):
+                raise
+            self.git("push", "--porcelain", url, f"+HEAD:refs/heads/{branch}", authenticated=True)
+        log.info("Saved unfinished work to %s", branch)
+
+    def delete_remote_branch(self, url: str, branch: str) -> None:
+        if self.read_only:
+            raise GuardrailViolation("Read-only workspace: pushing is disabled")
+        self._assert_agent_branch(branch)
+        self.install_guard_hook()
+        self.git("push", "--porcelain", url, f":refs/heads/{branch}", authenticated=True)
 
     def cleanup(self) -> None:
         shutil.rmtree(self.path, ignore_errors=True)

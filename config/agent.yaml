@@ -120,6 +120,10 @@ runner:
   check_claims: true                    # refuse a finish naming files (in backticks) that don't exist
   protect_existing_tests: true          # tests already on the target branch may not be changed; branch tests may
   parse_text_tool_calls: true           # run complete tool calls a model writes as text (common with small local models)
+  save_progress_on_failure: true        # failed/interrupted run: push its unfinished work to agent/wip/issue-<iid> or mr-<iid>
+  progress_skip_ci: true                # ...with `-o ci.skip`, so no pipeline runs for it
+  resume_from_remote: true              # next attempt: continue an existing issue branch, re-apply saved work
+  rebase_on_push_rejection: true        # someone pushed meanwhile: replay on top instead of failing (never force)
   allow_shell: true
   forbidden_paths:          # changes here are discarded before commit
     - ".gitlab-ci.yml"

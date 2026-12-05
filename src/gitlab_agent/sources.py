@@ -161,6 +161,12 @@ class DeveloperSource:
         return queued
 
     def recover(self) -> None:
+        from .progress import salvage
+
+        try:
+            salvage(self.cfg, self.forge, self.issues.state)
+        except Exception:
+            log.exception("Could not check for unfinished work left by a previous run")
         self.issues.recover()
         self.followups.recover()
 
