@@ -222,6 +222,15 @@ class TaskingSection(BaseModel):
     max_issue_notes: int = 50
 
 
+class SkillsSection(BaseModel):
+    """Skills: folders with a SKILL.md the agents use when they apply (see skills.py)."""
+    enabled: bool = True
+    dir: Path = Path("/skills")          # plus a skills/ folder in any tasking layer
+    auto_apply: bool = True              # put matching skills' instructions straight into the prompt
+    max_auto: int = 3                    # skills applied automatically per task
+    max_auto_chars: int = 12_000         # instructions added automatically per task
+
+
 class RetryPolicy(BaseModel):
     retries: int = Field(default=1, ge=0)            # automatic retries for this kind of failure
     wait_minutes: list[int] = Field(default_factory=lambda: [30])   # wait before retry 1, 2, … (last repeats)
@@ -392,6 +401,7 @@ class Config(BaseModel):
     grouping: GroupingSection = Field(default_factory=GroupingSection)
     learning: LearningSection = Field(default_factory=LearningSection)
     auto_retry: AutoRetrySection = Field(default_factory=AutoRetrySection)
+    skills: SkillsSection = Field(default_factory=SkillsSection)
     logging: LoggingSection = Field(default_factory=LoggingSection)
 
     @model_validator(mode="after")

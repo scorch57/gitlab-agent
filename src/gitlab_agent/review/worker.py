@@ -19,6 +19,7 @@ from ..config import Config
 from ..forge.base import Forge, MergeRequest
 from ..git_ops import GitError, GitIdentity, GitWorkspace
 from ..learning import LearningStore
+from ..skills import attach_skills
 from ..llm import ToolCall
 from ..state import StateStore
 from ..tasking import project_dir_name, resolve_tasking
@@ -194,6 +195,7 @@ class ReviewWorker:
             cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None,
         )
         tasking.learned = LearningStore(cfg).prompt_section("reviewer", mr.project_path)
+        attach_skills(cfg, tasking, "reviewer", [f.path for f in parsed.files], f"{mr.title}\n{mr.description}")
         max_comments = tasking.max_comments or rv.max_comments
         complete = rv.thoroughness == "complete"
         previous = self._previous_review(mr, me.username, gw) if rv.use_previous_reviews else None

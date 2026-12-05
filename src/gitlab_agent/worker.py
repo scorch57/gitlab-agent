@@ -18,6 +18,7 @@ from .agent.test_guard import PROTECTED_TESTS_REFUSAL
 from .grouping import LINKED_ISSUE_RX, Home, IssueGrouper
 from .failures import FailureLog, FailureRecord, KIND_TEXT, classify_exception, classify_result, marker, plan
 from .learning import LearningStore
+from .skills import attach_skills
 from .state import StateStore
 from .tasking import project_dir_name, resolve_tasking
 
@@ -157,6 +158,9 @@ class IssueWorker:
         )
         log.info("%s: tasking layers: %s", issue.ref, tasking.describe())
         tasking.learned = LearningStore(cfg).prompt_section("developer", issue.project_path)
+        files = gw.git("ls-files").splitlines()[:20000]
+        text = "\n".join([issue.title, issue.description] + [n.body for n in (issue.notes or [])])
+        attach_skills(cfg, tasking, "developer", files, text)
         if tasking.setup:
             ctx = ToolContext(
                 workspace=gw.path, issue=issue,

@@ -105,6 +105,30 @@ for a person, and the failure comment says so.
 
 Set the retries for a kind to 0, or `auto_retry.enabled: false`, to leave every failure to a person.
 
+## Skills (`skills/`)
+
+Put know-how you've already built into **skills**: one folder per skill, each with a `SKILL.md` in the same
+format as Anthropic's agent skills. The front matter has a `name`, a one-line `description`, and optionally
+`applies_to` file patterns, `keywords` and `roles`; the body is the instructions. Scripts or reference files
+can sit next to it. Both agents read the deployment's `skills/` folder (mounted at `/skills`, `skills.dir`).
+A `skills/` folder inside any tasking layer adds or overrides skills for that project or label.
+`skills/README.md` has the details.
+
+* Every prompt lists the skills (name, description, what they apply to). The model reads one with the
+  `use_skill` tool, which can also return any other file from the skill's folder.
+* **Applied automatically:** when a skill's `applies_to` matches a file involved in the task (the
+  repository's files for the developer, the merge request's changes for the reviewer), or one of its
+  `keywords` appears in the issue, comments or merge request text, its instructions go straight into the
+  prompt (up to `skills.max_auto` skills and `skills.max_auto_chars`). Weaker models then follow them
+  without having to ask.
+* Skills are operator content, like tasking files, and carry your authority. Only add ones you trust.
+
+The repository ships one example, `skills/markitdown`. Whenever PDF, Word, PowerPoint or Excel files are
+involved, the developer converts them to Markdown with `markitdown` (to a scratch file outside the repo) and
+reads that, never the binary. The tool has to be in the image: the developer service builds with
+`EXTRA_PIP_PACKAGES="markitdown[pdf,docx,pptx,xlsx]"` by default. Set it to empty to leave it out, or add
+other tools your skills need.
+
 ## Reflection and learning (`learning.md`)
 
 Both roles keep a **`learning.md` per project** and learn from feedback, so the same feedback doesn't have
@@ -150,7 +174,8 @@ points stand out, and asks which kinds of problems are worth checking for. The a
 `learning.md` checklist, with the same screening, size limit and provenance (`_(history !3 !5 !9)_`).
 Each merge request is only learned from once, so running it again only covers new ones (`--force`
 redoes them). Run it in the developer's deployment (`docker compose run --rm developer learn-history`)
-and the same history becomes developer lessons instead.
+and the same history becomes developer lessons instead (the service is called `agent` in this
+repository's own compose file).
 
 **Edit the files freely:** the agent only changes the bullets it adds, updates or removes. Anything else
 you write is kept. A `_global.md` in a role's folder is read for every project and never changed by the

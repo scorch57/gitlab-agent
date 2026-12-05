@@ -15,6 +15,7 @@ services:
         BASE_IMAGE: ${BASE_IMAGE:-python:3.12-slim}
         EXTRA_APT_PACKAGES: ${EXTRA_APT_PACKAGES:-}
         RUST_TOOLCHAIN: ${RUST_TOOLCHAIN:-}
+        EXTRA_PIP_PACKAGES: ${EXTRA_PIP_PACKAGES-markitdown[pdf,docx,pptx,xlsx]}   # for skills/markitdown
     image: gitlab-agent:latest
     init: true
     restart: unless-stopped
@@ -24,6 +25,7 @@ services:
     volumes:
       - ./config/agent.yaml:/etc/gitlab-agent/agent.yaml:ro
       - ./tasking:/tasking:ro
+      - ./skills:/skills:ro               # skills (folders with a SKILL.md)
       - ./learning:/learning              # learning.md files: read and edit them here
       - agent-data:/var/lib/gitlab-agent
     depends_on:
@@ -47,6 +49,7 @@ services:
     volumes:
       - ./config/reviewer.yaml:/etc/gitlab-agent/agent.yaml:ro
       - ./tasking-review:/tasking:ro
+      - ./skills:/skills:ro
       - ./learning:/learning              # shared with the developer; each role has its own sub-folder
       - reviewer-data:/var/lib/gitlab-agent
     depends_on:

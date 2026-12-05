@@ -39,6 +39,7 @@ from ..agent.test_guard import PROTECTED_TESTS_REFUSAL, TESTS_RULE
 from ..failures import TEMPORARY, classify_exception
 from ..grouping import linked_issue_refs
 from ..learning import LearningStore, Reflector, is_agent_note, trusted
+from ..skills import attach_skills
 from .errors import ErrorTracker, split_errors
 from .prompts import FOLLOWUP_INSTRUCTIONS, ONE_ERROR_INSTRUCTIONS, build_followup_task
 from .source import FollowUp, followup_marker
@@ -625,6 +626,9 @@ class FollowUpWorker:
         tasking = resolve_tasking(cfg.agent.tasking_dir, context_item, gw.path,
                                   cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None)
         tasking.learned = LearningStore(cfg).prompt_section("developer", mr.project_path)
+        attach_skills(cfg, tasking, "developer", gw.git("ls-files").splitlines()[:20000],
+                      "\n".join([mr.title, mr.description]
+                                + [n.body for d in fu.threads for n in d.notes] + [c.body for c in fu.comments]))
         ctx = self.runner.make_context(gw.path, context_item, tasking)
         for cmd in tasking.setup:
             res = ctx.run(cmd)

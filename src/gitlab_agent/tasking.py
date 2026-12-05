@@ -88,6 +88,8 @@ class TaskingContext:
     setup: list[str] = field(default_factory=list)
     verify: list[str] = field(default_factory=list)
     learned: str = ""   # lessons from learning.md (see learning.py), added after the other guidance
+    skills: dict[str, Any] = field(default_factory=dict)   # name -> Skill (see skills.py)
+    skills_text: str = ""                                    # catalog + automatically applied skills
 
     @property
     def scripts(self) -> list[ScriptSpec]:

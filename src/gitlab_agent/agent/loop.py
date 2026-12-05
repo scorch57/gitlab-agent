@@ -190,6 +190,9 @@ def merge_tools(base: list[Tool], tasking: TaskingContext, control_names: set[st
             log.warning("Tool %s from %s cannot replace a control tool; skipped", t.name, t.source)
             continue
         tools[t.name] = t
+    if getattr(tasking, "skills", None) and "use_skill" not in tools:
+        from ..skills import use_skill_tool
+        tools["use_skill"] = use_skill_tool(tasking.skills)
     for name in tasking.disabled_tools:
         if name not in control_names:
             tools.pop(name, None)

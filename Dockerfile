@@ -56,6 +56,10 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 RUN python3 -m venv /opt/gitlab-agent/venv && pip install .
 
+# Extra Python tools for skills, e.g. EXTRA_PIP_PACKAGES="markitdown[pdf,docx,pptx,xlsx]" for the markitdown skill.
+ARG EXTRA_PIP_PACKAGES=""
+RUN if [ -n "$EXTRA_PIP_PACKAGES" ]; then pip install --no-cache-dir $EXTRA_PIP_PACKAGES; fi
+
 # Unprivileged runtime user. Workspaces and state live on a volume.
 RUN useradd --create-home --uid 10001 --shell /bin/bash agent \
     && mkdir -p /var/lib/gitlab-agent/workspaces /var/lib/gitlab-agent/state /etc/gitlab-agent /tasking \
