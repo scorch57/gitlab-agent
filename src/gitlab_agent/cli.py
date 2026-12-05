@@ -84,6 +84,32 @@ def cmd_check(cfg: Config, args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def cmd_learn_history(cfg: Config, args: argparse.Namespace) -> int:
+    """Learn from what human reviewers said on merged merge requests ("pre-learning")."""
+    from .forge.gitlab import GitLabForge
+    from .learning import LearningStore, learn_from_history
+    from .llm import LLMClient
+
+    if not cfg.learning.enabled:
+        print("learning.enabled is false in the config; nothing to do.", file=sys.stderr)
+        return 2
+    forge = GitLabForge(cfg)
+    llm = LLMClient(cfg.llm)
+    role = cfg.agent.role
+    what = "review checklist" if role == "reviewer" else "developer lessons"
+    print(f"Learning ({what}) from merged merge requests"
+          + (f" in {args.project}" if args.project else "") + (f" updated since {args.since}" if args.since else "")
+          + f", newest {args.limit}" + (" (dry run: nothing is written)" if args.dry_run else "") + " ...")
+    stats = learn_from_history(cfg, forge, llm, project=args.project, since=args.since, limit=args.limit,
+                               batch_size=args.batch_size, dry_run=args.dry_run, force=args.force)
+    print(f"\nDone: {stats['merge_requests']} merged merge request(s) looked at, "
+          f"{stats['skipped_seen']} already learned from, {stats['with_comments']} with human comments, "
+          f"{stats['batches']} reflection call(s), {len(stats['changes'])} change(s).")
+    if stats["changes"] and not args.dry_run:
+        print(f"Files: {LearningStore(cfg).dir / role}")
+    return 0
+
+
 def cmd_show_tasking(cfg: Config, args: argparse.Namespace) -> int:
     from .agent.prompts import build_system_prompt, build_task_message
     from .agent.tools import builtin_tools, tasking_tools
@@ -181,6 +207,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--repo", help="Local checkout to read repository instructions from")
     p.add_argument("--tasking-dir", help="Override agent.tasking_dir (preview a local tasking directory)")
     p.add_argument("--prompt", action="store_true", help="Print the assembled prompts")
+    p = sub.add_parser("learn-history", help="Learn from human review comments on merged merge requests "
+                                             "(reviewer: review checklist; developer: lessons)")
+    p.add_argument("--project", help="Only this project (full path); default: every project the agent can see "
+                                     "(or selection.projects)")
+    p.add_argument("--since", help="Only merge requests updated after this date, e.g. 2026-01-01")
+    p.add_argument("--limit", type=int, default=100, help="Newest N merged merge requests (default 100)")
+    p.add_argument("--batch-size", type=int, default=8, help="Merge requests per reflection call (default 8)")
+    p.add_argument("--dry-run", action="store_true", help="Show what would be learned; write nothing")
+    p.add_argument("--force", action="store_true", help="Also go through merge requests already learned from")
     p = sub.add_parser("healthcheck", help="Exit non-zero if the loop's heartbeat is stale (for Docker HEALTHCHECK)")
     p.add_argument("--max-age", type=int)
 
@@ -193,7 +228,7 @@ def main(argv: list[str] | None = None) -> int:
     setup_logging(cfg.logging.level, cfg.logging.format)
     handlers = {
         "run": cmd_run, "once": cmd_once, "process": cmd_process, "check": cmd_check,
-        "show-tasking": cmd_show_tasking, "healthcheck": cmd_healthcheck,
+        "show-tasking": cmd_show_tasking, "healthcheck": cmd_healthcheck, "learn-history": cmd_learn_history,
     }
     return handlers[args.command](cfg, args)
 

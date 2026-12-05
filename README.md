@@ -135,6 +135,23 @@ Feedback is untrusted, so:
 * agent comments are never treated as human feedback, and `learning.trusted_authors` can restrict
   learning to named people.
 
+**Pre-learning from merged history.** To start from what reviewers have already said, point an agent at
+the merge requests that are already merged:
+
+```
+docker compose run --rm reviewer learn-history --dry-run        # show what it would learn
+docker compose run --rm reviewer learn-history                  # newest 100 merged MRs, all visible projects
+docker compose run --rm reviewer learn-history --project group/proj --since 2026-01-01 --limit 300
+```
+
+It collects the comments human reviewers started on each merged merge request (agent comments don't
+count) and groups them by project. It sends them in batches (`--batch-size`, default 8), so recurring
+points stand out, and asks which kinds of problems are worth checking for. The answers go into the same
+`learning.md` checklist, with the same screening, size limit and provenance (`_(history !3 !5 !9)_`).
+Each merge request is only learned from once, so running it again only covers new ones (`--force`
+redoes them). Run it in the developer's deployment (`docker compose run --rm developer learn-history`)
+and the same history becomes developer lessons instead.
+
 **Edit the files freely:** the agent only changes the bullets it adds, updates or removes. Anything else
 you write is kept. A `_global.md` in a role's folder is read for every project and never changed by the
 agent. Delete a line to drop a lesson, or set `learning.enabled: false` to turn it all off.

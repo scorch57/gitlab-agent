@@ -167,6 +167,22 @@ class _ReviewMixin(_FollowUpMixin):
                 scope="all", state="opened", iterator=True, order_by="updated_at", sort="desc"))
         return [self._to_mr(o) for o in objs]
 
+    def list_merged_merge_requests(self, project: str | None = None, since: str | None = None,
+                                   limit: int = 100) -> list[MergeRequest]:
+        params: dict[str, Any] = {"state": "merged", "iterator": True, "order_by": "updated_at", "sort": "desc"}
+        if since:
+            params["updated_after"] = since
+        found: list[MergeRequest] = []
+        sources = [project] if project else (self.config.selection.projects or [None])
+        for ref in sources:
+            listing = (self.gl.projects.get(ref, lazy=True).mergerequests.list(**params) if ref
+                       else self.gl.mergerequests.list(scope="all", **params))
+            for obj in listing:
+                found.append(self._to_mr(obj))
+                if len(found) >= limit:
+                    return found
+        return found
+
     def get_merge_request(self, project: str | int, iid: int) -> MergeRequest:
         return self._to_mr(self.gl.projects.get(project, lazy=True).mergerequests.get(iid))
 

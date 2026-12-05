@@ -263,7 +263,7 @@ class _GitLabHandler(_JSONHandler):
         if parts == ["merge_requests"] and method == "GET":
             assert q.get("scope") in ("all", "created_by_me"), q
             mine = q.get("scope") == "created_by_me"
-            return 200, [self._mr_summary(m) for m in app.mrs if m["state"] == "opened"
+            return 200, [self._mr_summary(m) for m in app.mrs if m["state"] == q.get("state", "opened")
                          and (not mine or m["author"]["id"] == me["id"])]
         if parts == ["issues"] and method == "GET":
             assert q.get("scope") == "assigned_to_me"
@@ -325,7 +325,8 @@ class _GitLabHandler(_JSONHandler):
             return 201, fork
         if rest == ["merge_requests"]:
             if method == "GET":
-                return 200, [m for m in app.mrs if m["target_project_id"] == pid and m["state"] == "opened"
+                return 200, [m for m in app.mrs if m["target_project_id"] == pid
+                             and m["state"] == q.get("state", "opened")
                              and (not q.get("source_branch") or m["source_branch"] == q["source_branch"])]
             target_pid = int(body.get("target_project_id") or pid)
             mr = app.create_mr(pid, target_pid, body, me)
