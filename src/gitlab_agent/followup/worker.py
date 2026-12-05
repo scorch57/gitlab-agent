@@ -186,11 +186,14 @@ class FollowUpWorker:
 
     def _footer(self, iterations: int = 0, usage: dict[str, int] | None = None, loop: Any = None) -> str:
         bits = [f"🤖 {self.cfg.agent.name} (`{self.cfg.agent.instance_id}`)"]
+        plan = getattr(loop, "plan", None)
+        if plan:
+            bits.append(f"planned by {plan.model_text} ({plan.iterations} iterations)")
         if loop is not None and loop.model_text:
-            bits.append(loop.model_text)
+            bits.append(("executed by " if plan else "") + loop.model_text)
         if iterations:
             bits.append(f"{iterations} iterations")
-        tokens = sum((usage or {}).values())
+        tokens = sum((usage or {}).values()) + (sum(plan.usage.values()) if plan else 0)
         if tokens:
             bits.append(f"{tokens:,} tokens")
         return "<sub>" + " · ".join(bits) + "</sub>"
@@ -775,6 +778,12 @@ class FollowUpWorker:
         transcript.write("start", {"role": "developer-followup", "item": fu.ref, "sha": mr.sha,
                                    "scope": fu.describe(), "tools": list(tools), "tasking": tasking.describe(),
                                    "errors": [e.item.key for e in tracker.errors] if tracker else None})
+        plan = None
+        if cfg.planning.for_followups:
+            plan = self.runner.plan(task=task, workspace=gw.path, item=mr, tasking=tasking, planning=cfg.planning,
+                                    transcript=transcript, metadata={"merge_request": mr.ref})
+            if plan:
+                task += "\n\n" + plan.task_section()
         loop = self.runner.run_loop(
             messages=[{"role": "system", "content": system}, {"role": "user", "content": task}],
             tools=tools, controls={FINISH: on_finish, GIVE_UP: on_give_up}, ctx=ctx, transcript=transcript,
@@ -785,6 +794,7 @@ class FollowUpWorker:
             user=f"{cfg.agent.name}:{mr.ref}",
             nudge="Continue working with the tools, then call `finish` (or `give_up`).",
         )
+        loop.plan = plan
         if self._taken_over(mr):
             log.info("%s: a human took over during the round; not pushing or posting anything", fu.ref)
             return FollowUpOutcome(STOPPED, fu.ref, mr.sha, detail="human override set during the round")

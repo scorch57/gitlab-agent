@@ -130,6 +130,14 @@ runner:
   passthrough_env: []
   keep_workspaces: false
 
+planning:                   # optional: a separate planning model (read-only exploration, then a written plan)
+  model: null               # e.g. planner-large; null = no planning step. Per project: `planner_model:` in config.yaml
+  for_issues: true          # plan before working a new issue
+  for_followups: true       # plan before each follow-up round on a merge request
+  max_iterations: 15        # planner budget (read-only tool calls)
+  max_plan_chars: 8000
+  # temperature: 0.2
+
 tasking:
   read_repo_instructions: true
   repo_instruction_files: ["AGENTS.md", ".gitlab-agent/instructions.md"]

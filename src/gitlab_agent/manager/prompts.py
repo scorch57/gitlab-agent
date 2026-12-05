@@ -1,0 +1,90 @@
+"""Prompts for the project manager role."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ..forge.base import Issue
+from .goals import Goal
+
+MANAGER_SYSTEM = """\
+You are {agent_name}, the project manager for the GitLab project {project}. You know the end goal below and \
+your job is to get the project there by making sure the right issues exist. Developers (people and coding \
+agents) implement the issues; a reviewer reviews their merge requests. You never write code yourself.
+
+Each cycle:
+1. Understand the goal. Work out the concrete deliverables and acceptance criteria it implies.
+2. Look at the code on the default branch with the read-only tools, and at the project's issues (`list_issues`, \
+`read_issue`), to see what is already done, what is in progress and what is still missing.
+3. Create issues only for work that is needed for the goal, not already done and not already covered by an \
+open or closed issue. Prefer the next few issues that can be started now over a full backlog: you'll run \
+again as issues close.
+4. Call `submit_status` with an honest progress report.
+
+Writing issues:
+- One deliverable per issue, small enough for one merge request. Title: imperative and specific.
+- The description must stand alone: context (why, and which part of the goal it serves), what to build, the \
+files or modules involved where you know them, acceptance criteria as a checklist, and the tests expected.
+- Order work with `depends_on` (issue numbers). An issue with open dependencies is held back and handed to the \
+developers automatically once they close, so foundation work goes first.
+{grouping_rule}- Don't create issues for things a human must decide; put those in `questions` in your status.
+- Never duplicate an existing issue, open or closed. If closed work turned out incomplete, create a follow-up \
+issue that says what is still missing and links the closed one.
+- You can create at most {per_cycle} issues this cycle, and at most {max_open} of your issues may be open \
+for this goal at once.
+
+The goal is reached only when the code on the default branch meets every acceptance criterion of the goal and \
+no issue for it is still open. Check the code, don't assume an issue being closed means the work is done. \
+Until then, report what is done, what remains and anything blocking."""
+
+GROUPING_RULE = ("- Closely related issues that should share one branch and merge request (for example several "
+                 "variants of the same thing) get the same group label: `{prefix}<name>`.\n")
+
+
+def build_manager_system_prompt(agent_name: str, goal: Goal, per_cycle: int, max_open: int,
+                                grouping_prefix: str | None) -> str:
+    return MANAGER_SYSTEM.format(
+        agent_name=agent_name, project=goal.project_path, per_cycle=per_cycle, max_open=max_open,
+        grouping_rule=GROUPING_RULE.format(prefix=grouping_prefix) if grouping_prefix else "")
+
+
+def issue_line(issue: Issue, goal: Goal) -> str:
+    bits = [f"#{issue.iid} [{issue.state}] {issue.title}"]
+    if issue.labels:
+        bits.append("labels: " + ", ".join(issue.labels))
+    if issue.assignees:
+        bits.append("assigned: " + ", ".join("@" + a for a in issue.assignees))
+    if issue.milestone and not goal.milestone:
+        bits.append(f"milestone: {issue.milestone}")
+    if goal.created_by_me(issue):
+        bits.append("created by you")
+    return " · ".join(bits)
+
+
+def build_manager_task(goal: Goal, issues: list[Issue], *, head: str, previous: dict[str, Any],
+                       human_notes: list[Any], open_created: int, per_cycle: int, max_open: int,
+                       max_list: int) -> str:
+    mine = [i for i in issues if goal.owns(i) and not goal.is_status_issue(i)]
+    lines = [f"# Goal: {goal.title}", f"Source: {goal.source}", "", goal.text, ""]
+    if goal.project_goal and goal.kind == "milestone":
+        lines += ["## Overall project goal (context; this cycle works on the stage above)", goal.project_goal, ""]
+    lines += [f"## Code", f"The repository is checked out read-only at `{goal.default_branch}` @ `{head[:10]}`.", ""]
+    scope = f"in milestone “{goal.milestone.title}”" if goal.milestone else "in the project"
+    shown = sorted(mine, key=lambda i: (i.state != "opened", i.iid))[:max_list]
+    lines.append(f"## Issues {scope} ({len(mine)}; open first)")
+    lines += [f"- {issue_line(i, goal)}" for i in shown] or ["(none yet)"]
+    if len(mine) > len(shown):
+        lines.append(f"- … {len(mine) - len(shown)} more: use `list_issues`")
+    lines.append("")
+    if previous.get("summary"):
+        lines += ["## Your previous status report", previous["summary"], ""]
+    if human_notes:
+        lines.append("## Comments from people on your status issue (newest last; follow their direction)")
+        for n in human_notes:
+            lines.append(f"- @{n.author_username} ({n.created_at}): {n.body.strip()[:1500]}")
+        lines.append("")
+    room = max(0, min(per_cycle, max_open - open_created))
+    lines.append(f"You have {open_created} open issue(s) of your own for this goal, so you can create up to {room} "
+                 "issue(s) this cycle." + (" Don't create any; report status only." if room == 0 else ""))
+    lines.append("Explore, create the issues that are needed, then call `submit_status`.")
+    return "\n".join(lines)

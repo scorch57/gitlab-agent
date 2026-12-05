@@ -105,6 +105,7 @@ class FakeGitLab(_Server):
         self.jobs: dict[int, list[dict[str, Any]]] = {}   # pipeline id -> jobs
         self.job_logs: dict[int, str] = {}                # job id -> log text
         self.retried_jobs: list[int] = []
+        self.milestones: dict[int, list[dict[str, Any]]] = {}   # project id -> milestones
         self.lock = threading.Lock()
         super().__init__(_GitLabHandler)
 
@@ -123,11 +124,13 @@ class FakeGitLab(_Server):
         return p
 
     def add_issue(self, pid: int, iid: int, title: str, description: str = "", labels: list[str] | None = None,
-                  assigned: bool = True, author_id: int = 7) -> dict[str, Any]:
+                  assigned: bool = True, author_id: int = 7, state: str = "opened",
+                  milestone: dict[str, Any] | None = None) -> dict[str, Any]:
         path = self.projects[pid]["path_with_namespace"]
         issue = {
             "id": next(self._ids), "iid": iid, "project_id": pid, "title": title, "description": description,
-            "state": "opened", "labels": labels or [], "web_url": f"{self.url}/{path}/-/issues/{iid}",
+            "state": state, "labels": labels or [], "web_url": f"{self.url}/{path}/-/issues/{iid}",
+            "milestone": milestone,
             "author": {"id": author_id, "username": "alice"}, "updated_at": "2026-01-01T00:00:00Z",
             "references": {"full": f"{path}#{iid}"},
             "assignees": [self.user] if assigned else [],
@@ -137,6 +140,13 @@ class FakeGitLab(_Server):
             {"id": 1, "body": "added label", "system": True, "author": {"username": "alice"}, "created_at": "t0"},
         ]
         return issue
+
+    def add_milestone(self, pid: int, title: str, description: str = "", state: str = "active") -> dict[str, Any]:
+        ms = self.milestones.setdefault(pid, [])
+        m = {"id": next(self._ids), "iid": len(ms) + 1, "project_id": pid, "title": title,
+             "description": description, "state": state, "due_date": None}
+        ms.append(m)
+        return m
 
     def project_by_ref(self, ref: str) -> dict[str, Any] | None:
         ref = unquote(ref)
@@ -277,6 +287,35 @@ class _GitLabHandler(_JSONHandler):
 
         if not rest and method == "GET":
             return 200, project
+        if rest == ["issues"] and method == "GET" and "assignee_id" not in q:
+            state = q.get("state", "all")
+            return 200, [i for (p, _), i in sorted(app.issues.items()) if p == pid
+                         and state in ("all", i["state"])]
+        if rest == ["issues"] and method == "POST":
+            iid = max([k[1] for k in app.issues if k[0] == pid] or [0]) + 1
+            labels = [l for l in str(body.get("labels", "")).split(",") if l]
+            issue = app.add_issue(pid, iid, body["title"], body.get("description", ""), labels, assigned=False,
+                                  author_id=app.user["id"])
+            issue["author"] = {"id": me["id"], "username": me["username"]}
+            ids = body.get("assignee_ids") or []
+            if isinstance(ids, (str, int)):
+                ids = [ids]
+            everyone = [app.user, app.alice, *app.tokens.values()]
+            issue["assignees"] = [u for u in everyone if str(u["id"]) in {str(i) for i in ids}]
+            if body.get("milestone_id"):
+                issue["milestone"] = next((m for m in app.milestones.get(pid, [])
+                                           if str(m["id"]) == str(body["milestone_id"])), None)
+            return 201, issue
+        if rest[:2] == ["repository", "files"] and rest[-1] == "raw" and method == "GET":
+            path = unquote("/".join(rest[2:-1]))
+            out = subprocess.run(["git", "--git-dir", project["http_url_to_repo"], "show",
+                                  f"{q.get('ref', 'main')}:{path}"], capture_output=True, text=True)
+            if out.returncode:
+                return 404, {"message": "404 File Not Found"}
+            return 200, out.stdout
+        if rest == ["milestones"] and method == "GET":
+            state = q.get("state")
+            return 200, [m for m in app.milestones.get(pid, []) if not state or m["state"] == state]
         if rest == ["issues"] and method == "GET":
             return 200, [i for (p, _), i in app.issues.items() if p == pid and i["assignees"]
                          and str(app.user["id"]) == q.get("assignee_id", str(app.user["id"]))]
@@ -287,6 +326,12 @@ class _GitLabHandler(_JSONHandler):
             if len(rest) == 2 and method == "GET":
                 return 200, issue
             if len(rest) == 2 and method == "PUT":
+                if "description" in body:
+                    issue["description"] = body["description"]
+                if "assignee_ids" in body:
+                    ids = body["assignee_ids"] if isinstance(body["assignee_ids"], list) else [body["assignee_ids"]]
+                    everyone = [app.user, app.alice, *app.tokens.values()]
+                    issue["assignees"] = [u for u in everyone if str(u["id"]) in {str(i) for i in ids}]
                 for l in filter(None, str(body.get("remove_labels", "")).split(",")):
                     if l in issue["labels"]:
                         issue["labels"].remove(l)

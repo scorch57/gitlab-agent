@@ -91,9 +91,13 @@ class IssueWorker:
     def _footer(self, result: AgentResult | None) -> str:
         bits = [f"🤖 {self.cfg.agent.name} (`{self.cfg.agent.instance_id}`)"]
         if result:
-            bits.append(result.model_text or f"model `{self.cfg.llm.model}`")
+            if result.plan:
+                bits.append(f"planned by {result.plan.model_text} ({result.plan.iterations} iterations)")
+            bits.append(("executed by " if result.plan else "") + (result.model_text or f"model `{self.cfg.llm.model}`"))
             bits.append(f"{result.iterations} iterations")
             tokens = result.usage.get("prompt_tokens", 0) + result.usage.get("completion_tokens", 0)
+            if result.plan:
+                tokens += sum(result.plan.usage.values())
             if tokens:
                 bits.append(f"{tokens:,} tokens")
         return " · ".join(bits)
@@ -299,6 +303,7 @@ class IssueWorker:
             has_changes=lambda: bool(gw.changed_files()),
             previous_handoff=self.state.load_handoff(issue.ref),
             finish_check=self._tests_check(gw, gw.base_sha, target),
+            planning=cfg.planning,
         )
         if self._taken_over(issue):
             log.info("%s: a human took over during the run; not pushing anything", issue.ref)
@@ -381,6 +386,7 @@ class IssueWorker:
             finish_check=self._tests_check(
                 gw, gw.merge_base_with(self.forge.get_repo(mr.project_id).clone_url, mr.target_branch)
                 if cfg.runner.protect_existing_tests else None, mr.target_branch),
+            planning=cfg.planning,
         )
         if self._taken_over(issue, mr):
             log.info("%s: a human took over during the run; not pushing to %s", issue.ref, mr.ref)

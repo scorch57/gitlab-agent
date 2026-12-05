@@ -12,6 +12,7 @@ from gitlab.exceptions import GitlabGetError
 
 from ..config import Config
 from .base import (
+    Milestone,
     AgentUser,
     ChangeRequest,
     ChangeRequestSpec,
@@ -305,6 +306,9 @@ class GitLabForge(_ReviewMixin):
             author_id=int(author.get("id", 0) or 0),
             author_username=author.get("username", ""),
             updated_at=getattr(obj, "updated_at", "") or "",
+            state=getattr(obj, "state", "opened") or "opened",
+            assignees=[a.get("username", "") for a in (getattr(obj, "assignees", None) or []) if isinstance(a, dict)],
+            milestone=((getattr(obj, "milestone", None) or {}).get("title", "") or ""),
         )
 
     def list_assigned_issues(self) -> list[Issue]:
@@ -340,6 +344,58 @@ class GitLabForge(_ReviewMixin):
                 Note(author_username=author.get("username", ""), body=n.body or "", created_at=n.created_at)
             )
         return notes[-limit:] if limit else notes
+
+    # ------------------------------------------------------------------ project manager
+    def list_project_issues(self, project: str | int, state: str = "all", limit: int = 300) -> list[Issue]:
+        found = []
+        filters: dict[str, Any] = {} if state == "all" else {"state": state}   # no state filter = every issue
+        for obj in self.gl.projects.get(project, lazy=True).issues.list(order_by="created_at", sort="asc",
+                                                                          iterator=True, **filters):
+            found.append(self._to_issue(obj))
+            if len(found) >= limit:
+                break
+        return found
+
+    def create_issue(self, project: str | int, title: str, description: str, labels: list[str],
+                     milestone_id: int | None = None, assignee_ids: list[int] | None = None) -> Issue:
+        data: dict[str, Any] = {"title": title, "description": description, "labels": ",".join(labels)}
+        if milestone_id:
+            data["milestone_id"] = milestone_id
+        if assignee_ids:
+            data["assignee_ids"] = assignee_ids
+        return self._to_issue(self.gl.projects.get(project, lazy=True).issues.create(data))
+
+    def update_issue_description(self, issue: Issue, description: str) -> None:
+        self.gl.projects.get(issue.project_id, lazy=True).issues.update(issue.iid, {"description": description})
+        issue.description = description
+
+    def list_milestones(self, project: str | int) -> list[Milestone]:
+        return [Milestone(id=int(m.id), iid=int(m.iid), title=m.title or "", description=m.description or "",
+                          due_date=getattr(m, "due_date", "") or "", state=getattr(m, "state", "active"))
+                for m in self.gl.projects.get(project, lazy=True).milestones.list(state="active", iterator=True)]
+
+    def user_ids(self, usernames: list[str]) -> list[int]:
+        ids = []
+        for name in usernames:
+            found = self.gl.users.list(username=name.lstrip("@"))
+            if found:
+                ids.append(int(found[0].id))
+            else:
+                log.warning("No GitLab user named %s", name)
+        return ids
+
+    def read_repo_file(self, project: str | int, path: str, ref: str) -> str | None:
+        """A file's text on a branch, or None when it doesn't exist."""
+        try:
+            raw = self.gl.projects.get(project, lazy=True).files.raw(file_path=path, ref=ref)
+        except gitlab.exceptions.GitlabGetError as exc:
+            if getattr(exc, "response_code", None) == 404:
+                return None
+            raise
+        return raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+
+    def assign_issue(self, issue: Issue, assignee_ids: list[int]) -> None:
+        self.gl.projects.get(issue.project_id, lazy=True).issues.update(issue.iid, {"assignee_ids": assignee_ids})
 
     def update_labels(self, issue: Issue, add: list[str], remove: list[str]) -> None:
         data: dict[str, str] = {}

@@ -43,8 +43,8 @@ log = logging.getLogger(__name__)
 
 _TOOL_NAME_RX = re.compile(r"[^a-zA-Z0-9_]+")
 _SKIP_SCRIPT_SUFFIXES = {".yaml", ".yml", ".md", ".txt", ".json"}
-_ALLOWED_OVERRIDES = {"model", "temperature", "max_iterations", "disabled_tools", "env", "setup", "verify",
-                      "max_verify_attempts", "max_comments"}
+_ALLOWED_OVERRIDES = {"model", "planner_model", "temperature", "max_iterations", "disabled_tools", "env", "setup",
+                      "verify", "max_verify_attempts", "max_comments"}
 
 
 def label_dir_name(label: str) -> str:
@@ -88,6 +88,7 @@ class TaskingContext:
     setup: list[str] = field(default_factory=list)
     verify: list[str] = field(default_factory=list)
     learned: str = ""   # lessons from learning.md (see learning.py), added after the other guidance
+    planner_model: str | None = None   # tasking override of planning.model
     skills: dict[str, Any] = field(default_factory=dict)   # name -> Skill (see skills.py)
     skills_text: str = ""                                    # catalog + automatically applied skills
 
@@ -190,6 +191,8 @@ def resolve_tasking(
         o = layer.overrides
         if "model" in o:
             ctx.model = str(o["model"])
+        if "planner_model" in o:
+            ctx.planner_model = str(o["planner_model"])
         if "temperature" in o:
             ctx.temperature = float(o["temperature"])
         if "max_iterations" in o:

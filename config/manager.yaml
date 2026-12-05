@@ -1,0 +1,75 @@
+# Project manager deployment: knows the end goal of each managed project (or of the current project
+# stage) and creates the issues needed to get there. It reads code read-only, never writes code, and
+# keeps one "🤖 Project status" issue per goal up to date.
+#
+# Where goals come from (per project in manager.projects):
+#   * stage goals: every ACTIVE milestone that has a description (the description is the stage goal;
+#     issues the manager creates go into that milestone)
+#   * otherwise the project goal: <tasking>/projects/<group__project>/goal.md, or goal.md in the repository
+#     on the default branch. With stage goals present, the project goal is shown as context only.
+#
+# Steering: comment on the status issue (read every cycle), edit goal.md / the milestone description,
+# or add agent::human_override to the status issue to pause the manager for that goal.
+
+agent:
+  role: manager
+  name: gitlab-pm
+  instance_id: ${AGENT_INSTANCE_ID:-gitlab-pm}
+  workspace_dir: /var/lib/gitlab-agent/workspaces
+  state_dir: /var/lib/gitlab-agent/state
+  tasking_dir: /tasking
+
+gitlab:
+  url: ${GITLAB_URL}
+  token: ${MANAGER_GITLAB_TOKEN}   # needs at least Reporter (create, label and assign issues) on managed projects
+  ssl_verify: true
+
+poll:
+  interval_seconds: ${MANAGER_POLL_INTERVAL_SECONDS:-600}
+  max_concurrent_tasks: 1
+  repoll_on_completion: true
+  repoll_min_gap_seconds: 30
+
+manager:
+  projects: []                     # e.g. ["agentic-test/diffie-hellman-test"]; only these are managed
+  goal_file: goal.md
+  use_milestones: true             # active milestones with a description are stage goals
+  assign_to: []                    # e.g. ["developer-agent"]: the developer agent's GitLab username
+  labels: []                       # added to every issue it creates
+  allowed_labels: []               # labels the model may add; empty = any except agent::* / agent-pm::*
+  created_label: agent-pm::created
+  status_label: agent-pm::status
+  blocked_label: agent-pm::blocked # issues with open dependencies wait unassigned, then are handed over
+  max_new_issues_per_cycle: 3
+  max_open_created_issues: 6       # per goal: no new issues while this many of its own are open
+  min_interval_minutes: 30         # never plan a goal more often than this
+  recheck_hours: 24                # plan again after this long even if nothing changed (0 = only on changes)
+  max_iterations: 30
+  # model: pm-large                # default: llm.model (a tasking config.yaml `model:` wins)
+  human_notes: 10
+
+grouping:                          # the manager can give closely related issues one group label
+  mode: auto
+  group_label_prefix: "agent-group::"
+
+learning:
+  enabled: false                   # the manager has no feedback loop yet
+
+llm:
+  base_url: ${LLM_BASE_URL:-http://litellm:4000/v1}
+  api_key: ${LLM_API_KEY:-sk-no-key}
+  model: ${MANAGER_LLM_MODEL:-coding-agent}
+  max_tokens: 8192
+  send_metadata: true
+
+runner:
+  max_runtime_minutes: 20
+  max_tool_output_chars: 20000
+
+tasking:
+  read_repo_instructions: true
+  repo_instruction_files: ["AGENTS.md", ".gitlab-agent/manager.md"]
+
+logging:
+  level: INFO
+  format: text

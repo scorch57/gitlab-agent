@@ -54,8 +54,16 @@ def cmd_check(cfg: Config, args: argparse.Namespace) -> int:
     from .llm import LLMClient
 
     ok = True
-    detail = (f"submission mode {cfg.submission.mode}" if cfg.agent.role == "developer"
-              else f"approve when clean: {cfg.review.approve_when_clean}; pipeline statuses {cfg.review.pipeline_statuses}")
+    if cfg.agent.role == "manager":
+        detail = (f"managing {len(cfg.manager.projects)} project(s); goal file {cfg.manager.goal_file}; "
+                  f"milestones as stages: {cfg.manager.use_milestones}; assign to {cfg.manager.assign_to or 'nobody'}")
+    elif cfg.agent.role == "developer":
+        detail = f"submission mode {cfg.submission.mode}"
+        if cfg.planning.model:
+            detail += f"; planning model {cfg.planning.model}"
+    else:
+        detail = (f"approve when clean: {cfg.review.approve_when_clean}; "
+                  f"pipeline statuses {cfg.review.pipeline_statuses}")
     print(f"Config OK. Role: {cfg.agent.role}; {detail}; poll every {cfg.poll.interval_seconds}s")
     for name, path in (("workspace_dir", cfg.agent.workspace_dir), ("state_dir", cfg.agent.state_dir)):
         try:
@@ -92,6 +100,9 @@ def cmd_learn_history(cfg: Config, args: argparse.Namespace) -> int:
 
     if not cfg.learning.enabled:
         print("learning.enabled is false in the config; nothing to do.", file=sys.stderr)
+        return 2
+    if cfg.agent.role == "manager":
+        print("learn-history is for the developer and reviewer roles.", file=sys.stderr)
         return 2
     forge = GitLabForge(cfg)
     llm = LLMClient(cfg.llm)

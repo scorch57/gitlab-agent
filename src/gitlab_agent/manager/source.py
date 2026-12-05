@@ -1,0 +1,101 @@
+"""Work source for the project manager: decides which goals need a planning cycle."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from ..config import Config
+from ..forge.base import Issue
+from ..state import StateStore
+from .goals import Goal, ManagerState, depends_on, fingerprint, load_goals, now
+
+log = logging.getLogger(__name__)
+
+
+class ManagerSource:
+    def __init__(self, config: Config, forge: Any, state: StateStore):
+        self.cfg = config
+        self.forge = forge
+        self.state = state
+        self.store = ManagerState(config.agent.state_dir / "manager.json")
+        self._assignees: list[int] | None = None
+
+    def recover(self) -> None:
+        if not self.cfg.manager.projects:
+            log.warning("agent.role is manager but manager.projects is empty: there is nothing to manage")
+
+    def assignee_ids(self) -> list[int]:
+        if self._assignees is None:
+            self._assignees = self.forge.user_ids(self.cfg.manager.assign_to) if self.cfg.manager.assign_to else []
+        return self._assignees
+
+    # ------------------------------------------------------------------ dependencies
+    def release_unblocked(self, issues: list[Issue]) -> list[Issue]:
+        """Issues created with open dependencies wait unassigned under the blocked label. Hand each one to
+        the assignees once every issue it depends on is closed. Cheap: no model call."""
+        m, released = self.cfg.manager, []
+        by_iid = {i.iid: i for i in issues}
+        for issue in issues:
+            if issue.state != "opened" or m.blocked_label not in issue.labels:
+                continue
+            if self.cfg.labels.human_override in issue.labels:
+                continue
+            deps = depends_on(issue)
+            if any(d in by_iid and by_iid[d].state != "closed" for d in deps):
+                continue
+            try:
+                ids = self.assignee_ids()
+                if ids:
+                    self.forge.assign_issue(issue, ids)
+                self.forge.update_labels(issue, add=[], remove=[m.blocked_label])
+                issue.labels = [l for l in issue.labels if l != m.blocked_label]
+                issue.assignees = list(m.assign_to)
+                self.forge.comment(issue, "🤖 Every issue this one depends on is closed, so it's ready to be "
+                                          "worked." + (f" Assigned to {', '.join('@' + u.lstrip('@') for u in m.assign_to)}."
+                                                       if ids else ""))
+                released.append(issue)
+                log.info("%s: dependencies closed; released", issue.ref)
+            except Exception:
+                log.exception("Could not release %s", issue.ref)
+        return released
+
+    # ------------------------------------------------------------------ discovery
+    def scan(self, project: str | int) -> tuple[list[Goal], list[Issue]]:
+        goals = load_goals(self.cfg, self.forge, project)
+        if not goals:
+            return [], []
+        issues = self.forge.list_project_issues(goals[0].project_id, state="all")
+        return goals, issues
+
+    def find_work(self, active: set[str], limit: int) -> list[Goal]:
+        ready: list[Goal] = []
+        t = now()
+        for project in self.cfg.manager.projects:
+            try:
+                goals, issues = self.scan(project)
+            except Exception:
+                log.exception("Could not read the goals of %s", project)
+                continue
+            if not goals:
+                log.info("%s: no goal (no %s and no active milestone with a description)", project,
+                         self.cfg.manager.goal_file)
+                continue
+            self.release_unblocked(issues)
+            for goal in goals:
+                if goal.ref in active:
+                    continue
+                status = next((i for i in issues if goal.is_status_issue(i)), None)
+                if status and self.cfg.labels.human_override in status.labels:
+                    log.info("%s: paused (%s on the status issue %s)", goal.ref, self.cfg.labels.human_override,
+                             status.ref)
+                    continue
+                why = self.store.due(goal.state_key, fingerprint(goal, issues, status), t, self.cfg)
+                if why:
+                    log.info("%s: planning cycle due (%s)", goal.ref, why)
+                    ready.append(goal)
+        return ready[:limit]
+
+    def goal(self, project: str | int, iid: int) -> Goal | None:
+        """For ``gitlab-agent process <project> <iid>``: 0 = the project goal, otherwise a milestone iid."""
+        return next((g for g in load_goals(self.cfg, self.forge, project) if g.iid == iid), None)

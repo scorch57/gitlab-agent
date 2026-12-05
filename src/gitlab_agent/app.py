@@ -29,6 +29,14 @@ class App:
         Returns an Issue (developer), a MergeRequest (reviewer), or for the developer with
         ``merge_request=True`` a FollowUp, or a string explaining why no follow-up is needed.
         """
+        if self.config.agent.role == "manager":
+            from .manager import ManagerSource
+
+            goal = ManagerSource(self.config, self.forge, self.state).goal(project, iid)
+            if goal is None:
+                raise SystemExit(f"{project} has no goal {iid} (0 = the project goal file, otherwise an active "
+                                 "milestone's iid with a description)")
+            return goal
         if self.config.agent.role == "reviewer":
             mr = self.forge.get_merge_request(project, iid)
             mr.notes = self.forge.load_mr_notes(mr)
@@ -53,6 +61,13 @@ def build_app(cfg: Config) -> App:
     forge = GitLabForge(cfg)
     llm = LLMClient(cfg.llm)
     runner = AgentRunner(llm, cfg.runner, cfg.agent.name, cfg.agent.instance_id)
+    if cfg.agent.role == "manager":
+        from .manager import ManagerSource, ManagerWorker
+
+        source = ManagerSource(cfg, forge, state)
+        worker = ManagerWorker(cfg, forge, runner, state, source)
+        service = AgentService(cfg, source, worker.process, state)
+        return App(cfg, forge, state, worker, service)
     if cfg.agent.role == "reviewer":
         from .review import ReviewSource, ReviewWorker
 

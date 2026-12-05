@@ -1,7 +1,7 @@
 # gitlab-agent
 
 Autonomous agents for self-managed or SaaS GitLab. Each runs as a long-lived container
-under its own GitLab user and polls every *N* seconds. A deployment has one of two roles:
+under its own GitLab user and polls every *N* seconds. A deployment has one of three roles:
 
 * **developer** (default): works issues assigned to its user in a fresh clone and submits
   the result **only** as a branch plus a merge request for human review. It then **follows up
@@ -12,6 +12,13 @@ under its own GitLab user and polls every *N* seconds. A deployment has one of t
   once per head commit, after that commit's pipeline succeeds. If it finds nothing to raise,
   it **approves** and hands off to a human; otherwise it comments and doesn't approve. It is
   read-only and can never push. See [Reviewer role](#reviewer-role).
+* **manager**: a project manager. It knows the end goal of each project it manages (or of the
+  current stage, a milestone), compares it with the code and the issues, and **creates the issues**
+  still needed to get there, assigned to the developer. It never writes code. See
+  [Project manager role](#project-manager-role).
+
+The developer can also use **two models**: a planning model that explores read-only and writes a
+plan, and an execution model that does the work. See [Planning model](#planning-model-planning).
 
 Models are reached through any OpenAI-compatible gateway. [LiteLLM](https://docs.litellm.ai/)
 is the reference setup and is bundled as an optional compose service.
@@ -39,6 +46,7 @@ docker compose --profile litellm up -d --build    # agent + bundled LiteLLM
 # or, with an existing gateway:
 docker compose up -d --build
 docker compose --profile reviewer up -d --build   # add the merge request reviewer
+docker compose --profile manager up -d --build    # add the project manager (config/manager.yaml)
 docker compose exec agent gitlab-agent check      # verifies GitLab auth + gateway
 docker compose logs -f agent
 ```
@@ -433,6 +441,93 @@ llm:
 model per project or label (`model: coding-agent-large` in its `config.yaml`). Turn
 `send_metadata` off for backends that reject unknown request fields.
 
+## Planning model (`planning`)
+
+The developer can split each task between two models. A **planning model** looks at the issue (or the
+follow-up round) and the repository with read-only tools (`read_file`, `list_files`, `search`, …, and
+`use_skill`) and submits a plan: steps, files, tests, commands and pitfalls. The **execution model**
+(`llm.model`, or a tasking `model:`) then does the work with the plan in its task, under a
+`## Plan from the planning model` heading. A strong model plans, and a cheaper or local one executes.
+
+```yaml
+planning:
+  model: planner-large      # a gateway alias; unset = no planning step (the default)
+  for_issues: true          # plan before new issues
+  for_followups: true       # plan before follow-up rounds (pipeline fixes, review feedback)
+  max_iterations: 15        # the planner's read-only budget
+  max_plan_chars: 8000
+```
+
+Set `planner_model:` in a tasking `config.yaml` to choose the planner per project or label. The
+planner can't change anything. If it fails or never submits a plan, the task goes ahead without one;
+planning never fails an issue. The status comment and the MR say `planned by model … · executed by
+model …`, and token counts include both.
+
+## Project manager role
+
+A third deployment of the same image with `agent.role: manager` (`config/manager.yaml`; in compose,
+`docker compose --profile manager up -d`). It manages only the projects listed in `manager.projects`.
+
+**Goals.** For each project, the goals are:
+
+* **stage goals**: every *active* milestone with a description. The description is the goal, and
+  issues the manager creates go into that milestone. Close the milestone (or clear its description)
+  to stop working on that stage.
+* otherwise the **project goal**: `goal.md` in the manager's tasking folder
+  (`projects/<group__project>/goal.md`) or, failing that, `goal.md` in the repository on the default
+  branch. When stage goals exist, the project goal is shown to the model as context only.
+
+Write a goal as the outcome plus acceptance criteria (see `tasking-manager/`).
+
+**Each cycle**, for one goal, the manager:
+
+1. clones the default branch read-only and lists the project's issues (the milestone's issues, for a stage);
+2. lets the model explore the code (`read_file`, `search`, …) and the issues (`list_issues`, `read_issue`);
+3. lets it create the issues still needed (`create_issue`), each with context, acceptance criteria and expected
+   tests, assigned to `manager.assign_to` (normally the developer agent's user);
+4. updates the goal's **status issue** (`🤖 Project status: …`, label `agent-pm::status`, unassigned) with
+   a summary, what's done, what remains, open issues, issues created this cycle and questions for people.
+
+**Guardrails on `create_issue`:**
+
+* at most `max_new_issues_per_cycle` per cycle, and no new ones while `max_open_created_issues` of its
+  own issues for the goal are open, so it plans a few steps ahead instead of dumping a backlog;
+* no duplicates: a title that matches an existing issue, open or closed, is refused;
+* descriptions must be substantial; `agent::*` and `agent-pm::*` labels are dropped (and with
+  `allowed_labels` set, anything not in it, except group labels);
+* every created issue gets `agent-pm::created` plus `manager.labels`, and a hidden marker naming its goal.
+
+**Ordering.** `create_issue` takes `depends_on`. An issue whose dependencies are still open is created
+unassigned with `agent-pm::blocked`. Once they all close, the manager assigns it, removes the label
+and comments, without a model call, so the developer never starts work out of order. The model can
+also give closely related issues one group label (`grouping.group_label_prefix`) so the developer puts
+them on one branch.
+
+**When it runs.** A goal is planned when something changed (the goal text, any of the goal's issues
+opening, closing or being relabelled or reassigned, or a new comment on the status issue), but never
+more often than `min_interval_minutes`, and otherwise every `recheck_hours`. A goal is **reached** only
+when the model reports every acceptance criterion met *and* no issue for it is open. While issues are
+open, a "reached" report is pushed back. When the goal is reached, the manager comments on the status
+issue and goes quiet until something changes. New questions for people are also posted as comments
+so they notify. Per-goal state is in `<state_dir>/manager.json`.
+
+**Steering.** Comment on the status issue: the latest human comments are given to the model every
+cycle. Edit `goal.md` or the milestone description to change the goal. Add `agent::human_override` to
+the status issue to pause the manager for that goal.
+
+```yaml
+manager:
+  projects: ["agentic-test/diffie-hellman-test"]
+  assign_to: ["developer-agent"]
+  max_new_issues_per_cycle: 3
+  max_open_created_issues: 6
+  min_interval_minutes: 30
+  recheck_hours: 24
+```
+
+`gitlab-agent process <project> 0 --dry-run` runs one cycle for the project goal (or pass a milestone's
+iid) without creating or changing anything.
+
 ## Reviewer role
 
 A second deployment of the same image with `agent.role: reviewer`. Use `config/reviewer.yaml`
@@ -597,6 +692,7 @@ gitlab-agent once                        # one poll, work eligible issues, exit 
 gitlab-agent process <project> <iid> [--dry-run]   # work one issue (developer) or review one MR (reviewer) now;
                                                    # dry-run = no labels/comments/push/approval
 gitlab-agent process <project> <mr-iid> --mr       # developer: run a follow-up round on one of its MRs
+gitlab-agent process <project> <0|milestone-iid>   # manager: one planning cycle for the project goal or a stage
 gitlab-agent check [--skip-llm]          # validate config, dirs, GitLab auth, gateway
 gitlab-agent show-tasking --project p --iid n [--labels a,b] [--prompt] [--tasking-dir DIR]
 gitlab-agent healthcheck                 # used by Docker HEALTHCHECK (heartbeat freshness)
@@ -643,6 +739,9 @@ src/gitlab_agent/
   worker.py         one issue: claim → clone → agent → commit → push → MR → labels/comments
   review/           reviewer role: source (ready MRs), worker (review → comments → approve),
                     diff parser + inline positions, prompts, read-only tools
+  manager/          project manager role: goals (goal.md / milestones, markers, state), source (which
+                    goals are due, releasing blocked issues), worker (cycle, guarded create_issue,
+                    status issue), prompts
   git_ops.py        workspace + push guardrails
   llm.py            OpenAI-compatible gateway client
   tasking.py        tasking-directory layer resolution

@@ -41,10 +41,23 @@ class Issue:
     author_username: str
     updated_at: str = ""
     notes: list[Note] = field(default_factory=list)
+    state: str = "opened"
+    assignees: list[str] = field(default_factory=list)     # usernames
+    milestone: str = ""                                    # milestone title, if any
 
     @property
     def ref(self) -> str:
         return f"{self.project_path}#{self.iid}"
+
+
+@dataclass
+class Milestone:
+    id: int
+    iid: int
+    title: str
+    description: str
+    due_date: str = ""
+    state: str = "active"
 
 
 @dataclass
@@ -212,6 +225,16 @@ class Forge(Protocol):
     def update_mr_labels(self, mr: MergeRequest, add: list[str], remove: list[str]) -> None: ...
 
     def update_mr_description(self, mr: MergeRequest, description: str) -> None: ...
+
+    # --- project manager
+    def list_project_issues(self, project: str | int, state: str = "all", limit: int = 300) -> list[Issue]: ...
+    def create_issue(self, project: str | int, title: str, description: str, labels: list[str],
+                     milestone_id: int | None = None, assignee_ids: list[int] | None = None) -> Issue: ...
+    def update_issue_description(self, issue: Issue, description: str) -> None: ...
+    def list_milestones(self, project: str | int) -> list[Milestone]: ...
+    def user_ids(self, usernames: list[str]) -> list[int]: ...
+    def assign_issue(self, issue: Issue, assignee_ids: list[int]) -> None: ...
+    def read_repo_file(self, project: str | int, path: str, ref: str) -> str | None: ...
 
     def list_merged_merge_requests(self, project: str | None = None, since: str | None = None,
                                    limit: int = 100) -> list[MergeRequest]:

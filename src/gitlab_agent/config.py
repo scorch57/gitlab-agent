@@ -64,7 +64,8 @@ def _interpolate(value: Any) -> Any:
 class AgentSection(BaseModel):
     # developer: work issues assigned to the agent and open merge requests.
     # reviewer:  review open merge requests whose pipeline passed; approve when there are no concerns.
-    role: Literal["developer", "reviewer"] = "developer"
+    # manager:   project manager: knows each project's goal and creates the issues needed to reach it.
+    role: Literal["developer", "reviewer", "manager"] = "developer"
     name: str = "gitlab-agent"
     instance_id: str = Field(default_factory=lambda: os.environ.get("HOSTNAME", "local"))
     workspace_dir: Path = Path("/var/lib/gitlab-agent/workspaces")
@@ -220,6 +221,17 @@ class TaskingSection(BaseModel):
         default_factory=lambda: ["AGENTS.md", ".gitlab-agent/instructions.md"]
     )
     max_issue_notes: int = 50
+
+
+class PlanningSection(BaseModel):
+    """Developer: a planning model explores the code read-only and writes a plan; the execution model
+    (llm.model, or a tasking override) then does the work following it. Off until a model is set."""
+    model: str | None = None             # e.g. a stronger model through the same gateway; None = no planning step
+    for_issues: bool = True
+    for_followups: bool = True           # also plan follow-up rounds (pipeline failures, review feedback)
+    max_iterations: int = Field(default=15, ge=1)   # read-only exploration turns for the planner
+    max_plan_chars: int = 8000
+    temperature: float | None = None
 
 
 class SkillsSection(BaseModel):
@@ -381,6 +393,34 @@ class ReviewSection(BaseModel):
     labels: ReviewLabels = Field(default_factory=ReviewLabels)
 
 
+class ManagerSection(BaseModel):
+    """Settings for ``agent.role: manager`` (the project manager; see manager/).
+
+    A goal is either the whole project's end goal (``<tasking>/projects/<project>/goal.md``, or the same file in
+    the repository) or a project stage: an active milestone with a description. Each cycle the manager compares
+    the goal with the code on the default branch and the project's issues, creates the issues that are still
+    missing, and keeps a status issue up to date.
+    """
+    projects: list[str | int] = Field(default_factory=list)   # only these projects are managed
+    goal_file: str = "goal.md"
+    use_milestones: bool = True        # each active milestone with a description is a stage goal
+    assign_to: list[str] = Field(default_factory=list)        # usernames, e.g. the developer agent
+    labels: list[str] = Field(default_factory=list)           # added to every issue it creates
+    allowed_labels: list[str] = Field(default_factory=list)   # labels the model may add (empty = any but agent::*)
+    created_label: str = "agent-pm::created"
+    status_label: str = "agent-pm::status"
+    blocked_label: str = "agent-pm::blocked"   # created with open dependencies; assigned once they close
+    max_new_issues_per_cycle: int = Field(default=3, ge=0)
+    max_open_created_issues: int = Field(default=6, ge=0)   # per goal; no new issues while this many are open
+    min_interval_minutes: int = Field(default=30, ge=0)     # never run a goal more often than this
+    recheck_hours: float = Field(default=24, ge=0)          # run even with no changes after this long (0 = never)
+    max_issue_list: int = 150          # issues listed in the task message
+    max_iterations: int = Field(default=30, ge=1)
+    model: str | None = None           # default: llm.model (tasking config.yaml `model:` wins)
+    temperature: float | None = None
+    human_notes: int = 10              # latest human comments on the status issue shown to the model
+
+
 class LoggingSection(BaseModel):
     level: str = "INFO"
     format: Literal["text", "json"] = "text"
@@ -402,6 +442,8 @@ class Config(BaseModel):
     learning: LearningSection = Field(default_factory=LearningSection)
     auto_retry: AutoRetrySection = Field(default_factory=AutoRetrySection)
     skills: SkillsSection = Field(default_factory=SkillsSection)
+    planning: PlanningSection = Field(default_factory=PlanningSection)
+    manager: ManagerSection = Field(default_factory=ManagerSection)
     logging: LoggingSection = Field(default_factory=LoggingSection)
 
     @model_validator(mode="after")
