@@ -65,12 +65,14 @@ llm:
   base_url: ${LLM_BASE_URL:-http://litellm:4000/v1}
   api_key: ${LLM_API_KEY:-sk-no-key}
   model: ${REVIEW_LLM_MODEL:-coding-agent}
-  max_tokens: 8192
+  max_tokens: 8192           # OUTPUT cap per reply (not the context window)
   send_metadata: true
 
 runner:
   max_runtime_minutes: 20
   max_tool_output_chars: 20000
+  max_context_chars: 240000             # compact history above this (~3 chars/token); see README
+  max_context_tokens: 0                 # >0: also compact when the gateway reports a larger prompt (e.g. 90000 for a 131072 window)
 
 tasking:
   read_repo_instructions: true

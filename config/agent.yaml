@@ -52,7 +52,7 @@ llm:
   api_key: ${LLM_API_KEY:-sk-no-key}
   model: ${LLM_MODEL:-coding-agent}
   temperature: null
-  max_tokens: 8192
+  max_tokens: 8192           # OUTPUT cap per reply (not the context window)
   timeout_seconds: 300
   max_retries: 3
   send_metadata: true       # LiteLLM: tag spend/logs with agent + issue
@@ -112,6 +112,8 @@ runner:
   max_runtime_minutes: 45
   command_timeout_seconds: 600
   max_tool_output_chars: 20000
+  max_context_chars: 240000             # compact history above this (~3 chars/token); see README
+  max_context_tokens: 0                 # >0: also compact when the gateway reports a larger prompt (e.g. 90000 for a 131072 window)
   budget_warning_fractions: [0.75, 0.9] # tell the model how much budget is left
   repeat_warning_threshold: 3           # identical tool call + result this often: warn
   repeat_stop_threshold: 5              # ...this often: end the round as stuck (with a hand-off note)

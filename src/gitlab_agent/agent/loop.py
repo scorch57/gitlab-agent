@@ -262,9 +262,27 @@ class AgentRunner:
             max_output_chars=self.cfg.max_tool_output_chars,
         )
 
-    def _compact(self, messages: list[dict[str, Any]]) -> None:
-        total = sum(len(str(m.get("content") or "")) for m in messages)
-        if total <= self.cfg.max_context_chars:
+    @staticmethod
+    def _chars(m: dict[str, Any]) -> int:
+        n = len(str(m.get("content") or ""))
+        for tc in m.get("tool_calls") or []:
+            n += len(str((tc.get("function") or {}).get("arguments") or ""))
+        return n
+
+    def _compact(self, messages: list[dict[str, Any]], last_prompt_tokens: int = 0) -> None:
+        """Keep the conversation inside the model's context window.
+
+        The budget is ``max_context_chars``; when the gateway reported the previous prompt as larger than
+        ``max_context_tokens`` the budget shrinks in proportion (using the chars-per-token ratio actually
+        observed), so a tokenizer that is denser than assumed cannot overflow the window.
+        """
+        total = sum(self._chars(m) for m in messages)
+        limit = self.cfg.max_context_chars
+        max_tokens = self.cfg.max_context_tokens
+        if max_tokens and last_prompt_tokens > max_tokens:
+            observed_cpt = total / last_prompt_tokens
+            limit = min(limit, int(max_tokens * 0.85 * observed_cpt))
+        if total <= limit:
             return
         # Elide the oldest tool outputs first, keeping the system prompt, task and recent turns intact.
         for m in messages[2:-8]:
@@ -272,8 +290,19 @@ class AgentRunner:
                 total -= len(m["content"])
                 m["content"] = "[elided to save context; re-run the tool if you need this output again]"
                 total += len(m["content"])
-                if total <= self.cfg.max_context_chars:
+                if total <= limit:
                     return
+        # Still too big: shrink large arguments the model sent in old tool calls (e.g. whole-file writes).
+        for m in messages[2:-8]:
+            for tc in m.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                args = str(fn.get("arguments") or "")
+                if len(args) > 1000:
+                    total -= len(args)
+                    fn["arguments"] = json.dumps({"_elided": "large arguments removed to save context"})
+                    total += len(fn["arguments"])
+                    if total <= limit:
+                        return
 
     def _invoke(self, t: Tool, ctx: ToolContext, args: dict[str, Any]) -> str:
         try:
@@ -367,6 +396,7 @@ class AgentRunner:
         seen: dict[tuple[str, str, str], int] = {}  # (tool, args, output) -> times seen
         warned_repeats: set[tuple[str, str, str]] = set()
         error_streak = 0
+        last_prompt_tokens = 0
 
         def steer(text: str, kind: str) -> None:
             msg = {"role": "user", "content": text}
@@ -378,7 +408,7 @@ class AgentRunner:
             if time.monotonic() > deadline:
                 result.detail = f"Runtime limit of {self.cfg.max_runtime_minutes} minutes reached"
                 break
-            self._compact(messages)
+            self._compact(messages, last_prompt_tokens)
             try:
                 turn = self.llm.chat(messages, schemas, model=model, temperature=temperature,
                                      metadata=metadata, user=user)
@@ -389,6 +419,7 @@ class AgentRunner:
                 return result
             for k, v in turn.usage.items():
                 result.usage[k] = result.usage.get(k, 0) + v
+            last_prompt_tokens = turn.usage.get("prompt_tokens", 0)
             if turn.model:
                 result.served_model = turn.model
             messages.append(turn.as_message())

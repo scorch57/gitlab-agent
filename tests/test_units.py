@@ -185,3 +185,38 @@ def test_tasking_layers_precedence(tmp_path):
     (lint,) = ctx.scripts
     assert lint.description == "project lint"
     assert ctx.repo_instructions == [("AGENTS.md", "R")]
+
+
+def _runner(**kw):
+    from types import SimpleNamespace
+    from gitlab_agent.agent.loop import AgentRunner
+    r = AgentRunner.__new__(AgentRunner)
+    r.cfg = SimpleNamespace(max_context_chars=kw.get("chars", 1000), max_context_tokens=kw.get("tokens", 0))
+    return r
+
+
+def _history():
+    import json
+    msgs = [{"role": "system", "content": "s"}, {"role": "user", "content": "task"}]
+    for i in range(6):
+        msgs.append({"role": "assistant", "content": "", "tool_calls": [
+            {"id": str(i), "type": "function", "function": {"name": "write", "arguments": json.dumps({"x": "a" * 1500})}}]})
+        msgs.append({"role": "tool", "tool_call_id": str(i), "content": "o" * 800})
+    msgs += [{"role": "user", "content": "recent"}] * 8
+    return msgs
+
+
+def test_compact_counts_tool_call_arguments_and_elides():
+    r, msgs = _runner(chars=3000), _history()
+    r._compact(msgs)
+    assert sum(r._chars(m) for m in msgs) <= 3000 + 100 * 2
+    assert msgs[3]["content"].startswith("[elided")
+
+
+def test_compact_uses_gateway_token_count_to_tighten_budget():
+    r, msgs = _runner(chars=10**9, tokens=1000), _history()
+    r._compact(msgs, last_prompt_tokens=0)
+    assert not msgs[3]["content"].startswith("[elided")      # no signal, big char budget: untouched
+    total = sum(r._chars(m) for m in msgs)
+    r._compact(msgs, last_prompt_tokens=total // 2)           # 2 chars/token: dense tokenizer
+    assert msgs[3]["content"].startswith("[elided")

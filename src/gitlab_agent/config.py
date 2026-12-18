@@ -166,7 +166,13 @@ class RunnerSection(BaseModel):
     command_timeout_seconds: int = 600
     max_tool_output_chars: int = 20000
     # When the conversation grows past this many characters, older tool outputs are elided.
-    max_context_chars: int = 400_000
+    # Counts message text AND tool-call arguments. Code tokenizes at ~2.5-3 chars/token, so keep this well
+    # under (model context window x 3), leaving room for tool schemas and the reply.
+    max_context_chars: int = 240_000
+    # Optional token ceiling (0 = off). When the gateway reports a prompt larger than this on the previous call,
+    # history is compacted further, calibrated to the real chars-per-token ratio seen. Set it to ~80% of the
+    # model's max input tokens (e.g. 90000 for a 131072-token window).
+    max_context_tokens: int = 0
     # Tell the model how much budget is left when it has used these fractions of max_iterations.
     budget_warning_fractions: list[float] = Field(default_factory=lambda: [0.75, 0.9])
     # The same tool call with the same result this many times -> warn the model; at the stop
