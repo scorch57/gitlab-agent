@@ -306,3 +306,38 @@ def builtin_tools(allow_shell: bool, denied_command_patterns: list[str]) -> list
         tools.append(make_run_command(denied_command_patterns))
     tools += [FINISH_TOOL, GIVE_UP_TOOL]
     return tools
+
+
+def make_checklist_tool() -> Tool:
+    """`update_checklist`: tick / add task-list items on the issue the agent is working (needs ctx.state["checklist"])."""
+
+    def update_checklist(ctx: ToolContext, add: list[str] | None = None, under: str | None = None,
+                         check: list[str] | None = None, uncheck: list[str] | None = None) -> str:
+        from ...checklist import ChecklistError
+        sync = ctx.state.get("checklist")
+        if sync is None:
+            return "Checklist updates are not available for this task."
+        try:
+            return sync.update(add=add, under=under, check=check, uncheck=uncheck)
+        except ChecklistError as exc:
+            raise ToolError(str(exc))
+        except ToolError:
+            raise
+        except Exception as exc:    # GitLab hiccup: progress tracking must never stop the real work
+            return f"Could not update the issue checklist ({type(exc).__name__}: {exc}). Carry on with the task."
+
+    return Tool(
+        "update_checklist",
+        "Keep the issue's task-list checkboxes (`- [ ] item`) up to date so people can follow your progress. "
+        "`add`: new sub-item texts, nested under the existing item named in `under` (or, with no `under`, listed in a "
+        "Progress section). `check` / `uncheck`: items to tick or untick, by their text (a distinctive part is enough). "
+        "Call with no arguments to see the current checklist. Never reword or remove existing items.",
+        _obj({
+            "add": {"type": "array", "items": {"type": "string"},
+                    "description": "Short texts of new checklist items (one concrete deliverable each)."},
+            "under": {"type": "string", "description": "Text of the existing item to nest the new items under."},
+            "check": {"type": "array", "items": {"type": "string"}, "description": "Items to tick as done."},
+            "uncheck": {"type": "array", "items": {"type": "string"}, "description": "Items to untick."},
+        }, []),
+        update_checklist,
+    )

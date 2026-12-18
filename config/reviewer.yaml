@@ -73,6 +73,7 @@ runner:
   max_tool_output_chars: 20000
   max_context_chars: 240000             # compact history above this (~3 chars/token); see README
   max_context_tokens: 0                 # >0: also compact when the gateway reports a larger prompt (e.g. 90000 for a 131072 window)
+  update_issue_checklist: true          # developer ticks / adds task-list items on the issue as it progresses
 
 tasking:
   read_repo_instructions: true

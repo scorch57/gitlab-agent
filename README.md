@@ -236,6 +236,21 @@ that work. Its commit is pushed **fast-forward only**. The merge request descrip
 is labelled `agent::review` with a link. Follow-up rounds on a grouped merge request see every issue it
 implements. The new commit gets a fresh pipeline and review like any other.
 
+## Checklist progress on the issue (`runner.update_issue_checklist`)
+
+Issues created by the project manager carry acceptance criteria as task-list checkboxes (`- [ ] item`). While
+it works, the developer keeps that list current with its `update_checklist` tool, so a person can follow
+progress on the issue itself:
+
+- A broad item is broken into concrete sub-items nested under it (for example `ffdhe2048`, `ffdhe3072`, ...
+  under "Complete all ffdhe curve parameters"). An issue with no checkboxes and three or more distinct parts
+  gets a "Progress" section at the end of the description.
+- Each sub-item is ticked as soon as that part is done and verified, and the parent once all its sub-items are.
+- The tool only adds items and toggles ticks; it never rewords or deletes text, ignores checkboxes in code
+  fences, and re-reads the live description before every write, so edits by people in between survive.
+- Ticks persist across retries; the next attempt sees them in the issue and trusts them unless the code disagrees.
+- A failed GitLab update never stops the work. Set `runner.update_issue_checklist: false` to turn it off.
+
 ## Following up on merge requests
 
 Opening the merge request isn't the end of the developer's job. On every poll, **before**

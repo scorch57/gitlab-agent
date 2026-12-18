@@ -22,7 +22,8 @@ from ..llm import LLMClient, ToolCall
 from ..tasking import TaskingContext
 from .claims import missing_mentions
 from .prompts import build_system_prompt, build_task_message
-from .tools import (FINISH, GIVE_UP, Tool, ToolContext, ToolError, builtin_tools, make_run_checks, readonly_tools,
+from .tools import (FINISH, GIVE_UP, Tool, ToolContext, ToolError, builtin_tools, make_checklist_tool, make_run_checks,
+                    readonly_tools,
                     tasking_tools)
 from .tools.base import scrubbed_env, truncate
 
@@ -550,13 +551,18 @@ class AgentRunner:
         branch_context: str | None = None,
         finish_check: Callable[[], str | None] | None = None,
         planning: Any = None,
+        checklist: Any = None,
     ) -> AgentResult:
         transcript = Transcript(transcript_path)
         base = builtin_tools(self.cfg.allow_shell, self.cfg.denied_command_patterns)
+        if checklist is not None:
+            base.append(make_checklist_tool())
         if tasking.verify:
             base.append(make_run_checks(tasking.verify))
         tools = merge_tools(base, tasking, {FINISH, GIVE_UP})
         ctx = self.make_context(workspace, issue, tasking)
+        if checklist is not None:
+            ctx.state["checklist"] = checklist
         task = build_task_message(issue, tasking, list(tools))
         if branch_context:
             task += "\n\n" + branch_context
@@ -572,7 +578,8 @@ class AgentRunner:
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": build_system_prompt(
                 agent_name=self.agent_name, issue=issue, branch=branch, target_branch=target_branch,
-                request_kind=request_kind, tasking=tasking)},
+                request_kind=request_kind, tasking=tasking,
+                checklist=checklist is not None)},
             {"role": "user", "content": task},
         ]
         transcript.write("start", {"role": "developer", "item": issue.ref, "tools": list(tools),

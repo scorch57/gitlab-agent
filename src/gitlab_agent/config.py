@@ -173,6 +173,8 @@ class RunnerSection(BaseModel):
     # history is compacted further, calibrated to the real chars-per-token ratio seen. Set it to ~80% of the
     # model's max input tokens (e.g. 90000 for a 131072-token window).
     max_context_tokens: int = 0
+    # The developer keeps the issue's `- [ ]` task list current (adds sub-items, ticks them as work completes).
+    update_issue_checklist: bool = True
     # Tell the model how much budget is left when it has used these fractions of max_iterations.
     budget_warning_fractions: list[float] = Field(default_factory=lambda: [0.75, 0.9])
     # The same tool call with the same result this many times -> warn the model; at the stop

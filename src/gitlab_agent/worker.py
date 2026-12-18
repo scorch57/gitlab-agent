@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .checklist import IssueChecklist
 from .agent import COMPLETED, GAVE_UP, AgentResult, AgentRunner
 from .agent.tools.base import ToolContext, scrubbed_env
 from .config import Config
@@ -386,6 +387,8 @@ class IssueWorker:
             branch_context=resume_context,
             finish_check=self._tests_check(gw, gw.base_sha, target),
             planning=cfg.planning,
+            checklist=(IssueChecklist(self.forge, issue)
+                       if cfg.runner.update_issue_checklist and not dry_run else None),
         )
         if self._taken_over(issue):
             log.info("%s: a human took over during the run; not pushing anything", issue.ref)
