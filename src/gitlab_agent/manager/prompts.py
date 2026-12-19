@@ -25,6 +25,14 @@ Writing issues:
 - One deliverable per issue, small enough for one merge request. Title: imperative and specific.
 - The description must stand alone: context (why, and which part of the goal it serves), what to build, the \
 files or modules involved where you know them, acceptance criteria as a checklist, and the tests expected.
+- Existing tests on the default branch are protected: the developer may not change them. If an issue necessarily \
+changes an API that existing tests call (a renamed item or a changed signature the goal requires), first prefer \
+a backwards-compatible change or a new function. Only when that is impossible, pass `existing_test_changes` to \
+`create_issue`: one entry per affected test as `path::test_name — which call changes and why` (and \
+`test_substitutions` such as `old_call(x) => new_call(x, cfg)` when the edit is a plain replacement). The issue \
+is then held and assigned to a project maintainer, who must approve it with a label before the developer starts. \
+Use this sparingly, for mechanical call or signature adaptations only: never to make a failing test pass, change \
+what a test expects or drop coverage.
 - Order work with `depends_on` (issue numbers). An issue with open dependencies is held back and handed to the \
 developers automatically once they close, so foundation work goes first.
 {grouping_rule}- Don't create issues for things a human must decide; put those in `questions` in your status.
@@ -46,6 +54,17 @@ def build_manager_system_prompt(agent_name: str, goal: Goal, per_cycle: int, max
     return MANAGER_SYSTEM.format(
         agent_name=agent_name, project=goal.project_path, per_cycle=per_cycle, max_open=max_open,
         grouping_rule=GROUPING_RULE.format(prefix=grouping_prefix) if grouping_prefix else "")
+
+
+def approval_request(cfg: Any, reviewers: list[str]) -> str:
+    """The comment asking maintainers to review an issue that needs permission to adapt existing tests."""
+    who = ", ".join("@" + r.lstrip("@") for r in reviewers)
+    return (f"{who}: this issue changes an API that existing tests call, and the developer agent may not edit "
+            "existing tests on its own. Please review the **Allowed test edits** section in the description. "
+            f"If you agree, add the label `{cfg.labels.allow_test_changes}`; the developer starts once it's there "
+            "and will only make mechanical call or signature changes to the tests listed, keeping every assertion "
+            "and expected value. If you disagree, edit the section, or close the issue, or add "
+            f"`{cfg.labels.human_override}`. Until then the developer won't pick it up.")
 
 
 def issue_line(issue: Issue, goal: Goal) -> str:

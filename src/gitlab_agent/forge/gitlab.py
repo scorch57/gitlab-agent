@@ -384,6 +384,15 @@ class GitLabForge(_ReviewMixin):
                 log.warning("No GitLab user named %s", name)
         return ids
 
+    def project_maintainers(self, project: str | int) -> list[tuple[int, str]]:
+        """(id, username) of the active members with Maintainer access or higher, including inherited ones."""
+        out: list[tuple[int, str]] = []
+        for m in self.gl.projects.get(project, lazy=True).members_all.list(iterator=True):
+            if int(getattr(m, "access_level", 0) or 0) >= 40 and getattr(m, "state", "active") == "active" \
+                    and "_bot" not in (m.username or ""):
+                out.append((int(m.id), m.username))
+        return out
+
     def read_repo_file(self, project: str | int, path: str, ref: str) -> str | None:
         """A file's text on a branch, or None when it doesn't exist."""
         try:

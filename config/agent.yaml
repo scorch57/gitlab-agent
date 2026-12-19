@@ -35,6 +35,8 @@ labels:                     # state labels the agent manages on issues
   failed: agent::failed
   needs_info: agent::needs-info
   human_override: agent::human_override   # set by a human: the agents leave that MR/issue alone until removed
+  allow_test_changes: agent::allow-test-api-changes          # set by a maintainer: the developer may adapt the existing tests listed in the issue
+  awaiting_test_permission: agent::awaiting-test-permission  # set by the manager: the developer waits for allow_test_changes
 
 submission:
   mode: ${SUBMISSION_MODE:-merge_request}   # merge_request | pull_request (fork-based)

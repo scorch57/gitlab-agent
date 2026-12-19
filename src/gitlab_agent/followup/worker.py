@@ -36,6 +36,7 @@ from ..llm import ToolCall
 from ..state import StateStore
 from ..tasking import project_dir_name, resolve_tasking
 from ..agent.claims import check_evidence, missing_mentions
+from ..test_permission import current_permission
 from ..agent.test_guard import (POLICY_NOTE_ADDITIVE, PROTECTED_TESTS_REFUSAL, TESTS_RULE,
                                 TESTS_RULE_ADDITIVE)
 from ..failures import TEMPORARY, classify_exception
@@ -424,6 +425,15 @@ class FollowUpWorker:
         script = [j for j in jobs if j.status == "failed" and not j.allow_failure and (j.failure_reason or "") not in env]
         return self._job_logs(project, script)
 
+    def _followup_permission(self, linked: list[Any]) -> Any:
+        """Maintainer permission to adapt existing tests, from any issue this merge request closes."""
+        merged = None
+        for iss in linked:
+            perm = current_permission(self.forge, iss, self.cfg.labels.allow_test_changes)
+            if perm:
+                merged = perm if merged is None else merged.merge(perm)
+        return merged
+
     def _tests_problem(self, gw: GitWorkspace, base: str | None, target: str) -> str | None:
         """The refusal message if pre-existing tests were changed (runner.protect_existing_tests), else None."""
         if not base or not self.cfg.runner.protect_existing_tests:
@@ -663,6 +673,7 @@ class FollowUpWorker:
 
         linked = self._linked_issues(mr)
         issue = linked[0] if linked else None
+        gw.test_permission = self._followup_permission(linked)   # type: ignore[attr-defined]
         context_item: Any = issue or mr
         tasking = resolve_tasking(cfg.agent.tasking_dir, context_item, gw.path,
                                   cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None)
@@ -698,10 +709,14 @@ class FollowUpWorker:
         system = build_system_prompt(agent_name=cfg.agent.name, issue=prompt_issue, branch=mr.source_branch,
                                      target_branch=mr.target_branch,
                                      request_kind="follow-up commit on the existing merge request", tasking=tasking,
-                                     tests_additive=cfg.runner.existing_test_policy == "additive")
+                                     tests_additive=cfg.runner.existing_test_policy == "additive",
+                                     permission_label=cfg.labels.allow_test_changes)
         system += "\n" + FOLLOWUP_INSTRUCTIONS.format(mr_ref=mr.ref, branch=mr.source_branch,
                                                       tests_rule=(TESTS_RULE_ADDITIVE if cfg.runner.existing_test_policy == "additive"
                                                                   else TESTS_RULE).format(target=mr.target_branch))
+        if getattr(gw, "test_permission", None):
+            from ..agent.prompts import build_permission_section
+            system += "\n" + build_permission_section(gw.test_permission, cfg.labels.allow_test_changes)
         if tracker:
             system += "\n" + ONE_ERROR_INSTRUCTIONS
         branch_changes = (gw.changes_against(repo.clone_url, mr.target_branch)

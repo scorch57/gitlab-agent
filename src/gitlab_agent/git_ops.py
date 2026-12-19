@@ -253,10 +253,14 @@ class GitWorkspace:
         except GitError:
             return None
 
-    def protected_test_changes(self, base: str, patterns: list[str], additive: bool = False) -> list[Any]:
+    # Set by the worker while a maintainer's permission to adapt existing tests is in force (see test_guard).
+    test_permission: Any = None
+
+    def protected_test_changes(self, base: str, patterns: list[str], additive: bool = False,
+                               permitted_out: list | None = None) -> list[Any]:
         from .agent.test_guard import protected_test_changes
         return protected_test_changes(self.path, self.changes_since(base), lambda p: self.read_at(base, p), patterns,
-                                      additive=additive)
+                                      additive=additive, permit=self.test_permission, permitted_out=permitted_out)
 
     def diff_stat(self) -> str:
         return self.git("diff", "--stat", self.base_sha or "HEAD") if self.base_sha else ""

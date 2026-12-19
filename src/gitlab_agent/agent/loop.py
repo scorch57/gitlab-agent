@@ -21,7 +21,7 @@ from ..forge.base import Issue
 from ..llm import LLMClient, ToolCall
 from ..tasking import TaskingContext
 from .claims import missing_mentions
-from .prompts import build_system_prompt, build_task_message
+from .prompts import build_permission_section, build_system_prompt, build_task_message
 from .tools import (FINISH, GIVE_UP, Tool, ToolContext, ToolError, builtin_tools, make_checklist_tool, make_run_checks,
                     readonly_tools,
                     tasking_tools)
@@ -247,7 +247,9 @@ def merge_tools(base: list[Tool], tasking: TaskingContext, control_names: set[st
 
 
 class AgentRunner:
-    def __init__(self, llm: LLMClient, runner: RunnerSection, agent_name: str, instance_id: str = ""):
+    def __init__(self, llm: LLMClient, runner: RunnerSection, agent_name: str, instance_id: str = "",
+                 permission_label: str = "agent::allow-test-api-changes"):
+        self.permission_label = permission_label
         self.llm = llm
         self.cfg = runner
         self.agent_name = agent_name
@@ -552,6 +554,7 @@ class AgentRunner:
         finish_check: Callable[[], str | None] | None = None,
         planning: Any = None,
         checklist: Any = None,
+        test_permission: Any = None,
     ) -> AgentResult:
         transcript = Transcript(transcript_path)
         base = builtin_tools(self.cfg.allow_shell, self.cfg.denied_command_patterns)
@@ -564,6 +567,8 @@ class AgentRunner:
         if checklist is not None:
             ctx.state["checklist"] = checklist
         task = build_task_message(issue, tasking, list(tools))
+        if test_permission is not None:
+            task += "\n\n" + build_permission_section(test_permission, self.permission_label)
         if branch_context:
             task += "\n\n" + branch_context
         plan = None
@@ -580,7 +585,8 @@ class AgentRunner:
                 agent_name=self.agent_name, issue=issue, branch=branch, target_branch=target_branch,
                 request_kind=request_kind, tasking=tasking,
                 checklist=checklist is not None,
-                tests_additive=self.cfg.existing_test_policy == "additive")},
+                tests_additive=self.cfg.existing_test_policy == "additive",
+                permission_label=self.permission_label)},
             {"role": "user", "content": task},
         ]
         transcript.write("start", {"role": "developer", "item": issue.ref, "tools": list(tools),

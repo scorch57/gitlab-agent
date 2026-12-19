@@ -76,6 +76,8 @@ class IssueSource:
         excluded = [l for l in sel.exclude_labels if l in labels]
         if excluded:
             return False, f"has excluded labels {excluded}"
+        if L.awaiting_test_permission in labels and L.allow_test_changes not in labels:
+            return False, f"waiting for a maintainer to add `{L.allow_test_changes}`"
         if issue.ref in active:
             return False, "already running"
         return True, ""

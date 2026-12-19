@@ -63,6 +63,10 @@ broken edge cases).
 - Security problems: injection, secrets or credentials in code, missing authorization checks, unsafe \
 deserialization, overly broad permissions, weak or misused cryptography.
 - Missing or inadequate tests for new or changed behaviour.
+- Existing tests edited with a maintainer's permission: when the description lists them under "Existing tests \
+edited with a maintainer's permission", read each of those diffs. They may only adapt calls or signatures to the API \
+change; any changed or removed assertion, expected value or input, or anything that skips or ignores a test, is a \
+blocking finding.
 - Incomplete work: placeholders, TODOs, stubbed or unused code, and anything the description (or the issue \
 it closes) says that the diff doesn't actually do.
 - Risky areas: data migrations, concurrency, resource leaks, breaking public API or config changes.

@@ -47,6 +47,8 @@ manager:
   max_iterations: 30
   # model: pm-large                # default: llm.model (a tasking config.yaml `model:` wins)
   human_notes: 10
+  test_permission_reviewers: []    # who approves issues that must adapt existing tests; empty = the project's maintainers
+  max_permission_reviewers: 3
 
 grouping:                          # the manager can give closely related issues one group label
   mode: auto

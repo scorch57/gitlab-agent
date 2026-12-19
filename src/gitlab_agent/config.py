@@ -115,6 +115,12 @@ class LabelsSection(BaseModel):
     # replies, reviews, approvals or "ready" changes, and no new issues added to its branch) until the label
     # is removed. On an issue: the developer won't start or finish it.
     human_override: str = "agent::human_override"
+    # Set by a maintainer: the developer may adapt the existing tests named in the issue's "Allowed test edits"
+    # section to an API change (mechanical edits only; see README). Not a state label: it doesn't stop work.
+    allow_test_changes: str = "agent::allow-test-api-changes"
+    # Set by the project manager on an issue that needs that permission: the developer waits until a maintainer
+    # adds allow_test_changes.
+    awaiting_test_permission: str = "agent::awaiting-test-permission"
 
     def state_labels(self) -> list[str]:
         return [self.in_progress, self.review, self.failed, self.needs_info, self.human_override]
@@ -441,6 +447,9 @@ class ManagerSection(BaseModel):
     model: str | None = None           # default: llm.model (tasking config.yaml `model:` wins)
     temperature: float | None = None
     human_notes: int = 10              # latest human comments on the status issue shown to the model
+    # Who reviews issues that need permission to adapt existing tests (usernames). Empty = the project's maintainers.
+    test_permission_reviewers: list[str] = Field(default_factory=list)
+    max_permission_reviewers: int = Field(default=3, ge=1)
 
 
 class LoggingSection(BaseModel):

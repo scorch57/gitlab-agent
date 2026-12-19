@@ -106,6 +106,7 @@ class FakeGitLab(_Server):
         self.job_logs: dict[int, str] = {}                # job id -> log text
         self.retried_jobs: list[int] = []
         self.milestones: dict[int, list[dict[str, Any]]] = {}   # project id -> milestones
+        self.members: dict[int, list[dict[str, Any]]] = {}      # project id -> members (with access_level)
         self.lock = threading.Lock()
         super().__init__(_GitLabHandler)
 
@@ -313,6 +314,8 @@ class _GitLabHandler(_JSONHandler):
             if out.returncode:
                 return 404, {"message": "404 File Not Found"}
             return 200, out.stdout
+        if rest == ["members", "all"] and method == "GET":
+            return 200, app.members.get(pid, [])
         if rest == ["milestones"] and method == "GET":
             state = q.get("state")
             return 200, [m for m in app.milestones.get(pid, []) if not state or m["state"] == state]

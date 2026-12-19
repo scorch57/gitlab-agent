@@ -251,6 +251,33 @@ progress on the issue itself:
 - Ticks persist across retries; the next attempt sees them in the issue and trusts them unless the code disagrees.
 - A failed GitLab update never stops the work. Set `runner.update_issue_checklist: false` to turn it off.
 
+## Letting the developer adapt existing tests (`agent::allow-test-api-changes`)
+
+Existing tests are protected, and an API change the goal requires (a new argument, a renamed item) can still
+break them. A maintainer can allow the developer to adapt exactly those tests, for one issue at a time:
+
+1. **The manager asks.** When creating an issue it passes `existing_test_changes` (one `path::test — what
+   changes and why` per test, optionally `test_substitutions` such as `old(x) => new(x, cfg)`). The issue gets an
+   `## Allowed test edits` section, the label `agent::awaiting-test-permission`, and is assigned to the developer
+   **and** to the project's maintainers (`manager.test_permission_reviewers`, or the members with Maintainer
+   access, at most `manager.max_permission_reviewers`) with a comment asking them to review. The developer skips
+   the issue while that label is on and the approval label is not.
+2. **A maintainer approves** by adding `agent::allow-test-api-changes` (labels.allow_test_changes). To decline,
+   edit the section, close the issue, or add `agent::human_override`. Only a person can add the label: the manager
+   can't set `agent::*` labels, and text in an issue grants nothing without it. The label is re-checked against the
+   live issue, so removing it withdraws the permission.
+3. **The developer works within the scope.** It is told which tests it may adapt and how. The guard accepts an
+   edit to a listed test only if it is mechanical: every assertion survives with the same macro, expected values
+   and logic operators (so no `assert_ne`, no `|| true`, no changed numbers), no original literal is dropped, and
+   nothing skips or ignores the test. With declared substitutions, the edit may also be exactly those
+   substitutions. Any other existing test stays protected.
+4. **The merge request says so.** Its description lists each edited test under "Existing tests edited with a
+   maintainer's permission", and the reviewer is told to check those diffs first.
+
+Without approval, a developer whose API change breaks an existing test is told to `give_up`, naming the tests and
+the exact call or signature that would change, so a maintainer can allow it. The scope is read from the issue
+description, so a maintainer should re-check it if the description is edited after approval.
+
 ## Following up on merge requests
 
 Opening the merge request isn't the end of the developer's job. On every poll, **before**

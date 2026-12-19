@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from ..forge.base import Issue
 from ..tasking import TaskingContext
 
@@ -38,17 +40,23 @@ other branches.
 """
 
 
+REQUEST_PERMISSION = (
+    " If an API change this issue requires breaks an existing test (it no longer compiles or runs because a "
+    "signature changed) and the issue has no maintainer-approved 'Allowed test edits' section, don't edit the test: "
+    "call `give_up` naming each test and exactly which call or signature would change, so a maintainer can allow "
+    "it by adding the label `{permission_label}`."
+)
 EXISTING_TESTS_STRICT = (
     "Tests that already exist on the target branch must not be changed, weakened, skipped or deleted: if one "
     "fails, fix the code (or explain why the test is wrong and leave it unchanged). Tests you added on this "
-    "branch are yours to change."
+    "branch are yours to change." + REQUEST_PERMISSION
 )
 EXISTING_TESTS_ADDITIVE = (
     "Tests that already exist on the target branch may be extended but never reduced: add assertions, cases or "
     "list items (for example another curve in a table) that cover the work you are doing, but every line they "
     "already have must stay exactly as it is, and never skip, ignore or add an early return to one. If one fails, "
     "fix the code (or explain why the test is wrong and leave it unchanged). Tests you added on this branch are "
-    "yours to change."
+    "yours to change." + REQUEST_PERMISSION
 )
 
 CHECKLIST_RULES = """\
@@ -77,6 +85,7 @@ def build_system_prompt(
     tasking: TaskingContext,
     checklist: bool = False,
     tests_additive: bool = False,
+    permission_label: str = "agent::allow-test-api-changes",
 ) -> str:
     parts = [
         BASE_SYSTEM_PROMPT.format(
@@ -86,7 +95,8 @@ def build_system_prompt(
             target_branch=target_branch,
             request_kind=request_kind,
             checklist_rules=CHECKLIST_RULES if checklist else "",
-            existing_tests_rule=EXISTING_TESTS_ADDITIVE if tests_additive else EXISTING_TESTS_STRICT,
+            existing_tests_rule=(EXISTING_TESTS_ADDITIVE if tests_additive else EXISTING_TESTS_STRICT).format(
+                permission_label=permission_label),
         )
     ]
     parts += guidance_sections(tasking)
@@ -112,6 +122,18 @@ def guidance_sections(tasking: TaskingContext) -> list[str]:
     if getattr(tasking, "learned", ""):
         parts.append(tasking.learned)
     return parts
+
+
+def build_permission_section(perm: Any, label: str) -> str:
+    """The task-message section for a maintainer's permission to adapt existing tests."""
+    return (
+        f"## Maintainer-approved edits to existing tests\n"
+        f"A maintainer added the `{label}` label, so you may edit exactly the existing tests below, and only to adapt "
+        "them to the API change this issue requires (new arguments, renamed items, changed signatures). Keep every "
+        "assertion, every expected value and every input value as it is; never skip, ignore or weaken a test. Edits "
+        "to any other existing test are still refused. Name each edited test in your `finish` summary.\n\n"
+        f"{perm.describe()}"
+    )
 
 
 def build_task_message(issue: Issue, tasking: TaskingContext, tool_names: list[str]) -> str:

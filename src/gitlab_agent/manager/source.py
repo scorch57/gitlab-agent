@@ -8,9 +8,28 @@ from typing import Any
 from ..config import Config
 from ..forge.base import Issue
 from ..state import StateStore
+from .prompts import approval_request
 from .goals import Goal, ManagerState, depends_on, fingerprint, load_goals, now
 
 log = logging.getLogger(__name__)
+
+
+def permission_reviewers(cfg: Config, forge: Any, project_id: int | str) -> tuple[list[int], list[str]]:
+    """Who reviews an issue that needs permission to adapt existing tests: the configured users, else the project's
+    maintainers (never the agents themselves). Returns (user ids, usernames)."""
+    m = cfg.manager
+    skip = {u.lstrip("@").lower() for u in m.assign_to}
+    try:
+        if m.test_permission_reviewers:
+            names = [u.lstrip("@") for u in m.test_permission_reviewers]
+            return forge.user_ids(names), names
+        me = forge.whoami().username.lower()
+        found = [(i, n) for i, n in forge.project_maintainers(project_id) if n.lower() not in skip | {me}]
+    except Exception:
+        log.exception("Could not look up who may approve test changes")
+        return [], []
+    found = found[:m.max_permission_reviewers]
+    return [i for i, _ in found], [n for _, n in found]
 
 
 class ManagerSource:
@@ -45,15 +64,21 @@ class ManagerSource:
             if any(d in by_iid and by_iid[d].state != "closed" for d in deps):
                 continue
             try:
-                ids = self.assignee_ids()
+                ids = list(self.assignee_ids())
+                reviewers: list[str] = []
+                if self.cfg.labels.awaiting_test_permission in issue.labels:
+                    rids, reviewers = permission_reviewers(self.cfg, self.forge, issue.project_id)
+                    ids += [i for i in rids if i not in ids]
                 if ids:
                     self.forge.assign_issue(issue, ids)
                 self.forge.update_labels(issue, add=[], remove=[m.blocked_label])
                 issue.labels = [l for l in issue.labels if l != m.blocked_label]
-                issue.assignees = list(m.assign_to)
-                self.forge.comment(issue, "🤖 Every issue this one depends on is closed, so it's ready to be "
-                                          "worked." + (f" Assigned to {', '.join('@' + u.lstrip('@') for u in m.assign_to)}."
-                                                       if ids else ""))
+                issue.assignees = list(m.assign_to) + reviewers
+                text = ("🤖 Every issue this one depends on is closed, so it's ready to be worked." +
+                        (f" Assigned to {', '.join('@' + u.lstrip('@') for u in m.assign_to)}." if m.assign_to else ""))
+                if reviewers:
+                    text += ("\n\n" + approval_request(self.cfg, reviewers))
+                self.forge.comment(issue, text)
                 released.append(issue)
                 log.info("%s: dependencies closed; released", issue.ref)
             except Exception:

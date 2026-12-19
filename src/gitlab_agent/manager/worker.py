@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 from ..agent import DONE, TEXT_ONLY, AgentRunner, Control, Transcript, merge_tools
 from ..agent.loop import TOOL_CALLING_PROBLEM
+from ..agent.test_guard import permission_section
 from ..agent.tools import Tool, ToolError, readonly_tools
 from ..config import Config
 from ..forge.base import Issue
@@ -21,7 +22,8 @@ from ..llm import ToolCall
 from ..state import StateStore
 from ..tasking import project_dir_name, resolve_tasking
 from .goals import Goal, ManagerState, created_marker, fingerprint, norm_title, now, status_marker
-from .prompts import build_manager_system_prompt, build_manager_task, issue_line
+from .prompts import approval_request, build_manager_system_prompt, build_manager_task, issue_line
+from .source import permission_reviewers
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +62,12 @@ CREATE_ISSUE_SCHEMA = {"type": "object", "properties": {
     "labels": {"type": "array", "items": {"type": "string"}},
     "depends_on": {"type": "array", "items": {"type": "integer"},
                    "description": "Issue numbers that must be closed before this one can start"},
+    "existing_test_changes": {"type": "array", "items": {"type": "string"},
+                              "description": "Only if existing tests must be adapted to an API change this issue "
+                                             "makes: one entry per test, `path::test_name — which call changes and "
+                                             "why`. The issue is held for a maintainer's approval."},
+    "test_substitutions": {"type": "array", "items": {"type": "string"},
+                           "description": "Optional exact replacements for those tests: `old code => new code`"},
 }, "required": ["title", "description"]}
 
 
@@ -183,7 +191,8 @@ class ManagerWorker:
             return "\n".join(out)
 
         def create_issue(ctx: Any, title: str, description: str, labels: list[str] | None = None,
-                         depends_on: list[int] | None = None) -> str:
+                         depends_on: list[int] | None = None, existing_test_changes: list[str] | None = None,
+                         test_substitutions: list[str] | None = None) -> str:
             title, description = (title or "").strip(), (description or "").strip()
             if not title or len(title) > 200:
                 raise ToolError("Give a specific title of at most 200 characters.")
@@ -209,6 +218,18 @@ class ManagerWorker:
                 raise ToolError("Unknown issue number(s) in depends_on: " + ", ".join(f"#{d}" for d in unknown))
             blocked = [d for d in deps if by_iid[d].state != "closed"]
 
+            test_entries = [str(e).strip() for e in (existing_test_changes or []) if str(e).strip()]
+            subs = [str(x).strip() for x in (test_substitutions or []) if str(x).strip()]
+            if test_entries:
+                bad = [e for e in test_entries if "::" not in e.split(" — ")[0].split(": ")[0]]
+                if bad:
+                    raise ToolError("Write each existing_test_changes entry as `path::test_name — which call changes "
+                                    "and why`. Not understood: " + "; ".join(bad[:3]))
+                if len(test_entries) > 10:
+                    raise ToolError("At most 10 existing tests per issue; split the work.")
+                if any("=>" not in x for x in subs):
+                    raise ToolError("Write each test_substitutions entry as `old code => new code`.")
+                description = f"{description}\n\n{permission_section(test_entries, subs, cfg.labels.allow_test_changes)}"
             kept = []
             protected = ("agent::", "agent-pm::")
             for label in labels or []:
@@ -222,8 +243,13 @@ class ManagerWorker:
                     continue
                 kept.append(label)
             final_labels = list(dict.fromkeys([*m.labels, *kept, m.created_label]
-                                              + ([m.blocked_label] if blocked else [])))
+                                              + ([m.blocked_label] if blocked else [])
+                                              + ([cfg.labels.awaiting_test_permission] if test_entries else [])))
             assignees = [] if blocked else self._assignee_ids()
+            reviewers: list[str] = []
+            if test_entries and not blocked:
+                reviewer_ids, reviewers = permission_reviewers(cfg, self.forge, goal.project_id)
+                assignees = list(assignees) + [i for i in reviewer_ids if i not in assignees]
             dep_text = (" · starts after " + ", ".join(f"#{d}" for d in deps)) if deps else ""
             body = (f"{description}\n\n---\n<sub>Created by 🤖 {cfg.agent.name} (project manager) for the goal "
                     f"“{goal.title}”{dep_text}</sub>\n{created_marker(goal, deps)}")
@@ -237,6 +263,14 @@ class ManagerWorker:
                                                 assignee_ids=assignees or None)
                 if goal.milestone and not issue.milestone:
                     issue.milestone = goal.milestone.title
+            if test_entries and not blocked and not dry_run:
+                try:
+                    self.forge.comment(issue, approval_request(cfg, reviewers) if reviewers else
+                                       "🤖 This issue needs a maintainer's approval to adapt existing tests, but I "
+                                       "couldn't find a maintainer to assign. Please review the **Allowed test edits** "
+                                       f"section and, if you agree, add the label `{cfg.labels.allow_test_changes}`.")
+                except Exception:
+                    log.exception("Could not ask for approval on %s", issue.ref)
             issues.append(issue)
             created.append(issue)
             transcript.write("issue_created", {"iid": issue.iid, "title": title, "labels": final_labels,
@@ -247,6 +281,10 @@ class ManagerWorker:
                          + ", ".join(f"#{d}" for d in blocked) + " close; it's handed over automatically then.")
             elif m.assign_to:
                 note += " — assigned to " + ", ".join("@" + u.lstrip("@") for u in m.assign_to)
+            if test_entries:
+                note += (f" — needs a maintainer's approval first (label `{cfg.labels.awaiting_test_permission}`"
+                         + (f"; asked {', '.join('@' + r for r in reviewers)}" if reviewers else "") + "); the developer "
+                         "won't start until it's approved.")
             if dropped_labels:
                 note += ". Labels you may not set were dropped: " + ", ".join(sorted(dropped_labels))
             return note

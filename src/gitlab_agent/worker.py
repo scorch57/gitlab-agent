@@ -10,6 +10,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .checklist import IssueChecklist
+from .test_permission import current_permission, permission_note
 from .agent import COMPLETED, GAVE_UP, AgentResult, AgentRunner
 from .agent.tools.base import ToolContext, scrubbed_env
 from .config import Config
@@ -205,12 +206,32 @@ class IssueWorker:
                     f"leaving it for a person now. Remove the `{L.failed}` label to have me try again.")
         return text + "\n" + marker(kind, used.get(kind, 0), reason)
 
-    def _tests_check(self, gw: GitWorkspace, base: str | None, target: str) -> Any:
+    def _grant(self, gw: GitWorkspace, issue: Issue) -> Any:
+        """A maintainer's permission to adapt existing tests (label + scope on the live issue), recorded on `gw`."""
+        perm = current_permission(self.forge, issue, self.cfg.labels.allow_test_changes)
+        gw.test_permission = perm            # type: ignore[attr-defined]
+        return perm
+
+    def _permitted_note(self, gw: GitWorkspace, base: str | None) -> str:
+        """Merge request text naming existing tests that were edited under such a permission."""
+        if not base or not getattr(gw, "test_permission", None):
+            return ""
+        done: list[tuple[str, str]] = []
+        try:
+            gw.protected_test_changes(base, self.cfg.runner.test_file_patterns,
+                                      additive=self.cfg.runner.existing_test_policy == "additive", permitted_out=done)
+        except Exception:
+            log.exception("Could not list the permitted test edits")
+        return permission_note(done, self.cfg.labels.allow_test_changes)
+
+    def _tests_check(self, gw: GitWorkspace, base: str | None, target: str, issue: Issue | None = None) -> Any:
         """Finish-time check that tests existing on `target` are untouched (runner.protect_existing_tests)."""
         if not base or not self.cfg.runner.protect_existing_tests:
             return None
 
         def check() -> str | None:
+            if issue is not None:
+                self._grant(gw, issue)       # re-read: a maintainer may have withdrawn the label meanwhile
             found = gw.protected_test_changes(base, self.cfg.runner.test_file_patterns,
                                               additive=self.cfg.runner.existing_test_policy == "additive")
             if not found:
@@ -381,6 +402,7 @@ class IssueWorker:
         resume_context = self._restore(issue, gw, url, resumed)
         tasking = self._prepare(issue, gw)
 
+        test_permission = self._grant(gw, issue)
         result = self.runner.run(
             issue=issue, workspace=gw.path, branch=branch, target_branch=target,
             request_kind=self.request_kind, tasking=tasking,
@@ -388,7 +410,8 @@ class IssueWorker:
             has_changes=lambda: bool(gw.changed_files()),
             previous_handoff=self.state.load_handoff(issue.ref),
             branch_context=resume_context,
-            finish_check=self._tests_check(gw, gw.base_sha, target),
+            test_permission=test_permission,
+            finish_check=self._tests_check(gw, gw.base_sha, target, issue),
             planning=cfg.planning,
             checklist=(IssueChecklist(self.forge, issue)
                        if cfg.runner.update_issue_checklist and not dry_run else None),
@@ -422,6 +445,7 @@ class IssueWorker:
         if reverted:
             description += ("\n> **Note:** changes to these protected paths were discarded by policy: "
                             + ", ".join(f"`{p}`" for p in reverted) + "\n")
+        description += self._permitted_note(gw, getattr(gw, "tests_base", None))
         description += f"\n---\n{self._footer(result)}\n"
         me = self.forge.whoami()
         reviewers = [issue.author_id] if sub.request_review_from_issue_author and issue.author_id not in (0, me.id) else []
@@ -475,6 +499,7 @@ class IssueWorker:
         )
         if resume_context:
             context += "\n\n" + resume_context
+        test_permission = self._grant(gw, issue)
         result = self.runner.run(
             issue=issue, workspace=gw.path, branch=mr.source_branch, target_branch=mr.target_branch,
             request_kind=self.request_kind, tasking=tasking,
@@ -482,7 +507,8 @@ class IssueWorker:
             has_changes=lambda: bool(gw.changed_files()),
             previous_handoff=self.state.load_handoff(issue.ref),
             branch_context=context,
-            finish_check=self._tests_check(gw, tests_base, mr.target_branch),
+            test_permission=test_permission,
+            finish_check=self._tests_check(gw, tests_base, mr.target_branch, issue),
             planning=cfg.planning,
         )
         if self._taken_over(issue, mr):
@@ -505,7 +531,8 @@ class IssueWorker:
         # fast-forward only: never rewrite the MR's existing commits; if someone pushed meanwhile, replay on top
         gw.push(src.clone_url, force=False, rebase_on_reject=cfg.runner.rebase_on_push_rejection)
         self._pushed(issue, gw)
-        self.forge.update_mr_description(mr, self._redact(self._extended_description(mr, issue, result, stat, reverted)))
+        self.forge.update_mr_description(mr, self._redact(self._extended_description(
+            mr, issue, result, stat, reverted, self._permitted_note(gw, tests_base))))
         self.forge.comment_mr(mr, self._redact(
             f"### 🤖 Added {issue.ref}: {issue.title}\n\nThis merge request now also implements {issue.ref}, because "
             f"{home.reason}.\n\n{result.summary[:2000]}\n\n```\n{stat}\n```\n\n---\n{self._footer(result)}"))
@@ -517,7 +544,8 @@ class IssueWorker:
         return Outcome(MR_EXTENDED, issue.ref, mr_url=mr.web_url, agent=result,
                        detail=f"added to {mr.ref} ({home.how}): {home.reason}"), gw, result
 
-    def _extended_description(self, mr, issue: Issue, result: AgentResult, stat: str, reverted: list[str]) -> str:
+    def _extended_description(self, mr, issue: Issue, result: AgentResult, stat: str, reverted: list[str],
+                              permitted: str = "") -> str:
         desc = mr.description or ""
         refs = list(LINKED_ISSUE_RX.finditer(desc))
         line = f"Closes {issue.ref}"
@@ -532,6 +560,7 @@ class IssueWorker:
         if reverted:
             section += ("\n> **Note:** changes to these protected paths were discarded by policy: "
                         + ", ".join(f"`{p}`" for p in reverted) + "\n")
+        section += permitted
         marker = "\n---\n🤖"
         cut = desc.rfind(marker)   # keep the footer last
         return (desc[:cut] + section + desc[cut:]) if cut != -1 else desc + section
