@@ -369,6 +369,14 @@ class GitLabForge(_ReviewMixin):
         self.gl.projects.get(issue.project_id, lazy=True).issues.update(issue.iid, {"description": description})
         issue.description = description
 
+    def update_issue_title(self, issue: Issue, title: str) -> None:
+        self.gl.projects.get(issue.project_id, lazy=True).issues.update(issue.iid, {"title": title})
+        issue.title = title
+
+    def close_issue(self, issue: Issue) -> None:
+        self.gl.projects.get(issue.project_id, lazy=True).issues.update(issue.iid, {"state_event": "close"})
+        issue.state = "closed"
+
     def list_milestones(self, project: str | int) -> list[Milestone]:
         return [Milestone(id=int(m.id), iid=int(m.iid), title=m.title or "", description=m.description or "",
                           due_date=getattr(m, "due_date", "") or "", state=getattr(m, "state", "active"))

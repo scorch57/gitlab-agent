@@ -49,6 +49,13 @@ manager:
   human_notes: 10
   test_permission_reviewers: []    # who approves issues that must adapt existing tests; empty = the project's maintainers
   max_permission_reviewers: 3
+  # Obsolete issues the manager created (superseded, already satisfied by the code, no longer needed):
+  #   close = it closes them with a comment giving the reason (a person can reopen);  flag = it only labels them
+  #   obsolete_label for a maintainer to close;  off = it can't change issues. It never touches issues with work
+  #   started (state label, open or merged MR), agent::human_override ones, or ones it didn't create.
+  obsolete_issues: close
+  obsolete_label: agent-pm::obsolete
+  max_issue_changes_per_cycle: 5
 
 grouping:                          # the manager can give closely related issues one group label
   mode: auto

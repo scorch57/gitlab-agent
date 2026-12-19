@@ -4,6 +4,7 @@ missing issues (guarded) -> update the goal's status issue."""
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,7 +22,7 @@ from ..learning import LearningStore
 from ..llm import ToolCall
 from ..state import StateStore
 from ..tasking import project_dir_name, resolve_tasking
-from .goals import Goal, ManagerState, created_marker, fingerprint, norm_title, now, status_marker
+from .goals import CREATED_RX, Goal, ManagerState, created_marker, depends_on as issue_deps, fingerprint, norm_title, now, status_marker
 from .prompts import approval_request, build_manager_system_prompt, build_manager_task, issue_line
 from .source import permission_reviewers
 
@@ -56,6 +57,18 @@ LIST_ISSUES_SCHEMA = {"type": "object", "properties": {
     "whole_project": {"type": "boolean", "description": "Include issues outside this goal's milestone"},
 }, "required": []}
 READ_ISSUE_SCHEMA = {"type": "object", "properties": {"iid": {"type": "integer"}}, "required": ["iid"]}
+UPDATE_ISSUE_SCHEMA = {"type": "object", "properties": {
+    "iid": {"type": "integer"},
+    "title": {"type": "string", "description": "New title (omit to keep it)"},
+    "description": {"type": "string", "description": "The complete new description (omit to keep it). Replaces "
+                    "the old text, so include everything that still applies."},
+    "reason": {"type": "string", "description": "Why the issue changes; posted as a comment"},
+}, "required": ["iid", "reason"]}
+CLOSE_ISSUE_SCHEMA = {"type": "object", "properties": {
+    "iid": {"type": "integer"},
+    "reason": {"type": "string", "description": "Why the issue is obsolete: superseded by #N, already satisfied by "
+               "the code on the default branch (name the file), or no longer needed for the goal"},
+}, "required": ["iid", "reason"]}
 CREATE_ISSUE_SCHEMA = {"type": "object", "properties": {
     "title": {"type": "string"},
     "description": {"type": "string", "description": "Markdown: context, what to build, acceptance criteria, tests"},
@@ -289,13 +302,125 @@ class ManagerWorker:
                 note += ". Labels you may not set were dropped: " + ", ".join(sorted(dropped_labels))
             return note
 
+        # ---------------------------------------------------------- changing issues the manager created
+        changes = {"left": m.max_issue_changes_per_cycle}
+        work_cache: dict[str, list[Any]] = {}
+
+        def work_started(issue: Issue) -> str | None:
+            """Why an issue can't be changed any more, or None when it is still untouched."""
+            if not goal.created_by_me(issue):
+                return "you didn't create it; only issues created by you can be changed"
+            if issue.iid < 0:
+                return None
+            if cfg.labels.human_override in issue.labels:
+                return f"a person took it over (`{cfg.labels.human_override}`)"
+            started = [l for l in issue.labels if l in cfg.labels.state_labels()]
+            if started:
+                return "work on it has started (" + ", ".join(f"`{l}`" for l in started) + ")"
+            if cfg.labels.allow_test_changes in issue.labels or cfg.labels.awaiting_test_permission in issue.labels:
+                return "a maintainer is reviewing or has approved its allowed test edits; leave it as written"
+            if "mrs" not in work_cache:
+                found = [mr for mr in self.forge.list_open_merge_requests() if mr.project_id == goal.project_id]
+                found += self.forge.list_merged_merge_requests(goal.project_path, limit=200)
+                work_cache["mrs"] = found
+            rx = re.compile(rf"(?:^|/)(?:wip/issue-)?{issue.iid}(?:-|$)")
+            ref = re.compile(rf"(?<![\w/])#{issue.iid}(?!\d)")
+            for mr in work_cache["mrs"]:
+                if rx.search(mr.source_branch or "") or ref.search(mr.description or ""):
+                    return f"it already has a merge request (!{mr.iid})"
+            return None
+
+        def change_target(iid: Any, reason: str) -> Issue:
+            issue = next((i for i in issues if i.iid == int(iid)), None)
+            if issue is None:
+                raise ToolError(f"There is no issue #{iid} in {goal.project_path}.")
+            if not (reason or "").strip() or len(reason.strip()) < 15:
+                raise ToolError("Give a specific reason (what makes this change necessary).")
+            if issue.state != "opened":
+                raise ToolError(f"#{issue.iid} is already closed.")
+            if goal.is_status_issue(issue):
+                raise ToolError("That is the status issue; you can't change it this way.")
+            why = work_started(issue)
+            if why:
+                raise ToolError(f"You can't change #{issue.iid}: {why}. If it is wrong, say so under `questions` "
+                                "in your status report and a person will decide.")
+            if changes["left"] <= 0:
+                raise ToolError(f"You've changed the maximum of {m.max_issue_changes_per_cycle} issue(s) this "
+                                f"cycle. Mention the rest under `remaining` or `questions`.")
+            return issue
+
+        def update_issue(ctx: Any, iid: int, reason: str, title: str = "", description: str = "") -> str:
+            issue = change_target(iid, reason)
+            title, description = (title or "").strip(), (description or "").strip()
+            if not title and not description:
+                raise ToolError("Nothing to change: give a new title and/or a new description.")
+            if title and (len(title) > 200 or (norm_title(title) != norm_title(issue.title) and any(
+                    norm_title(o.title) == norm_title(title) for o in issues if o is not issue))):
+                raise ToolError("Give a specific title of at most 200 characters that no other issue has.")
+            body = issue.description or ""
+            if description:
+                if len(description) < 80:
+                    raise ToolError("The description is too thin. Include context, what to build, acceptance "
+                                    "criteria and the tests expected.")
+                if "## Allowed test edits" in body:
+                    raise ToolError("This issue asks for permission to adapt existing tests; don't rewrite it. "
+                                    "Create a new issue instead if the plan changed.")
+                cut = body.find("\n---\n<sub>Created by")
+                tail = body[cut:] if cut >= 0 else "\n\n" + created_marker(goal, issue_deps(issue))
+                if not CREATED_RX.search(tail):
+                    tail += "\n" + created_marker(goal, issue_deps(issue))
+                body = f"{description}\n{tail}"
+            if not dry_run:
+                if title:
+                    self.forge.update_issue_title(issue, title)
+                if description:
+                    self.forge.update_issue_description(issue, self._redact(body))
+                self.forge.comment(issue, self._redact(f"🤖 I revised this issue before any work started: {reason.strip()}"))
+            else:
+                issue.title, issue.description = title or issue.title, body
+            changes["left"] -= 1
+            transcript.write("issue_updated", {"iid": issue.iid, "title": title, "reason": reason})
+            return f"Updated #{issue.iid}" + (f" (new title: {title})" if title else "") + "."
+
+        def close_issue(ctx: Any, iid: int, reason: str) -> str:
+            issue = change_target(iid, reason)
+            dependents = [o.iid for o in issues if o.state == "opened" and o is not issue and issue.iid in issue_deps(o)]
+            if dependents:
+                raise ToolError(f"Open issue(s) {', '.join('#' + str(d) for d in dependents)} depend on #{issue.iid}; "
+                                "closing it would hand them to the developers early. Leave it and explain under "
+                                "`questions`.")
+            flag = m.obsolete_issues == "flag"
+            text = (f"🤖 This issue looks obsolete: {reason.strip()}\n\n" + (
+                f"A maintainer should confirm and close it (I added `{m.obsolete_label}`)." if flag else
+                "I closed it. Reopen it if I got that wrong."))
+            if not dry_run:
+                self.forge.comment(issue, self._redact(text))
+                if flag:
+                    self.forge.update_labels(issue, [m.obsolete_label], [])
+                    issue.labels.append(m.obsolete_label)
+                else:
+                    self.forge.close_issue(issue)
+            elif not flag:
+                issue.state = "closed"
+            changes["left"] -= 1
+            transcript.write("issue_closed", {"iid": issue.iid, "reason": reason, "flag": flag})
+            return (f"Flagged #{issue.iid} as obsolete for a maintainer to close." if flag
+                    else f"Closed #{issue.iid}.")
+
         base = readonly_tools(False, cfg.runner.denied_command_patterns) + [
             Tool("list_issues", "List the project's issues (this goal's by default).", LIST_ISSUES_SCHEMA, list_issues),
             Tool("read_issue", "Read one issue: description and latest comments.", READ_ISSUE_SCHEMA, read_issue),
             Tool("create_issue", "Create an issue for work the goal still needs.", CREATE_ISSUE_SCHEMA, create_issue),
             SUBMIT_STATUS_TOOL,
         ]
-        tools = merge_tools(base, tasking, {SUBMIT_STATUS, "create_issue", "list_issues", "read_issue"})
+        if m.obsolete_issues != "off" and m.max_issue_changes_per_cycle > 0:
+            base[-1:-1] = [
+                Tool("update_issue", "Reword an issue you created, before any work on it has started.",
+                     UPDATE_ISSUE_SCHEMA, update_issue),
+                Tool("close_issue", "Retire an obsolete issue you created (superseded, already satisfied, or no "
+                     "longer needed), before any work on it has started.", CLOSE_ISSUE_SCHEMA, close_issue)]
+        tools = merge_tools(base, tasking, {SUBMIT_STATUS, "create_issue", "list_issues", "read_issue",
+                                            "update_issue", "close_issue"})
         report: dict[str, Any] = {}
         pushback = {"left": 2}
 
@@ -323,7 +448,8 @@ class ManagerWorker:
         previous = self.store.get(goal.state_key)
         system = "\n\n".join([build_manager_system_prompt(
             cfg.agent.name, goal, m.max_new_issues_per_cycle, m.max_open_created_issues,
-            cfg.grouping.group_label_prefix if cfg.grouping.mode != "off" else None),
+            cfg.grouping.group_label_prefix if cfg.grouping.mode != "off" else None,
+            maintenance=m.obsolete_issues if m.max_issue_changes_per_cycle > 0 else "off"),
             *self._guidance(tasking)])
         task = build_manager_task(goal, issues, head=head, previous=previous, human_notes=human_notes,
                                   open_created=open_created(), per_cycle=m.max_new_issues_per_cycle,

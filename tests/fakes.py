@@ -331,6 +331,10 @@ class _GitLabHandler(_JSONHandler):
             if len(rest) == 2 and method == "PUT":
                 if "description" in body:
                     issue["description"] = body["description"]
+                if "title" in body:
+                    issue["title"] = body["title"]
+                if body.get("state_event") == "close":
+                    issue["state"] = "closed"
                 if "assignee_ids" in body:
                     ids = body["assignee_ids"] if isinstance(body["assignee_ids"], list) else [body["assignee_ids"]]
                     everyone = [app.user, app.alice, *app.tokens.values()]

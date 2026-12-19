@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..forge.base import Issue
-from .goals import Goal
+from .goals import Goal, norm_title
 
 MANAGER_SYSTEM = """\
 You are {agent_name}, the project manager for the GitLab project {project}. You know the end goal below and \
@@ -35,7 +35,7 @@ Use this sparingly, for mechanical call or signature adaptations only: never to 
 what a test expects or drop coverage.
 - Order work with `depends_on` (issue numbers). An issue with open dependencies is held back and handed to the \
 developers automatically once they close, so foundation work goes first.
-{grouping_rule}- Don't create issues for things a human must decide; put those in `questions` in your status.
+{grouping_rule}{maintenance_rule}- Don't create issues for things a human must decide; put those in `questions` in your status.
 - Never duplicate an existing issue, open or closed. If closed work turned out incomplete, create a follow-up \
 issue that says what is still missing and links the closed one.
 - You can create at most {per_cycle} issues this cycle, and at most {max_open} of your issues may be open \
@@ -49,11 +49,36 @@ GROUPING_RULE = ("- Closely related issues that should share one branch and merg
                  "variants of the same thing) get the same group label: `{prefix}<name>`.\n")
 
 
+MAINTENANCE_RULE = (
+    "- Keep your backlog honest. Each cycle, check the open issues you created against the goal and the code: "
+    "if the plan changed, reword an untouched one with `update_issue`; if one became obsolete (another issue "
+    "covers it, the code on the default branch already satisfies it, or the goal no longer needs it), "
+    "{retire}. This works only for issues you created that nobody has started (no state label, no merge request, "
+    "not taken over by a person); anything else is refused, so mention it under `questions` instead. Never retire an "
+    "issue because it is hard or slow, only because it is no longer needed, and give a concrete reason. If work "
+    "on an issue is nearly done but the plan shifted, leave it and create a follow-up.\n")
+RETIRE = {"close": "close it with `close_issue` (a reason is posted as a comment)",
+          "flag": "flag it with `close_issue` (it only labels it obsolete for a maintainer to confirm and close)"}
+
+
 def build_manager_system_prompt(agent_name: str, goal: Goal, per_cycle: int, max_open: int,
-                                grouping_prefix: str | None) -> str:
+                                grouping_prefix: str | None, maintenance: str = "off") -> str:
     return MANAGER_SYSTEM.format(
         agent_name=agent_name, project=goal.project_path, per_cycle=per_cycle, max_open=max_open,
-        grouping_rule=GROUPING_RULE.format(prefix=grouping_prefix) if grouping_prefix else "")
+        grouping_rule=GROUPING_RULE.format(prefix=grouping_prefix) if grouping_prefix else "",
+        maintenance_rule=MAINTENANCE_RULE.format(retire=RETIRE[maintenance]) if maintenance in RETIRE else "")
+
+
+def overlapping(issues: list[Issue], threshold: float = 0.6) -> list[tuple[int, int]]:
+    """Pairs of open issues whose titles share most of their words: candidates for one being obsolete."""
+    words = {i.iid: set(norm_title(i.title).split()) for i in issues if i.state == "opened"}
+    ids, pairs = sorted(words), []
+    for n, a in enumerate(ids):
+        for b in ids[n + 1:]:
+            union = words[a] | words[b]
+            if union and len(words[a] & words[b]) / len(union) >= threshold:
+                pairs.append((a, b))
+    return pairs
 
 
 def approval_request(cfg: Any, reviewers: list[str]) -> str:
@@ -102,6 +127,10 @@ def build_manager_task(goal: Goal, issues: list[Issue], *, head: str, previous: 
         for n in human_notes:
             lines.append(f"- @{n.author_username} ({n.created_at}): {n.body.strip()[:1500]}")
         lines.append("")
+    pairs = overlapping([i for i in mine if goal.created_by_me(i)])
+    if pairs:
+        lines += ["## Possible overlaps (open issues you created with very similar titles; check whether one is "
+                  "obsolete)", *[f"- #{a} and #{b}" for a, b in pairs[:10]], ""]
     room = max(0, min(per_cycle, max_open - open_created))
     lines.append(f"You have {open_created} open issue(s) of your own for this goal, so you can create up to {room} "
                  "issue(s) this cycle." + (" Don't create any; report status only." if room == 0 else ""))

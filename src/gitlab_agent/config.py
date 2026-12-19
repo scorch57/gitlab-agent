@@ -450,6 +450,14 @@ class ManagerSection(BaseModel):
     # Who reviews issues that need permission to adapt existing tests (usernames). Empty = the project's maintainers.
     test_permission_reviewers: list[str] = Field(default_factory=list)
     max_permission_reviewers: int = Field(default=3, ge=1)
+    # Issues the manager created that became obsolete (superseded, already satisfied by the code, no longer needed):
+    #   close = it may close them (with a comment giving the reason); flag = it only labels them
+    #   `obsolete_label` and comments, and a person closes them; off = it can't change issues at all.
+    # It never touches issues that have work started (state labels, an open or merged MR), `human_override` ones,
+    # or issues it didn't create. It may also reword an untouched issue of its own (`update_issue`).
+    obsolete_issues: Literal["close", "flag", "off"] = "close"
+    obsolete_label: str = "agent-pm::obsolete"
+    max_issue_changes_per_cycle: int = Field(default=5, ge=0)
 
 
 class LoggingSection(BaseModel):

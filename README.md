@@ -607,6 +607,23 @@ manager:
 `gitlab-agent process <project> 0 --dry-run` runs one cycle for the project goal (or pass a milestone's
 iid) without creating or changing anything.
 
+### Retiring and rewording its own issues
+
+The manager can keep its backlog honest with two more tools, `update_issue` (new title and/or description, with a
+reason posted as a comment) and `close_issue` (a reason is required and posted as a comment). They work only on
+issues the manager created that nobody has started, and are refused when the issue
+
+- wasn't created by the manager, or is the status issue;
+- has a state label (`agent::in-progress`, `agent::review`, `agent::failed`, `agent::needs-info`) or `agent::human_override`;
+- has an open or merged merge request, or carries a test-permission label (a maintainer is judging its exact text);
+- is a dependency of another open issue (closing it would hand that one to the developers early);
+- would exceed `manager.max_issue_changes_per_cycle` (default 5).
+
+When it wants to change something it can't, it says so under `questions` in the status issue.
+`manager.obsolete_issues` chooses the behaviour: `close` (default; reopen if it was wrong), `flag` (it only adds
+`agent-pm::obsolete` and a comment for a maintainer to confirm and close) or `off` (no tools). Each cycle the task
+message also lists open issues with very similar titles as candidates for one being obsolete.
+
 ## Reviewer role
 
 A second deployment of the same image with `agent.role: reviewer`. Use `config/reviewer.yaml`

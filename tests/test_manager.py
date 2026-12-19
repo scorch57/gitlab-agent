@@ -218,3 +218,73 @@ def test_dry_run_creates_nothing(make_config, gitlab, tmp_path):
         assert "would be created by you" in tool_results(llm.requests[-1])[-1]
     finally:
         llm.close()
+
+
+# ---------------------------------------------------------------- retiring obsolete issues
+def _own(gitlab, iid, title, labels=(), assignees=()):
+    gitlab.add_issue(1, iid, title, "Part of the goal. " + "x" * 80 + "\n\n---\n<sub>Created by 🤖</sub>\n"
+                     "<!-- gitlab-agent:pm goal=project -->", labels=list(labels))
+
+
+def test_manager_closes_an_obsolete_issue_it_created(build, gitlab, tmp_path):
+    _own(gitlab, 1, "Add greet()")
+    _own(gitlab, 2, "Add greet() function")
+    script = [[("close_issue", {"iid": 2, "reason": "Duplicate of #1, which covers greet()."})],
+              [("submit_status", STATUS)]]
+    service, _, _, cfg, llm = manager(build, script, tmp_path)
+    service.run_once()
+    assert gitlab.issues[(1, 2)]["state"] == "closed" and gitlab.issues[(1, 1)]["state"] == "opened"
+    assert any("looks obsolete" in c and "Duplicate of #1" in c for c in gitlab.comments(1, 2))
+    first = llm.requests[0]
+    assert {"update_issue", "close_issue"} <= set(tool_names(first))
+    assert "#1 and #2" in first["messages"][1]["content"]
+    assert "Closed #2" in tool_results(llm.requests[1])[-1]
+
+
+def test_manager_cannot_touch_started_foreign_or_depended_on_issues(build, gitlab, tmp_path):
+    _own(gitlab, 1, "Started work", labels=["agent::in-progress"])
+    gitlab.add_issue(1, 2, "Written by a person", "Not ours")
+    _own(gitlab, 3, "Foundation")
+    gitlab.add_issue(1, 4, "Needs foundation", "Part of the goal. " + "y" * 80 +
+                     "\n<!-- gitlab-agent:pm goal=project depends=3 -->", labels=["agent-pm::created"])
+    reason = "No longer needed for the goal."
+    script = [[("close_issue", {"iid": 1, "reason": reason})], [("close_issue", {"iid": 2, "reason": reason})],
+              [("close_issue", {"iid": 3, "reason": reason})], [("submit_status", STATUS)]]
+    service, _, _, cfg, llm = manager(build, script, tmp_path)
+    service.run_once()
+    assert all(gitlab.issues[(1, i)]["state"] == "opened" for i in (1, 2, 3))
+    assert "work on it has started" in tool_results(llm.requests[1])[-1]
+    assert "didn't create it" in tool_results(llm.requests[2])[-1]
+    assert "depend on #3" in tool_results(llm.requests[3])[-1]
+
+
+def test_manager_flags_instead_of_closing_in_flag_mode(build, gitlab, tmp_path):
+    _own(gitlab, 1, "Add greet()")
+    script = [[("close_issue", {"iid": 1, "reason": "The code on main already provides greet()."})],
+              [("submit_status", STATUS)]]
+    service, _, _, cfg, llm = manager(build, script, tmp_path, manager__obsolete_issues="flag")
+    service.run_once()
+    issue = gitlab.issues[(1, 1)]
+    assert issue["state"] == "opened" and "agent-pm::obsolete" in issue["labels"]
+    assert any("maintainer should confirm" in c for c in gitlab.comments(1, 1))
+
+
+def test_manager_rewords_an_untouched_issue_and_keeps_its_marker(build, gitlab, tmp_path):
+    _own(gitlab, 1, "Add greet()")
+    new = "Part of the goal. Provide greet(name) returning 'Hello, <name>!' and also handle empty names.\n\n- [ ] works"
+    script = [[("update_issue", {"iid": 1, "reason": "The goal now requires empty-name handling.",
+                                 "description": new, "title": "Add greet() with empty-name handling"})],
+              [("submit_status", STATUS)]]
+    service, _, _, cfg, llm = manager(build, script, tmp_path)
+    service.run_once()
+    issue = gitlab.issues[(1, 1)]
+    assert issue["title"] == "Add greet() with empty-name handling" and "empty names" in issue["description"]
+    assert "<!-- gitlab-agent:pm goal=project -->" in issue["description"]
+    assert any("revised this issue" in c for c in gitlab.comments(1, 1))
+
+
+def test_issue_maintenance_can_be_turned_off(build, gitlab, tmp_path):
+    _own(gitlab, 1, "Add greet()")
+    service, _, _, cfg, llm = manager(build, [[("submit_status", STATUS)]], tmp_path, manager__obsolete_issues="off")
+    service.run_once()
+    assert not {"update_issue", "close_issue"} & set(tool_names(llm.requests[0]))
