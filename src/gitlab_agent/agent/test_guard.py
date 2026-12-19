@@ -43,6 +43,7 @@ class Violation:
     path: str
     test: str | None      # test function name, or None for file-level problems
     kind: str             # "changed" | "removed" | "file deleted" | "lines changed"
+    key: str | None = None    # the test's key in the file (name, or name#2 for a repeated name)
 
     def describe(self) -> str:
         if self.test:
@@ -134,44 +135,50 @@ def _rust_preamble_start(src: str, attr_start: int) -> int:
     return start
 
 
-def _rust_tests(src: str) -> dict[str, str]:
-    tests: dict[str, str] = {}
+def _rust_spans(src: str) -> list[tuple[str, int, int]]:
+    out = []
     for m in _RUST_TEST_ATTR.finditer(src):
         fn = _RUST_FN.search(src, m.end())
         if not fn:
             continue
         span = _brace_body(src, fn.end(), _skip_rust_literal)
         if span:
-            _add(tests, fn.group(1), src[_rust_preamble_start(src, m.start()):span[1] + 1])
-    return tests
+            out.append((fn.group(1), _rust_preamble_start(src, m.start()), span[1] + 1))
+    return out
 
 
-def _python_tests(src: str) -> dict[str, str]:
-    tests: dict[str, str] = {}
-    lines = src.splitlines()
+def _python_spans(src: str) -> list[tuple[str, int, int]]:
+    out = []
+    lines = src.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line))
+    text_lines = [l.rstrip("\r\n") for l in lines]
     starts = {src[:m.start()].count("\n"): m for m in _PY_TEST.finditer(src)}
     for idx, m in starts.items():
         indent = len(m.group(1).expandtabs())
         end = idx + 1
-        while end < len(lines):
-            line = lines[end]
+        while end < len(text_lines):
+            line = text_lines[end]
             if line.strip() and len(line) - len(line.lstrip()) <= indent and not line.lstrip().startswith(")"):
                 break
             end += 1
+        while end > idx + 1 and not text_lines[end - 1].strip():      # trailing blank lines aren't the test's
+            end -= 1
         top = idx
-        while top > 0 and lines[top - 1].strip().startswith("@"):      # decorators (pytest marks ...)
+        while top > 0 and text_lines[top - 1].strip().startswith("@"):      # decorators (pytest marks ...)
             top -= 1
-        _add(tests, m.group(2), "\n".join(lines[top:end]))
-    return tests
+        out.append((m.group(2), offsets[top], offsets[end - 1] + len(text_lines[end - 1])))
+    return out
 
 
-def _go_tests(src: str) -> dict[str, str]:
-    tests: dict[str, str] = {}
+def _go_spans(src: str) -> list[tuple[str, int, int]]:
+    out = []
     for m in _GO_TEST.finditer(src):
         span = _brace_body(src, m.end(), _skip_go_literal)
         if span:
-            _add(tests, m.group(1), src[m.start():span[1] + 1])
-    return tests
+            out.append((m.group(1), m.start(), span[1] + 1))
+    return out
 
 
 def _add(tests: dict[str, str], name: str, body: str) -> None:
@@ -181,13 +188,29 @@ def _add(tests: dict[str, str], name: str, body: str) -> None:
     tests[key] = body
 
 
-EXTRACTORS: dict[str, Callable[[str], dict[str, str]]] = {".rs": _rust_tests, ".py": _python_tests, ".go": _go_tests}
+SPANNERS: dict[str, Callable[[str], list[tuple[str, int, int]]]] = {
+    ".rs": _rust_spans, ".py": _python_spans, ".go": _go_spans}
+
+
+def test_spans(path: str, src: str) -> dict[str, tuple[int, int]] | None:
+    """Test functions in a file: key (name, or name#2 for a repeated name) -> (start, end) offsets; None if the
+    language isn't understood. The span includes attributes / decorators above the function."""
+    spanner = SPANNERS.get(PurePosixPath(path).suffix.lower())
+    if not spanner:
+        return None
+    seen: dict[str, tuple[int, int]] = {}
+    for name, a, b in spanner(src):
+        key, n = name, 2
+        while key in seen:
+            key, n = f"{name}#{n}", n + 1
+        seen[key] = (a, b)
+    return seen
 
 
 def test_functions(path: str, src: str) -> dict[str, str] | None:
     """Test functions in a file, by name, or None if the language isn't understood."""
-    extract = EXTRACTORS.get(PurePosixPath(path).suffix.lower())
-    return extract(src) if extract else None
+    spans = test_spans(path, src)
+    return None if spans is None else {k: src[a:b] for k, (a, b) in spans.items()}
 
 
 def _same(a: str, b: str) -> bool:
@@ -458,7 +481,7 @@ def protected_test_changes(
             new_tests = test_functions(path, new) or {}
             for name, body in old_tests.items():
                 if name not in new_tests:
-                    out.append(Violation(path, name.split("#")[0], "removed"))
+                    out.append(Violation(path, name.split("#")[0], "removed", name))
                 elif not _same(body, new_tests[name]):
                     why = additive_problem(body, new_tests[name]) if additive else "changed"
                     if why and permit and permit.covers(path, name.split("#")[0]):
@@ -469,7 +492,7 @@ def protected_test_changes(
                             continue
                         why = f"not a mechanical API migration: {mig}"
                     if why:
-                        out.append(Violation(path, name.split("#")[0], why))
+                        out.append(Violation(path, name.split("#")[0], why, name))
         elif is_test_file(path, patterns):             # language we don't parse: existing lines must stay
             old_lines = [l.strip() for l in old.splitlines() if l.strip()]
             new_lines = [l.strip() for l in new.splitlines() if l.strip()]
@@ -477,6 +500,71 @@ def protected_test_changes(
             if any(op in ("replace", "delete") for op, *_ in sm.get_opcodes()):
                 out.append(Violation(path, None, "lines changed"))
     return out
+
+
+def restore_protected_tests(
+    root: Path,
+    changed: list[tuple[str, str]],
+    read_base: Callable[[str], str | None],
+    patterns: list[str],
+    additive: bool = False,
+    permit: "Permission | None" = None,
+) -> list[str]:
+    """Put pre-existing tests that were removed or changed back exactly as they are on the base.
+
+    A removed test is re-inserted where it was (after the nearest earlier test that survives, else before the
+    next one, else at the end of the file); a changed one is replaced by its original text; a deleted test file is
+    brought back. Nothing else in a file is touched, so the agent's other work survives. Returns what was
+    restored, as `path::test` strings. Violations that can't be repaired this way (a language whose tests aren't
+    parsed) are left for the normal refusal."""
+    restored: list[str] = []
+    by_file: dict[str, list[Violation]] = {}
+    for v in protected_test_changes(root, changed, read_base, patterns, additive=additive, permit=permit):
+        by_file.setdefault(v.path, []).append(v)
+    for path, violations in by_file.items():
+        old = read_base(path)
+        if old is None:
+            continue
+        target = Path(root) / path
+        if any(v.kind == "file deleted" for v in violations):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(old)
+            restored.append(f"{path} (whole file)")
+            continue
+        old_spans, new_text = test_spans(path, old), target.read_text(errors="replace") if target.is_file() else None
+        if old_spans is None or new_text is None:
+            continue
+        new_spans = test_spans(path, new_text) or {}
+        bad = {v.key for v in violations if v.key}
+        order = list(old_spans)
+        edits: list[tuple[int, int, int, str]] = []            # (start, end, seq, text)
+        for seq, key in enumerate(order):
+            if key not in bad:
+                continue
+            a, b = old_spans[key]
+            body = old[a:b]
+            if key in new_spans:                                # changed: swap the original back in
+                edits.append((new_spans[key][0], new_spans[key][1], seq, body))
+                continue
+            before = next((k for k in reversed(order[:seq]) if k in new_spans), None)
+            after = next((k for k in order[seq + 1:] if k in new_spans), None)
+            if before:
+                pos, text = new_spans[before][1], "\n\n" + body
+            elif after:
+                pos, text = new_spans[after][0], body + "\n\n"
+            else:
+                pos, text = len(new_text), ("" if new_text.endswith("\n\n") else "\n" if new_text.endswith("\n") else "\n\n") + body + "\n"
+            edits.append((pos, pos, seq, text))
+        if not edits:
+            continue
+        out, at = [], 0
+        for start, end, _seq, text in sorted(edits, key=lambda e: (e[0], e[1], e[2])):
+            out += [new_text[at:start], text]
+            at = end
+        out.append(new_text[at:])
+        target.write_text("".join(out))
+        restored += [f"{path}::{k.split('#')[0]}" for k in order if k in bad]
+    return restored
 
 
 TESTS_RULE = (
@@ -495,6 +583,14 @@ TESTS_RULE_ADDITIVE = (
     "early return to one. If an existing test fails, fix the code. If you believe it is wrong, say so (in your reply "
     "or with `give_up`) and leave it unchanged. Adding new tests, also to existing test files, is always fine. "
     "This is checked when you finish."
+)
+
+RESTORED_NOTICE = (
+    "Not finished yet: I put these tests that already exist on `{target}` back exactly as they are there, because "
+    "you {what}:\n\n{items}\n\n"
+    "Don't rewrite whole test files, and never remove or change an existing test; add new tests or extend the "
+    "existing ones instead. Run the checks again and fix the code, not the tests, then call `finish` again. If you "
+    "believe one of them is wrong, say so in your summary and leave it as it is."
 )
 
 PROTECTED_TESTS_REFUSAL = (

@@ -751,6 +751,12 @@ The model never gets a direct path to change a remote:
     cases), and a line may gain extra list or argument items (for example another curve in a table). Replacing
     or removing a line, changing an expected value, or adding `#[ignore]`, `#[should_panic]`, a skip/xfail or an
     early `return` is refused. `strict` allows no change to an existing test at all.
+  * **Damage is repaired, not just refused.** When the agent finishes (or its progress is saved) and an existing
+    test was removed or altered beyond what the policy allows, the orchestrator puts that test back exactly as it
+    is on the target branch: a removed test returns to its original position, a changed one gets its original
+    text, a deleted test file is restored. Everything else the agent did is kept. The agent is told which tests
+    were restored and to fix the code instead; its next `finish` then passes the check. This matters for small
+    models that rewrite a whole test file and can't reproduce every test.
   * Test functions are compared one by one, ignoring formatting: Rust `#[test]` functions (including
     `mod tests` inside source files), Python `test_*` and Go `TestXxx`. Removing a test, or its `#[test]`
     attribute, counts as a change.

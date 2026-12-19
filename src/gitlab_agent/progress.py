@@ -106,8 +106,12 @@ class ProgressKeeper:
         tests_base = getattr(gw, "tests_base", None)
         if not (tests_base and self.test_patterns):
             return
+        try:
+            gw.restore_protected_tests(tests_base, self.test_patterns, additive=self.additive_tests)
+        except Exception:
+            log.warning("Could not restore protected tests before saving progress", exc_info=True)
         for v in gw.protected_test_changes(tests_base, self.test_patterns, additive=self.additive_tests):
-            gw.git("checkout", tests_base, "--", v.path, check=False)
+            gw.git("checkout", tests_base, "--", v.path, check=False)     # what can't be repaired in place
 
     def _paths(self, key: str) -> tuple[Path, Path]:
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", key)

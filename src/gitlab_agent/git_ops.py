@@ -262,6 +262,12 @@ class GitWorkspace:
         return protected_test_changes(self.path, self.changes_since(base), lambda p: self.read_at(base, p), patterns,
                                       additive=additive, permit=self.test_permission, permitted_out=permitted_out)
 
+    def restore_protected_tests(self, base: str, patterns: list[str], additive: bool = False) -> list[str]:
+        """Put existing tests that were removed or changed back as they are on `base` (see test_guard)."""
+        from .agent.test_guard import restore_protected_tests
+        return restore_protected_tests(self.path, self.changes_since(base), lambda p: self.read_at(base, p), patterns,
+                                       additive=additive, permit=self.test_permission)
+
     def diff_stat(self) -> str:
         return self.git("diff", "--stat", self.base_sha or "HEAD") if self.base_sha else ""
 

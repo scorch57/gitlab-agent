@@ -102,15 +102,15 @@ FIX = ("write_file", {"path": "calc.py", "content": "def add(a, b):\n    return 
 FINISH = ("finish", {"summary": "Fixed add().", "commit_message": "fix: add adds"})
 
 
-def test_changing_an_existing_test_is_refused_until_it_is_put_back(build, gitlab, tmp_path):
+def test_changing_an_existing_test_is_undone_and_the_model_told(build, gitlab, tmp_path):
     seed_main(gitlab, tmp_path)
     gitlab.add_issue(1, 1, "Fix add", "add(2, 3) should be 5.")
-    service, *_, llm = build([[WEAKEN], [FINISH], [RESTORE], [FIX], [FINISH]])
+    service, *_, llm = build([[WEAKEN], [FINISH], [FIX], [FINISH]])
     (o,) = service.run_once()
     assert o.status == "mr_opened"
-    refusal = tool_outputs(llm)[1]
-    assert "you changed tests that already exist on `main`" in refusal
-    assert "`test_add` in `tests/test_calc.py` (changed" in refusal
+    notice = tool_outputs(llm)[1]
+    assert "I put these tests that already exist on `main` back" in notice
+    assert "`tests/test_calc.py::test_add`" in notice
     branch = gitlab.mrs[-1]["source_branch"]
     assert git("show", f"{branch}:tests/test_calc.py", cwd=gitlab.projects[1]["http_url_to_repo"]) == TEST_CALC.strip()
     assert "may be extended but never reduced" in llm.requests[0]["messages"][0]["content"]
@@ -119,7 +119,7 @@ def test_changing_an_existing_test_is_refused_until_it_is_put_back(build, gitlab
 def test_insisting_on_changing_an_existing_test_fails_the_run_without_pushing(build, gitlab, tmp_path):
     seed_main(gitlab, tmp_path)
     gitlab.add_issue(1, 1, "Fix add", "add(2, 3) should be 5.")
-    service, *_ = build([[WEAKEN], [FINISH], [FINISH], [FINISH]])
+    service, *_ = build([[WEAKEN], [FINISH], [WEAKEN], [FINISH], [WEAKEN], [FINISH]])
     (o,) = service.run_once()
     assert o.status == "failed" and gitlab.mrs == []
     assert "agent::failed" in gitlab.issues[(1, 1)]["labels"]
@@ -170,8 +170,9 @@ def test_follow_up_may_not_change_a_test_from_the_default_branch(build, gitlab, 
     before = head(gitlab)
     service, *_, llm = build([[WEAKEN]] + [reply_finish(thread)] * 3)
     (o,) = service.run_once()
-    assert o.status in ("retry", "failed") and head(gitlab) == before        # nothing pushed
-    assert any("`test_add` in `tests/test_calc.py` (changed" in t for t in tool_outputs(llm))
+    assert any("I put these tests that already exist on `main` back" in t for t in tool_outputs(llm))
+    pushed = git("show", f"{mr['source_branch']}:tests/test_calc.py", cwd=gitlab.projects[1]["http_url_to_repo"])
+    assert "== 5" in pushed and "== -1" not in pushed                           # the weakened test never reaches the branch
 
 
 # ----------------------------------------------------------------------------- additive policy (the default)
@@ -220,3 +221,96 @@ def test_additive_policy_python_and_removal(tmp_path):
     skipped = "import pytest\n\n@pytest.mark.skip\n" + base["tests/test_calc.py"]
     assert check(tmp_path, base, {"tests/test_calc.py": skipped}, additive=True) != []
     assert check(tmp_path, base, {"tests/test_calc.py": None}, additive=True) == ["`tests/test_calc.py` (file deleted)"]
+
+
+# ----------------------------------------------------------------------------- restoring what the agent damaged
+from gitlab_agent.agent.test_guard import restore_protected_tests   # noqa: E402
+
+RS_FILE = '''use rusty::*;
+
+#[test]
+fn test_one() {
+    assert_eq!(one(), 1);
+}
+
+#[test]
+fn test_load_group_from_file_not_found() {
+    assert!(load("missing.pem").is_err());
+}
+
+#[test]
+fn test_get_group_forbidden_legacy() {
+    assert!(get_group(Group::Legacy).is_err());
+}
+
+#[test]
+fn test_last() {
+    assert_eq!(last(), 9);
+}
+'''
+
+
+def restore(tmp_path, base: dict[str, str], now: dict[str, str | None], additive: bool = True):
+    for path, content in now.items():
+        f = tmp_path / path
+        if content is None:
+            f.unlink(missing_ok=True)
+        else:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(content)
+    changed = [("D" if now[p] is None else ("M" if p in base else "A"), p) for p in now]
+    done = restore_protected_tests(tmp_path, changed, base.get, PATTERNS, additive=additive)
+    return done, {p: ((tmp_path / p).read_text() if (tmp_path / p).exists() else None) for p in now}
+
+
+def test_removed_tests_are_put_back_in_place_and_other_work_is_kept(tmp_path):
+    # a rewrite that lost two tests, kept the others, and added work of its own
+    mine = RS_FILE.replace('''#[test]
+fn test_load_group_from_file_not_found() {
+    assert!(load("missing.pem").is_err());
+}
+
+''', "").replace('''#[test]
+fn test_get_group_forbidden_legacy() {
+    assert!(get_group(Group::Legacy).is_err());
+}
+
+''', "") + '''
+#[test]
+fn test_brand_new() {
+    assert_eq!(new_thing(), 2);
+}
+'''
+    done, files = restore(tmp_path, {"tests/integration_tests.rs": RS_FILE}, {"tests/integration_tests.rs": mine})
+    assert done == ["tests/integration_tests.rs::test_load_group_from_file_not_found",
+                    "tests/integration_tests.rs::test_get_group_forbidden_legacy"]
+    out = files["tests/integration_tests.rs"]
+    names = [l.split("fn ")[1].split("(")[0] for l in out.splitlines() if l.startswith("fn ")]
+    assert names == ["test_one", "test_load_group_from_file_not_found", "test_get_group_forbidden_legacy",
+                     "test_last", "test_brand_new"]                      # original order, new test kept
+    assert check(tmp_path, {"tests/integration_tests.rs": RS_FILE}, {"tests/integration_tests.rs": out}, additive=True) == []
+
+
+def test_changed_tests_get_their_original_text_back(tmp_path):
+    mine = RS_FILE.replace("assert_eq!(one(), 1);", "assert_eq!(one(), 2);") + "\n#[test]\nfn test_new() { assert!(true); }\n"
+    done, files = restore(tmp_path, {"tests/integration_tests.rs": RS_FILE}, {"tests/integration_tests.rs": mine})
+    assert done == ["tests/integration_tests.rs::test_one"]
+    assert "assert_eq!(one(), 1);" in files["tests/integration_tests.rs"] and "fn test_new" in files["tests/integration_tests.rs"]
+
+
+def test_a_wholesale_rewrite_and_a_deleted_file_are_repaired(tmp_path):
+    done, files = restore(tmp_path, {"tests/integration_tests.rs": RS_FILE, "tests/test_calc.py": TEST_CALC},
+                          {"tests/integration_tests.rs": "// rewritten\n", "tests/test_calc.py": None})
+    assert len(done) == 5 and "tests/test_calc.py (whole file)" in done
+    assert files["tests/test_calc.py"] == TEST_CALC
+    assert check(tmp_path, {"tests/integration_tests.rs": RS_FILE}, {"tests/integration_tests.rs": files["tests/integration_tests.rs"]}) == []
+
+
+def test_python_tests_are_restored_too(tmp_path):
+    base = "def test_a():\n    assert 1 == 1\n\n\n@pytest.mark.slow\ndef test_b():\n    assert 2 == 2\n\n\ndef test_c():\n    assert 3 == 3\n"
+    mine = "def test_a():\n    assert 1 == 1\n\n\ndef test_c():\n    assert 3 == 3\n\n\ndef test_d():\n    assert 4 == 4\n"
+    done, files = restore(tmp_path, {"tests/test_x.py": base}, {"tests/test_x.py": mine})
+    assert done == ["tests/test_x.py::test_b"]
+    out = files["tests/test_x.py"]
+    assert "@pytest.mark.slow\ndef test_b" in out and out.index("test_b") < out.index("test_c") < out.index("test_d")
+    assert check(tmp_path, {"tests/test_x.py": base}, {"tests/test_x.py": out}, additive=True) == []

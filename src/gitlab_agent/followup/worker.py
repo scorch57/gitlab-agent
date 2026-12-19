@@ -37,7 +37,7 @@ from ..state import StateStore
 from ..tasking import project_dir_name, resolve_tasking
 from ..agent.claims import check_evidence, missing_mentions
 from ..test_permission import current_permission
-from ..agent.test_guard import (POLICY_NOTE_ADDITIVE, PROTECTED_TESTS_REFUSAL, TESTS_RULE,
+from ..agent.test_guard import (POLICY_NOTE_ADDITIVE, PROTECTED_TESTS_REFUSAL, RESTORED_NOTICE, TESTS_RULE,
                                 TESTS_RULE_ADDITIVE)
 from ..failures import TEMPORARY, classify_exception
 from ..grouping import linked_issue_refs
@@ -439,6 +439,11 @@ class FollowUpWorker:
         if not base or not self.cfg.runner.protect_existing_tests:
             return None
         additive = self.cfg.runner.existing_test_policy == "additive"
+        restored = gw.restore_protected_tests(base, self.cfg.runner.test_file_patterns, additive=additive)
+        if restored:
+            log.warning("Restored %d existing test(s) removed or changed: %s", len(restored), ", ".join(restored))
+            return RESTORED_NOTICE.format(target=target, what="removed or changed them",
+                                          items="\n".join(f"- `{r}`" for r in restored[:20]))
         found = gw.protected_test_changes(base, self.cfg.runner.test_file_patterns, additive=additive)
         if not found:
             return None

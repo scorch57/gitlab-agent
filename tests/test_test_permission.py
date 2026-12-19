@@ -6,6 +6,7 @@ from pathlib import Path
 
 from gitlab_agent.agent.test_guard import migration_problem, parse_permission, permission_section, protected_test_changes
 
+from .fakes import git
 from .test_protected_tests import PATTERNS, check
 from .test_review import push_branch
 
@@ -105,32 +106,43 @@ def test_approved_issue_lets_the_developer_adapt_the_named_test(build, gitlab, t
     assert "`tests/test_calc.py::test_add`" in mr["description"]
 
 
+def branch_file(gitlab, path):
+    (mr,) = gitlab.mrs
+    return git("show", f"{mr['source_branch']}:{path}", cwd=gitlab.projects[1]["http_url_to_repo"])
+
+
 def test_section_without_the_label_grants_nothing(build, gitlab, tmp_path):
     seed(gitlab, tmp_path, [])
-    service, *_, llm = build([[WRITE_CODE], [MIGRATE], [FINISH], [FINISH], [FINISH]])
+    service, *_, llm = build([[WRITE_CODE], [MIGRATE], [FINISH], [FINISH]])
     (o,) = service.run_once()
-    assert o.status == "failed" and gitlab.mrs == []
+    assert o.status == "mr_opened", o.detail
     assert "Maintainer-approved" not in llm.requests[0]["messages"][1]["content"]
-    assert "request" in llm.requests[0]["messages"][0]["content"] or LABEL in llm.requests[0]["messages"][0]["content"]
+    assert LABEL in llm.requests[0]["messages"][0]["content"]                 # told how to ask for permission
+    assert 'add(2, 3, "sum")' not in branch_file(gitlab, "tests/test_calc.py")   # the edit was undone
+    assert "maintainer's permission" not in gitlab.mrs[0]["description"]
 
 
-def test_approved_but_not_mechanical_is_still_refused(build, gitlab, tmp_path):
+def test_approved_but_not_mechanical_is_undone(build, gitlab, tmp_path):
     seed(gitlab, tmp_path, [LABEL])
-    service, *_, llm = build([[WRITE_CODE], [MIGRATE, WEAKEN], [FINISH], [FINISH], [FINISH]])
+    service, *_, llm = build([[WRITE_CODE], [MIGRATE, WEAKEN], [FINISH], [FINISH]])
     (o,) = service.run_once()
-    assert o.status == "failed" and gitlab.mrs == []
-    assert "not a mechanical API migration" in gitlab.comments(1, 1)[-1]
+    assert o.status == "mr_opened", o.detail
+    pushed = branch_file(gitlab, "tests/test_calc.py")
+    assert "== 5" in pushed and "== 6" not in pushed and '"sum"' not in pushed     # back to the original, whole
+    assert "maintainer's permission" not in gitlab.mrs[0]["description"]
 
 
 def test_other_tests_stay_protected_even_when_approved(build, gitlab, tmp_path):
-    push_branch(gitlab, "main", {"calc.py": CALC, "tests/test_calc.py": TEST_CALC,
-                                 "tests/test_more.py": "from calc import add\n\n\ndef test_more():\n    assert add(1, 1) == 2\n"},
+    more = "from calc import add\n\n\ndef test_more():\n    assert add(1, 1) == 2\n"
+    push_branch(gitlab, "main", {"calc.py": CALC, "tests/test_calc.py": TEST_CALC, "tests/test_more.py": more},
                 tmp_path)
     gitlab.add_issue(1, 1, "Add mode to add()", ISSUE_TEXT, labels=[LABEL])
     sneaky = ("edit_file", {"path": "tests/test_more.py", "old_string": "add(1, 1)", "new_string": 'add(1, 1, "x")'})
-    service, *_ = build([[WRITE_CODE], [MIGRATE, sneaky], [FINISH], [FINISH], [FINISH]])
+    service, *_ = build([[WRITE_CODE], [MIGRATE, sneaky], [FINISH], [FINISH]])
     (o,) = service.run_once()
-    assert o.status == "failed" and "test_more" in gitlab.comments(1, 1)[-1]
+    assert o.status == "mr_opened", o.detail
+    assert '"sum"' in branch_file(gitlab, "tests/test_calc.py")               # the approved test keeps its edit
+    assert branch_file(gitlab, "tests/test_more.py").strip() == more.strip()  # the unlisted one is put back
 
 
 def test_issue_waits_until_a_maintainer_adds_the_label(build, gitlab, tmp_path):

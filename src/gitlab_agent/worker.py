@@ -17,7 +17,7 @@ from .config import Config
 from .forge.base import ChangeRequestSpec, Forge, Issue
 from .git_ops import GitError, GitIdentity, GitWorkspace, branch_name_for
 from .progress import ProgressKeeper, wip_branch
-from .agent.test_guard import POLICY_NOTE_ADDITIVE, PROTECTED_TESTS_REFUSAL
+from .agent.test_guard import POLICY_NOTE_ADDITIVE, PROTECTED_TESTS_REFUSAL, RESTORED_NOTICE
 from .grouping import LINKED_ISSUE_RX, Home, IssueGrouper
 from .failures import FailureLog, FailureRecord, KIND_TEXT, classify_exception, classify_result, marker, plan
 from .learning import LearningStore
@@ -232,6 +232,13 @@ class IssueWorker:
         def check() -> str | None:
             if issue is not None:
                 self._grant(gw, issue)       # re-read: a maintainer may have withdrawn the label meanwhile
+            additive = self.cfg.runner.existing_test_policy == "additive"
+            restored = gw.restore_protected_tests(base, self.cfg.runner.test_file_patterns, additive=additive)
+            if restored:
+                log.warning("Restored %d existing test(s) the agent had removed or changed: %s", len(restored),
+                            ", ".join(restored))
+                return RESTORED_NOTICE.format(target=target, what="removed or changed them",
+                                              items="\n".join(f"- `{r}`" for r in restored[:20]))
             found = gw.protected_test_changes(base, self.cfg.runner.test_file_patterns,
                                               additive=self.cfg.runner.existing_test_policy == "additive")
             if not found:
