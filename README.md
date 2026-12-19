@@ -719,6 +719,11 @@ The model never gets a direct path to change a remote:
   code is what needs fixing. The developer is told this, and it's checked against the branch's fork point
   with the target branch before anything is committed or pushed. That covers `finish`, the implicit
   finish, `commit_fix`, and the out-of-budget partial push.
+  * `runner.existing_test_policy` (default `additive`) lets the agent *extend* an existing test but never
+    reduce it: every line the test already has must remain in order, new lines are fine (extra assertions or
+    cases), and a line may gain extra list or argument items (for example another curve in a table). Replacing
+    or removing a line, changing an expected value, or adding `#[ignore]`, `#[should_panic]`, a skip/xfail or an
+    early `return` is refused. `strict` allows no change to an existing test at all.
   * Test functions are compared one by one, ignoring formatting: Rust `#[test]` functions (including
     `mod tests` inside source files), Python `test_*` and Go `TestXxx`. Removing a test, or its `#[test]`
     attribute, counts as a change.

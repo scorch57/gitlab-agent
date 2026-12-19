@@ -36,7 +36,8 @@ from ..llm import ToolCall
 from ..state import StateStore
 from ..tasking import project_dir_name, resolve_tasking
 from ..agent.claims import check_evidence, missing_mentions
-from ..agent.test_guard import PROTECTED_TESTS_REFUSAL, TESTS_RULE
+from ..agent.test_guard import (POLICY_NOTE_ADDITIVE, PROTECTED_TESTS_REFUSAL, TESTS_RULE,
+                                TESTS_RULE_ADDITIVE)
 from ..failures import TEMPORARY, classify_exception
 from ..grouping import linked_issue_refs
 from ..learning import LearningStore, Reflector, is_agent_note, trusted
@@ -427,11 +428,13 @@ class FollowUpWorker:
         """The refusal message if pre-existing tests were changed (runner.protect_existing_tests), else None."""
         if not base or not self.cfg.runner.protect_existing_tests:
             return None
-        found = gw.protected_test_changes(base, self.cfg.runner.test_file_patterns)
+        additive = self.cfg.runner.existing_test_policy == "additive"
+        found = gw.protected_test_changes(base, self.cfg.runner.test_file_patterns, additive=additive)
         if not found:
             return None
         return PROTECTED_TESTS_REFUSAL.format(target=target, base=base[:12],
-                                              items="\n".join(f"- {v.describe()}" for v in found[:20]))
+                                              items="\n".join(f"- {v.describe()}" for v in found[:20]),
+                                              policy=POLICY_NOTE_ADDITIVE if additive else "")
 
     def _out_of_budget(self, fu: FollowUp, gw: GitWorkspace, push_url: str, loop: Any, tools: dict[str, Tool],
                        tasking: Any, ctx: Any, baseline_passing: int | None, dry_run: bool,
@@ -694,9 +697,11 @@ class FollowUpWorker:
                                       web_url=mr.web_url, author_id=mr.author_id, author_username=mr.author_username)
         system = build_system_prompt(agent_name=cfg.agent.name, issue=prompt_issue, branch=mr.source_branch,
                                      target_branch=mr.target_branch,
-                                     request_kind="follow-up commit on the existing merge request", tasking=tasking)
+                                     request_kind="follow-up commit on the existing merge request", tasking=tasking,
+                                     tests_additive=cfg.runner.existing_test_policy == "additive")
         system += "\n" + FOLLOWUP_INSTRUCTIONS.format(mr_ref=mr.ref, branch=mr.source_branch,
-                                                      tests_rule=TESTS_RULE.format(target=mr.target_branch))
+                                                      tests_rule=(TESTS_RULE_ADDITIVE if cfg.runner.existing_test_policy == "additive"
+                                                                  else TESTS_RULE).format(target=mr.target_branch))
         if tracker:
             system += "\n" + ONE_ERROR_INSTRUCTIONS
         branch_changes = (gw.changes_against(repo.clone_url, mr.target_branch)

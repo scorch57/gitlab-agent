@@ -88,23 +88,25 @@ class Restored:
 
 class ProgressKeeper:
     def __init__(self, state_dir: Path, *, forbidden_paths: list[str], skip_ci: bool = True,
-                 test_patterns: list[str] | None = None):
+                 test_patterns: list[str] | None = None, additive_tests: bool = False):
         self.dir = Path(state_dir) / "progress"
         self.forbidden_paths = forbidden_paths
         self.skip_ci = skip_ci
+        self.additive_tests = additive_tests
         self.test_patterns = test_patterns    # set = don't keep changes to tests that exist on the target
 
     @classmethod
     def from_config(cls, cfg: Any) -> "ProgressKeeper":
         r = cfg.runner
         return cls(cfg.agent.state_dir, forbidden_paths=r.forbidden_paths, skip_ci=r.progress_skip_ci,
-                   test_patterns=r.test_file_patterns if r.protect_existing_tests else None)
+                   test_patterns=r.test_file_patterns if r.protect_existing_tests else None,
+                   additive_tests=r.existing_test_policy == "additive")
 
     def _drop_protected_tests(self, gw: GitWorkspace) -> None:
         tests_base = getattr(gw, "tests_base", None)
         if not (tests_base and self.test_patterns):
             return
-        for v in gw.protected_test_changes(tests_base, self.test_patterns):
+        for v in gw.protected_test_changes(tests_base, self.test_patterns, additive=self.additive_tests):
             gw.git("checkout", tests_base, "--", v.path, check=False)
 
     def _paths(self, key: str) -> tuple[Path, Path]:

@@ -579,7 +579,8 @@ class AgentRunner:
             {"role": "system", "content": build_system_prompt(
                 agent_name=self.agent_name, issue=issue, branch=branch, target_branch=target_branch,
                 request_kind=request_kind, tasking=tasking,
-                checklist=checklist is not None)},
+                checklist=checklist is not None,
+                tests_additive=self.cfg.existing_test_policy == "additive")},
             {"role": "user", "content": task},
         ]
         transcript.write("start", {"role": "developer", "item": issue.ref, "tools": list(tools),

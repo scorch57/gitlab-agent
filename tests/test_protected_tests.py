@@ -31,7 +31,7 @@ mod tests {
 '''
 
 
-def check(tmp_path: Path, base: dict[str, str], now: dict[str, str | None]):
+def check(tmp_path: Path, base: dict[str, str], now: dict[str, str | None], additive: bool = False):
     for path, content in now.items():
         f = tmp_path / path
         if content is None:
@@ -40,7 +40,7 @@ def check(tmp_path: Path, base: dict[str, str], now: dict[str, str | None]):
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(content)
     changed = [("D" if now[p] is None else ("M" if p in base else "A"), p) for p in now]
-    return [v.describe() for v in protected_test_changes(tmp_path, changed, base.get, PATTERNS)]
+    return [v.describe() for v in protected_test_changes(tmp_path, changed, base.get, PATTERNS, additive=additive)]
 
 
 # ----------------------------------------------------------------------------- the comparison
@@ -110,10 +110,10 @@ def test_changing_an_existing_test_is_refused_until_it_is_put_back(build, gitlab
     assert o.status == "mr_opened"
     refusal = tool_outputs(llm)[1]
     assert "you changed tests that already exist on `main`" in refusal
-    assert "`test_add` in `tests/test_calc.py` (changed)" in refusal
+    assert "`test_add` in `tests/test_calc.py` (changed" in refusal
     branch = gitlab.mrs[-1]["source_branch"]
     assert git("show", f"{branch}:tests/test_calc.py", cwd=gitlab.projects[1]["http_url_to_repo"]) == TEST_CALC.strip()
-    assert "Tests that already exist on the target branch must not be changed" in llm.requests[0]["messages"][0]["content"]
+    assert "may be extended but never reduced" in llm.requests[0]["messages"][0]["content"]
 
 
 def test_insisting_on_changing_an_existing_test_fails_the_run_without_pushing(build, gitlab, tmp_path):
@@ -171,4 +171,52 @@ def test_follow_up_may_not_change_a_test_from_the_default_branch(build, gitlab, 
     service, *_, llm = build([[WEAKEN]] + [reply_finish(thread)] * 3)
     (o,) = service.run_once()
     assert o.status in ("retry", "failed") and head(gitlab) == before        # nothing pushed
-    assert any("`test_add` in `tests/test_calc.py` (changed)" in t for t in tool_outputs(llm))
+    assert any("`test_add` in `tests/test_calc.py` (changed" in t for t in tool_outputs(llm))
+
+
+# ----------------------------------------------------------------------------- additive policy (the default)
+GROUPS_RS = '''#[test]
+fn test_get_group_by_enum() {
+    for g in [Group::Ffdhe2048, Group::Ffdhe3072] {
+        let params = get_group(g);
+        assert!(params.prime_len() > 0);
+    }
+}
+'''
+
+
+def test_additive_policy_allows_extending_an_existing_test(tmp_path):
+    base = {"tests/integration_tests.rs": GROUPS_RS}
+    more_items = GROUPS_RS.replace("Group::Ffdhe3072]", "Group::Ffdhe3072, Group::Ffdhe4096]")
+    more_asserts = GROUPS_RS.replace("    }\n}", "    }\n    assert_eq!(get_group(Group::Ffdhe2048).prime_len(), 2048);\n}")
+    reformatted_and_more = more_items.replace("assert!(params.prime_len() > 0);", "assert!(\n            params.prime_len() > 0\n        );")
+    for new in (more_items, more_asserts, reformatted_and_more):
+        assert check(tmp_path, base, {"tests/integration_tests.rs": new}, additive=True) == []
+        assert check(tmp_path, base, {"tests/integration_tests.rs": new}) == [   # strict still refuses
+            "`test_get_group_by_enum` in `tests/integration_tests.rs` (changed)"] or new is reformatted_and_more
+
+
+def test_additive_policy_still_refuses_reducing_a_test(tmp_path):
+    base = {"tests/integration_tests.rs": GROUPS_RS}
+    cases = {
+        "dropped item": GROUPS_RS.replace("[Group::Ffdhe2048, Group::Ffdhe3072]", "[Group::Ffdhe2048]"),
+        "weaker check": GROUPS_RS.replace("> 0", "> -1"),
+        "changed value": GROUPS_RS.replace("Ffdhe3072", "Ffdhe30720"),
+        "removed line": GROUPS_RS.replace("        assert!(params.prime_len() > 0);\n", ""),
+        "condition added": GROUPS_RS.replace("> 0)", "> 0 || true)"),
+        "ignored": GROUPS_RS.replace("#[test]", "#[test]\n#[ignore]"),
+        "should_panic": GROUPS_RS.replace("#[test]", "#[test]\n#[should_panic]"),
+        "early return": GROUPS_RS.replace("        let params", "        return;\n        let params"),
+    }
+    for name, new in cases.items():
+        found = check(tmp_path, base, {"tests/integration_tests.rs": new}, additive=True)
+        assert found and "test_get_group_by_enum" in found[0], name
+
+
+def test_additive_policy_python_and_removal(tmp_path):
+    base = {"tests/test_calc.py": "def test_add():\n    assert add(2, 3) == 5\n"}
+    more = base["tests/test_calc.py"] + "    assert add(0, 0) == 0\n"
+    assert check(tmp_path, base, {"tests/test_calc.py": more}, additive=True) == []
+    skipped = "import pytest\n\n@pytest.mark.skip\n" + base["tests/test_calc.py"]
+    assert check(tmp_path, base, {"tests/test_calc.py": skipped}, additive=True) != []
+    assert check(tmp_path, base, {"tests/test_calc.py": None}, additive=True) == ["`tests/test_calc.py` (file deleted)"]

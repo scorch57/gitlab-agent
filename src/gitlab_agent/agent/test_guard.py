@@ -14,6 +14,12 @@ with the target branch) and reports every pre-existing test that was changed or 
 * A test file deleted, or a file whose tests disappeared, counts too.
 
 New tests are always fine, also in existing test files.
+
+Policy ``additive`` (``runner.existing_test_policy``, the default) relaxes "changed": a pre-existing test may be
+*extended* as long as nothing it already checks is lost. Every original line must survive in order; new lines
+may be added (extra assertions, extra cases), and a line may gain extra list/argument items (another entry in a
+table of curves). Replacing or removing a line, or adding something that switches the test off (``#[ignore]``,
+``#[should_panic]``, a skip, an early ``return``), is still a violation. Policy ``strict`` keeps the old rule.
 """
 
 from __future__ import annotations
@@ -114,6 +120,19 @@ def _skip_go_literal(src: str, i: int) -> int:
     return i
 
 
+def _rust_preamble_start(src: str, attr_start: int) -> int:
+    """Start of the attribute / doc-comment lines directly above (and including) the `#[test]` line."""
+    start = src.rfind("\n", 0, attr_start) + 1
+    while start > 0:
+        prev_start = src.rfind("\n", 0, start - 1) + 1
+        line = src[prev_start:start].strip()
+        if line.startswith(("#[", "///", "//")):
+            start = prev_start
+        else:
+            break
+    return start
+
+
 def _rust_tests(src: str) -> dict[str, str]:
     tests: dict[str, str] = {}
     for m in _RUST_TEST_ATTR.finditer(src):
@@ -122,7 +141,7 @@ def _rust_tests(src: str) -> dict[str, str]:
             continue
         span = _brace_body(src, fn.end(), _skip_rust_literal)
         if span:
-            _add(tests, fn.group(1), src[fn.start():span[1] + 1])
+            _add(tests, fn.group(1), src[_rust_preamble_start(src, m.start()):span[1] + 1])
     return tests
 
 
@@ -138,7 +157,10 @@ def _python_tests(src: str) -> dict[str, str]:
             if line.strip() and len(line) - len(line.lstrip()) <= indent and not line.lstrip().startswith(")"):
                 break
             end += 1
-        _add(tests, m.group(2), "\n".join(lines[idx:end]))
+        top = idx
+        while top > 0 and lines[top - 1].strip().startswith("@"):      # decorators (pytest marks ...)
+            top -= 1
+        _add(tests, m.group(2), "\n".join(lines[top:end]))
     return tests
 
 
@@ -171,6 +193,67 @@ def _same(a: str, b: str) -> bool:
     return re.sub(r"\s+", "", a) == re.sub(r"\s+", "", b)
 
 
+_SWITCHES_OFF = re.compile(
+    r"#\[\s*(?:ignore|should_panic)|pytest\.mark\.(?:skip|xfail)|pytest\.(?:skip|xfail)\(|unittest\.(?:skip|expectedFailure)"
+    r"|\.Skip(?:Now)?\(|\btodo!|\bunimplemented!|^return\b[^;]*;?$|^return$")
+_ITEM_CHARS = re.compile(r"^[\w,.:\"'()\[\]<>&_\-]*$")
+
+
+def _compact(line: str) -> str:
+    return re.sub(r"\s+", "", line)
+
+
+def _extends(old: str, new: str) -> bool:
+    """`new` is `old` plus inserted list/argument items (no operator, no value changed, no word split)."""
+    sm = difflib.SequenceMatcher(None, old, new, autojunk=False)
+    for op, i1, i2, j1, j2 in sm.get_opcodes():
+        if op == "equal":
+            continue
+        if op != "insert":
+            return False
+        ins = new[j1:j2]
+        if not _ITEM_CHARS.match(ins):
+            return False
+        if (i1 > 0 and old[i1 - 1].isalnum() and ins[0].isalnum()) or \
+           (i1 < len(old) and old[i1].isalnum() and ins[-1].isalnum()):
+            return False                    # would alter a word or number rather than add an item
+    return True
+
+
+def additive_problem(old: str, new: str) -> str | None:
+    """None if `new` only adds to the test `old` (nothing it checked is lost), else what is wrong."""
+    first = _additive_problem(old.splitlines(), new.splitlines())
+    if first and "{" in old:        # brace languages: a formatter may have re-wrapped lines, so compare statements
+        second = _additive_problem(_statements(old), _statements(new))
+        return None if second is None else first
+    return first
+
+
+def _statements(src: str) -> list[str]:
+    src = re.sub(r"//[^\n]*", "", src)
+    return [p for p in re.split(r"(?<=[;{}])", re.sub(r"\s+", " ", src)) if p.strip()]
+
+
+def _additive_problem(old_lines: list[str], new_lines: list[str]) -> str | None:
+    o = [_compact(l) for l in old_lines if l.strip()]
+    n_raw = [l.strip() for l in new_lines if l.strip()]
+    n = [_compact(l) for l in n_raw]
+    added: list[str] = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, o, n, autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        if op == "insert":
+            added += n_raw[j1:j2]
+        elif op == "replace" and (i2 - i1) == (j2 - j1) and all(_extends(o[i1 + k], n[j1 + k]) for k in range(i2 - i1)):
+            added += n_raw[j1:j2]
+        else:
+            return "changed: existing lines were altered or removed, not just added to"
+    for line in added:
+        if _SWITCHES_OFF.search(line):
+            return f"weakened: `{line[:60]}` can switch the test off"
+    return None
+
+
 def is_test_file(path: str, patterns: list[str]) -> bool:
     name = PurePosixPath(path).name
     return any(fnmatch(path, p) or fnmatch(name, p) for p in patterns)
@@ -182,6 +265,7 @@ def protected_test_changes(
     changed: list[tuple[str, str]],
     read_base: Callable[[str], str | None],
     patterns: list[str],
+    additive: bool = False,
 ) -> list[Violation]:
     """Pre-existing tests that the workspace changed or removed.
 
@@ -208,7 +292,9 @@ def protected_test_changes(
                 if name not in new_tests:
                     out.append(Violation(path, name.split("#")[0], "removed"))
                 elif not _same(body, new_tests[name]):
-                    out.append(Violation(path, name.split("#")[0], "changed"))
+                    why = additive_problem(body, new_tests[name]) if additive else "changed"
+                    if why:
+                        out.append(Violation(path, name.split("#")[0], why))
         elif is_test_file(path, patterns):             # language we don't parse: existing lines must stay
             old_lines = [l.strip() for l in old.splitlines() if l.strip()]
             new_lines = [l.strip() for l in new.splitlines() if l.strip()]
@@ -226,9 +312,25 @@ TESTS_RULE = (
     "This is checked when you finish."
 )
 
+TESTS_RULE_ADDITIVE = (
+    "**Tests.** Tests that were added on this branch (they aren't on `{target}`) are yours: change them freely. "
+    "Tests that already exist on `{target}` may only be *extended*, never reduced: you may add assertions, extra "
+    "cases or extra items to an existing test's table or list (for example a new curve) when that covers what you "
+    "are building, but every line they already have must stay as it is, and you must not skip, ignore, or add an "
+    "early return to one. If an existing test fails, fix the code. If you believe it is wrong, say so (in your reply "
+    "or with `give_up`) and leave it unchanged. Adding new tests, also to existing test files, is always fine. "
+    "This is checked when you finish."
+)
+
 PROTECTED_TESTS_REFUSAL = (
-    "Not finished: you changed tests that already exist on `{target}`, which isn't allowed:\n\n{items}\n\n"
-    "Put them back exactly as they are on `{target}` (`git diff {base} -- <file>` shows your changes; "
-    "`git checkout {base} -- <file>` restores a whole file, but also drops anything else you changed in it). "
-    "Fix the code instead. If you believe one of these tests is wrong, say so in your summary and leave it unchanged."
+    "Not finished: you changed tests that already exist on `{target}` in a way that isn't allowed:\n\n{items}\n\n"
+    "{policy}"
+    "Remove the offending edit (`git diff {base} -- <file>` shows your changes; `git checkout {base} -- <file>` "
+    "restores a whole file, but also drops anything else you changed in it) and fix the code instead. "
+    "If you believe one of these tests is wrong, say so in your summary and leave it unchanged."
+)
+
+POLICY_NOTE_ADDITIVE = (
+    "Existing tests may be extended (more assertions, cases or list items) but every line they already have must "
+    "stay, and nothing may skip or ignore them.\n\n"
 )

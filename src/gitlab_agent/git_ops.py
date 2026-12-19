@@ -253,9 +253,10 @@ class GitWorkspace:
         except GitError:
             return None
 
-    def protected_test_changes(self, base: str, patterns: list[str]) -> list[Any]:
+    def protected_test_changes(self, base: str, patterns: list[str], additive: bool = False) -> list[Any]:
         from .agent.test_guard import protected_test_changes
-        return protected_test_changes(self.path, self.changes_since(base), lambda p: self.read_at(base, p), patterns)
+        return protected_test_changes(self.path, self.changes_since(base), lambda p: self.read_at(base, p), patterns,
+                                      additive=additive)
 
     def diff_stat(self) -> str:
         return self.git("diff", "--stat", self.base_sha or "HEAD") if self.base_sha else ""

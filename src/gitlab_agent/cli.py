@@ -144,7 +144,8 @@ def cmd_show_tasking(cfg: Config, args: argparse.Namespace) -> int:
     if args.prompt:
         print("\n===== SYSTEM PROMPT =====\n" + build_system_prompt(
             agent_name=cfg.agent.name, issue=issue, branch="agent/x", target_branch="main",
-            request_kind="merge request", tasking=t))
+            request_kind="merge request", tasking=t,
+            tests_additive=cfg.runner.existing_test_policy == "additive"))
         print("===== TASK MESSAGE =====\n" + build_task_message(issue, t, names))
     return 0
 

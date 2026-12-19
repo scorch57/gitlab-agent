@@ -207,6 +207,9 @@ class RunnerSection(BaseModel):
     # Tests that already exist on the target branch must not be changed, weakened or deleted (tests added on
     # the agent's own branch may be). Checked when the agent finishes, and before any commit is pushed.
     protect_existing_tests: bool = True
+    # How existing tests are protected: "additive" lets the agent extend them (more assertions, cases, list items)
+    # as long as every original line stays and nothing is skipped or ignored; "strict" allows no change at all.
+    existing_test_policy: Literal["additive", "strict"] = "additive"
     # Files treated as test files, for languages whose test functions aren't parsed (Rust, Python and Go are):
     # in these, existing lines may not be removed or changed. Matched against the path and the file name.
     test_file_patterns: list[str] = Field(default_factory=lambda: [

@@ -16,7 +16,7 @@ from .config import Config
 from .forge.base import ChangeRequestSpec, Forge, Issue
 from .git_ops import GitError, GitIdentity, GitWorkspace, branch_name_for
 from .progress import ProgressKeeper, wip_branch
-from .agent.test_guard import PROTECTED_TESTS_REFUSAL
+from .agent.test_guard import POLICY_NOTE_ADDITIVE, PROTECTED_TESTS_REFUSAL
 from .grouping import LINKED_ISSUE_RX, Home, IssueGrouper
 from .failures import FailureLog, FailureRecord, KIND_TEXT, classify_exception, classify_result, marker, plan
 from .learning import LearningStore
@@ -211,11 +211,14 @@ class IssueWorker:
             return None
 
         def check() -> str | None:
-            found = gw.protected_test_changes(base, self.cfg.runner.test_file_patterns)
+            found = gw.protected_test_changes(base, self.cfg.runner.test_file_patterns,
+                                              additive=self.cfg.runner.existing_test_policy == "additive")
             if not found:
                 return None
             return PROTECTED_TESTS_REFUSAL.format(target=target, base=base[:12],
-                                                  items="\n".join(f"- {v.describe()}" for v in found[:20]))
+                                                  items="\n".join(f"- {v.describe()}" for v in found[:20]),
+                                                  policy=POLICY_NOTE_ADDITIVE
+                                                  if self.cfg.runner.existing_test_policy == "additive" else "")
         return check
 
     def _taken_over(self, issue: Issue, mr: Any = None) -> bool:
