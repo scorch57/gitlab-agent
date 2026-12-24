@@ -16,6 +16,7 @@ from ..agent import DONE, TEXT_ONLY, AgentRunner, Control, Transcript, merge_too
 from ..agent.loop import TOOL_CALLING_PROBLEM
 from ..agent.tools import readonly_tools
 from ..config import Config
+from ..decisions import Decider, choice, predicate
 from ..forge.base import Forge, MergeRequest
 from ..git_ops import GitError, GitIdentity, GitWorkspace
 from ..learning import LearningStore
@@ -34,6 +35,7 @@ APPROVED = "approved"
 CONCERNS = "concerns"
 CLEAN = "clean"                    # no concerns, approval disabled
 APPROVAL_FAILED = "approval_failed"
+HELD = "held"                      # no concerns, but the approval check wasn't confident enough to approve
 RETRY = "retry"                    # failed; will be retried on a later poll
 STOPPED = "stopped"                # a human took over (labels.human_override) mid-review; nothing was posted
 FAILED = "failed"                  # failed max_attempts times for this commit; "could not review" posted
@@ -54,6 +56,19 @@ FINAL_CHECK = (
     "later costs another round of fixes. Call `submit_review` again with only the additional items, or with "
     "empty lists if there's nothing more. What you already submitted is kept."
 )
+
+
+APPROVE_QUESTION = predicate(
+    "safe_to_approve",
+    "Is this merge request correct, complete for what it says it does, and free of bugs, security problems and "
+    "risky changes, so that it can be approved as it is?")
+
+
+def approval_input(mr: MergeRequest, summary: str, diff_text: str) -> str:
+    text = f"# Merge request {mr.ref}: {mr.title}\n\n{(mr.description or '')[:4000]}\n\n"
+    if summary:
+        text += f"# Automated review summary\n\n{summary}\n\n"
+    return text + f"# Diff\n\n```diff\n{diff_text}\n```"
 
 
 class ReviewIncomplete(Exception):
@@ -97,6 +112,58 @@ class ReviewWorker:
         self.forge = forge
         self.runner = runner
         self.state = state
+        self.decider = Decider(config, getattr(runner, "llm", None))
+
+    # ------------------------------------------------------------------ decision checks
+    def _confirm_fixed(self, mr: MergeRequest, fixed: list[tuple[Finding, tuple[str, str]]],
+                       previous: PreviousReview | None, diff_text: str) -> dict[str, str]:
+        """Second check on findings the review marks fixed. Returns {finding id: why it isn't confirmed}."""
+        gate = self.cfg.decisions.resolved
+        if not (gate.enabled and fixed and self.decider.enabled):
+            return {}
+        changes = (previous.interdiff if previous and previous.interdiff else diff_text) or ""
+        text = (f"# Merge request {mr.ref}: {mr.title}\n\n# Changes since the earlier review\n\n```diff\n"
+                f"{changes}\n```")
+        questions = []
+        for i, (f, _st) in enumerate(fixed):
+            replies = " | ".join(r[:400] for r in f.replies[-3:]) or "(none)"
+            questions.append(choice(
+                f"finding_{i}",
+                f"An earlier review raised this{f' at {f.where}' if f.where else ''}: «{f.body[:1500]}». Replies "
+                f"since: {replies}. Do the changes in the input fix it?",
+                [("fixed", "the problem is gone"), ("partly", "some of it is still there"),
+                 ("not_fixed", "the problem is still there")]))
+        result = self.decider.ask(text, questions, purpose="review.resolved", ref=mr.ref)
+        if result is None:
+            return {}
+        doubts = {}
+        for i, (f, _st) in enumerate(fixed):
+            a = result.get(f"finding_{i}")
+            if a is None:
+                continue              # no answer: keep the review's own verdict
+            p_fixed = a.p("fixed") or 0.0
+            if a.choice != "fixed" or p_fixed < gate.threshold:
+                doubts[f.id] = (f"The review judged this fixed, but the fix check rates it {p_fixed:.0%} likely "
+                                f"fixed (needs {gate.threshold:.0%}; {result.note()}), so I'm leaving it open for "
+                                "a human to confirm.")
+        return doubts
+
+    def _approval_check(self, mr: MergeRequest, review: dict[str, Any], diff_text: str) -> tuple[bool, str]:
+        """Second check before approving a clean review: (approve?, note for the summary)."""
+        gate = self.cfg.decisions.approve
+        if not gate.enabled or not self.cfg.decisions.enabled:
+            return True, ""
+        result = self.decider.ask(approval_input(mr, review.get("summary") or "", diff_text), [APPROVE_QUESTION],
+                                  purpose="review.approve", ref=mr.ref)
+        a = result.get("safe_to_approve") if result else None
+        if a is None or a.probability is None:
+            if gate.when_unavailable == "hold":
+                return False, "the approval check couldn't run, so I'm not approving automatically"
+            return True, ""
+        if a.probability < gate.threshold:
+            return False, (f"the approval check rates it {a.probability:.0%} safe to approve as is (needs "
+                           f"{gate.threshold:.0%}; {result.note()})")
+        return True, f"approval check: {a.probability:.0%} ({result.note()})"
 
     # ------------------------------------------------------------------ helpers
     def _redact(self, text: str) -> str:
@@ -188,7 +255,8 @@ class ReviewWorker:
         holder["gw"] = gw
         gw.clone(repo.clone_url, mr.target_branch)
         gw.checkout_merge_request(repo.clone_url, mr.iid, mr.sha)
-        parsed = parse_diff(gw.git("diff", "--no-color", "--no-ext-diff", "-M", refs["base_sha"], refs["head_sha"]))
+        diff_text = gw.git("diff", "--no-color", "--no-ext-diff", "-M", refs["base_sha"], refs["head_sha"])
+        parsed = parse_diff(diff_text)
 
         tasking = resolve_tasking(
             cfg.agent.tasking_dir, mr, gw.path,
@@ -318,7 +386,7 @@ class ReviewWorker:
             raise ReviewIncomplete(loop.detail or f"model stopped without calling submit_review ({loop.status})")
 
         outcome = self._publish(mr, parsed, submitted, max_comments, loop.iterations, loop.usage, dry_run,
-                                model_text=loop.model_text, previous=previous)
+                                model_text=loop.model_text, previous=previous, diff_text=diff_text)
         transcript.write("result", {"status": outcome.status, "review": outcome.review})
         return outcome
 
@@ -412,7 +480,7 @@ class ReviewWorker:
 
     def _publish(self, mr: MergeRequest, parsed: ParsedDiff, review: dict[str, Any], max_comments: int,
                  iterations: int, usage: dict[str, int], dry_run: bool, model_text: str = "",
-                 previous: PreviousReview | None = None) -> ReviewOutcome:
+                 previous: PreviousReview | None = None, diff_text: str = "") -> ReviewOutcome:
         rv = self.cfg.review
         complete = rv.thoroughness == "complete"
         comments: list[ReviewComment] = sorted(review["comments"], key=lambda c: _SEVERITY_ORDER[c.severity])
@@ -437,6 +505,12 @@ class ReviewWorker:
                 settled.append((f, st))
             else:
                 still_open.append((f, st))
+        # A second check on threads the review calls fixed, before they're resolved.
+        doubts = self._confirm_fixed(mr, [x for x in settled if x[1][0] == "fixed" and x[0].thread], previous,
+                                     diff_text)
+        if doubts:
+            still_open += [(f, ("not_confirmed", doubts[f.id])) for f, _st in settled if f.id in doubts]
+            settled = [x for x in settled if x[0].id not in doubts]
         for f, (st, note) in still_open:          # summary-only items carry forward as concerns
             if not f.thread:
                 concerns.append(f"Still open from the previous review: {f.body}" + (f" ({note})" if note else ""))
@@ -451,6 +525,11 @@ class ReviewWorker:
         has_concerns = bool(comments or overflow or concerns or open_threads or unchecked_threads or not_reviewed
                             or interrupted)
         approve = not has_concerns and rv.approve_when_clean
+        check_note = ""
+        held = False
+        if approve:
+            approve, check_note = self._approval_check(mr, review, diff_text)
+            held = not approve
 
         placed, unplaced = [], []
         for c in comments:
@@ -460,7 +539,8 @@ class ReviewWorker:
 
         record = {"summary": review["summary"], "concerns": concerns,
                   "comments": [c.__dict__ for c in comments + overflow], "approve": approve,
-                  "previous": {k: list(v) for k, v in statuses.items()}, "not_reviewed": not_reviewed}
+                  "previous": {k: list(v) for k, v in statuses.items()}, "not_reviewed": not_reviewed,
+                  "approval_check": check_note, "held": held, "not_confirmed_fixed": sorted(doubts)}
         if dry_run:
             return ReviewOutcome(DRY_RUN, mr.ref, mr.sha, review=record,
                                  detail=f"approve={approve} inline={len(placed)} other={len(unplaced)} "
@@ -479,8 +559,8 @@ class ReviewWorker:
                 log.warning("Could not update earlier finding %s on %s", f.id, mr.ref, exc_info=True)
         for f, (st, note) in open_threads:
             try:
-                self.forge.reply_to_discussion(mr, f.id, self._redact(f"⚠️ Still present in `{sha8}`."
-                                                                      + (f" {note}" if note else "")))
+                head = f"🤔 Not confirmed fixed in `{sha8}`." if st == "not_confirmed" else f"⚠️ Still present in `{sha8}`."
+                self.forge.reply_to_discussion(mr, f.id, self._redact(head + (f" {note}" if note else "")))
                 self.forge.resolve_discussion(mr, f.id, False)   # open, even if it had been marked resolved
             except Exception:
                 log.warning("Could not update earlier finding %s on %s", f.id, mr.ref, exc_info=True)
@@ -497,6 +577,13 @@ class ReviewWorker:
 
         approval = ""
         handed_to: list[str] = []
+        if held:
+            approval = "held"
+            if rv.request_reviewers_on_approve:
+                try:
+                    handed_to = self.forge.add_mr_reviewers(mr, rv.request_reviewers_on_approve)
+                except Exception:
+                    log.exception("Could not request human reviewers on %s", mr.ref)
         if approve:
             try:
                 self.forge.approve_mr(mr, mr.sha)
@@ -523,6 +610,8 @@ class ReviewWorker:
             title, verdict, status = (f"⚠️ {n_items} item{'s' if n_items != 1 else ''} to look at", "concerns", CONCERNS)
         elif approval == "approved":
             title, verdict, status = "✅ no concerns, approved", "approved", APPROVED
+        elif approval == "held":
+            title, verdict, status = "✅ no concerns, approval left to a human", "clean", HELD
         elif approval.startswith("failed"):
             title, verdict, status = "✅ no concerns (approval failed)", "clean", APPROVAL_FAILED
         else:
@@ -543,7 +632,8 @@ class ReviewWorker:
                 line += f", {len(settled) - n_fixed} no longer apply"
             line += f", {len(still_open)} still open" + (f", {len(unchecked)} not re-checked" if unchecked else "") + "."
             parts += ["", line]
-            parts += [f"- ⚠️ still open{f' `{f.where}`' if f.where else ''}: {f.body[:200]}" for f, _ in open_threads]
+            parts += [f"- {'🤔 not confirmed fixed' if st == 'not_confirmed' else '⚠️ still open'}"
+                      f"{f' `{f.where}`' if f.where else ''}: {f.body[:200]}" for f, (st, _n) in open_threads]
             parts += [f"- ❔ not re-checked{f' `{f.where}`' if f.where else ''}: {f.body[:200]}" for f in unchecked_threads]
         if not_reviewed:
             parts += ["", "**Not reviewed:** I didn't get to " + ", ".join(f"`{p}`" for p in not_reviewed)
@@ -557,7 +647,11 @@ class ReviewWorker:
             parts += ["", "I withdrew my earlier approval because this commit raises the concerns above."]
         if approval.startswith("failed"):
             parts += ["", f"I found no concerns but couldn't approve: `{approval[8:]}`"]
-        if approval == "approved" and rv.mention_on_approve:
+        if held:
+            parts += ["", f"The review found nothing to raise, but I'm not approving: {check_note}. Please take a look."]
+        elif approval == "approved" and check_note:
+            parts += ["", f"<sub>{check_note}</sub>"]
+        if approval in ("approved", "held") and rv.mention_on_approve:
             parts += ["", f"{' '.join(rv.mention_on_approve)}: ready for human review."]
         if handed_to:
             parts += ["", "Requested human review from " + ", ".join(f"@{u}" for u in handed_to) + "."]

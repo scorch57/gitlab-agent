@@ -16,6 +16,15 @@ model_list:
   #     model: ollama_chat/qwen2.5-coder:32b
   #     api_base: http://ollama:11434
 
+  # Decision model for the agents' `decisions.model: decider` (POST /v1/decisions; needs LiteLLM 1.104.2+).
+  # Self-hosted vLLM (0.32+) serving a model it has a decision strategy for (LiteLLM sends it to vLLM's
+  # /v1/systemone); use the model name vLLM serves:
+  # - model_name: decider
+  #   litellm_params:
+  #     model: hosted_vllm/<served-model-name>
+  #     api_base: http://vllm:8000/v1
+  # Or a Strands Decider server: model: strands_decider/<model>, api_base: <its URL> (STRANDS_DECIDER_API_BASE).
+
 litellm_settings:
   drop_params: true          # drop params a provider doesn't support instead of erroring
   request_timeout: 600

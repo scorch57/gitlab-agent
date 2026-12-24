@@ -460,6 +460,43 @@ class ManagerSection(BaseModel):
     max_issue_changes_per_cycle: int = Field(default=5, ge=0)
 
 
+class DecisionGate(BaseModel):
+    enabled: bool = True
+    threshold: float = Field(default=0.8, ge=0.0, le=1.0)
+
+
+class ApproveGate(DecisionGate):
+    # When the check can't run (no decision model and no fallback, or both failed): approve as before, or hold.
+    when_unavailable: Literal["approve", "hold"] = "approve"
+
+
+class SplitGate(DecisionGate):
+    threshold: float = Field(default=0.75, ge=0.0, le=1.0)
+    max_parts: int = Field(default=4, ge=2, le=8)
+    min_issue_chars: int = 400     # shorter issues are never split (saves the call)
+
+
+class DecisionsSection(BaseModel):
+    """Typed yes/no / pick-one checks with probabilities (decisions.py).
+
+    With ``model`` set, questions go to the gateway's ``POST /v1/decisions`` (OpenAI Decisions format, e.g. a
+    LiteLLM ``model_list`` entry for a decision model served by vLLM). Without it, or when that call fails,
+    ``fallback: chat`` asks the chat model for the same typed answers with a confidence (less calibrated).
+    """
+    enabled: bool = False
+    model: str | None = None              # decision model alias on the gateway; None = use the fallback only
+    base_url: str | None = None           # default: llm.base_url
+    api_key: SecretStr | None = None      # default: llm.api_key
+    timeout_seconds: float = 60
+    fallback: Literal["chat", "none"] = "chat"
+    chat_model: str | None = None         # fallback model; default llm.model
+    max_input_chars: int = 60_000
+    log: bool = True                      # every decision -> <state_dir>/decisions.jsonl (for checking thresholds)
+    approve: ApproveGate = Field(default_factory=ApproveGate)       # reviewer: second check before approving
+    resolved: DecisionGate = Field(default_factory=DecisionGate)    # reviewer: confirm "fixed" before resolving
+    split: SplitGate = Field(default_factory=SplitGate)             # developer: split a big issue into stacked MRs
+
+
 class LoggingSection(BaseModel):
     level: str = "INFO"
     format: Literal["text", "json"] = "text"
@@ -483,6 +520,7 @@ class Config(BaseModel):
     skills: SkillsSection = Field(default_factory=SkillsSection)
     planning: PlanningSection = Field(default_factory=PlanningSection)
     manager: ManagerSection = Field(default_factory=ManagerSection)
+    decisions: DecisionsSection = Field(default_factory=DecisionsSection)
     logging: LoggingSection = Field(default_factory=LoggingSection)
 
     @model_validator(mode="after")

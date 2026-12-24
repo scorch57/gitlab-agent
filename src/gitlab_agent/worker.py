@@ -17,6 +17,8 @@ from .config import Config
 from .forge.base import ChangeRequestSpec, Forge, Issue
 from .git_ops import GitError, GitIdentity, GitWorkspace, branch_name_for
 from .progress import ProgressKeeper, wip_branch
+from .decisions import Decider
+from .stacking import SplitPlan, SplitStore, decide_split, part_branch, part_context
 from .agent.test_guard import POLICY_NOTE_ADDITIVE, PROTECTED_TESTS_REFUSAL, RESTORED_NOTICE
 from .grouping import LINKED_ISSUE_RX, Home, IssueGrouper
 from .failures import FailureLog, FailureRecord, KIND_TEXT, classify_exception, classify_result, marker, plan
@@ -55,6 +57,8 @@ class IssueWorker:
         self.state = state
         self.failures = FailureLog(config.agent.state_dir)
         self.progress = ProgressKeeper.from_config(config)
+        self.decider = Decider(config, getattr(runner, "llm", None))
+        self.splits = SplitStore(config.agent.state_dir)
 
     # ------------------------------------------------------------------ helpers
     @property
@@ -261,14 +265,22 @@ class IssueWorker:
             return False
 
     # ------------------------------------------------------------------ unfinished work
-    def _track(self, issue: Issue, holder: dict[str, Any], gw: GitWorkspace, url: str | None, dry_run: bool) -> None:
+    def _progress_names(self, issue: Issue, part: int | None) -> tuple[str, str]:
+        """(progress key, WIP branch) for the issue, or for one part of a split issue."""
+        prefix = self.cfg.submission.branch_prefix
+        if part:
+            return f"{issue.ref}~p{part}", wip_branch(prefix, "issue", f"{issue.iid}-p{part}")   # type: ignore[arg-type]
+        return issue.ref, wip_branch(prefix, "issue", issue.iid)
+
+    def _track(self, issue: Issue, holder: dict[str, Any], gw: GitWorkspace, url: str | None, dry_run: bool,
+               part: int | None = None) -> None:
         """Remember where this run's unfinished work goes, here and on disk (for a restart after a crash)."""
-        wip = wip_branch(self.cfg.submission.branch_prefix, "issue", issue.iid)
-        holder["save"] = (issue.ref, None if dry_run else url, wip)
+        key, wip = self._progress_names(issue, part)
+        holder["save"] = (key, None if dry_run else url, wip)
         if not dry_run:
             self.state.register_workspace(f"issue:{issue.ref}", kind="issue", project_id=issue.project_id,
                                           iid=issue.iid, path=str(gw.path), base=gw.base_sha, url=url,
-                                          wip=wip, progress_key=issue.ref, tests_base=getattr(gw, "tests_base", None))
+                                          wip=wip, progress_key=key, tests_base=getattr(gw, "tests_base", None))
 
     def _pushed(self, issue: Issue, gw: GitWorkspace) -> None:
         self.state.register_workspace(f"issue:{issue.ref}", pushed=gw.pushed_sha)
@@ -281,7 +293,8 @@ class IssueWorker:
         saved = self.progress.save(holder.get("gw"), key=key, push_url=url, branch=wip, reason=reason)
         return f"{saved.describe()}\n\n" if saved else ""
 
-    def _restore(self, issue: Issue, gw: GitWorkspace, url: str, resumed: list[str] | None) -> str | None:
+    def _restore(self, issue: Issue, gw: GitWorkspace, url: str, resumed: list[str] | None,
+                 part: int | None = None) -> str | None:
         """Check the remote for earlier work on this issue and pick it up. Returns context for the model."""
         parts = []
         if resumed is not None:
@@ -290,8 +303,8 @@ class IssueWorker:
                          "It already has these commits (newest first); build on them, don't redo them:\n"
                          + ("\n".join(f"- {c}" for c in resumed[:30]) or "- (none)"))
         if self.cfg.runner.resume_from_remote:
-            restored = self.progress.restore(gw, key=issue.ref, url=url,
-                                             branch=wip_branch(self.cfg.submission.branch_prefix, "issue", issue.iid))
+            key, wip = self._progress_names(issue, part)
+            restored = self.progress.restore(gw, key=key, url=url, branch=wip)
             if restored:
                 parts.append(restored.context())
         return "\n\n".join(parts) or None
@@ -366,6 +379,10 @@ class IssueWorker:
             self._comment(issue, f"There is already an open merge request for this issue: {existing.web_url}", dry_run)
             return Outcome(MR_EXISTS, issue.ref, mr_url=existing.web_url), None, None
 
+        plan = self.splits.load(issue.ref)               # an earlier attempt already split it: keep that stack
+        if plan and plan.split:
+            return self._stacked(issue, plan, repo, target, branch, dry_run, holder)
+
         home = None
         if cfg.grouping.mode != "off":
             try:
@@ -375,10 +392,90 @@ class IssueWorker:
         if home:
             return self._extend(issue, home, dry_run, holder)
 
+        if plan is None and self._may_split():
+            plan = decide_split(cfg, self.decider, self.runner.llm, issue)
+            log.info("%s: split check: %s (%s)", issue.ref, "split" if plan.split else "one merge request",
+                     plan.source)
+            if not dry_run:
+                self.splits.save(issue.ref, plan)
+            if plan.split:
+                self._comment(issue, self._split_comment(plan), dry_run)
+                return self._stacked(issue, plan, repo, target, branch, dry_run, holder)
+        return self._build(issue, repo, target, branch, dry_run, holder)
+
+    # ------------------------------------------------------------------ split into stacked merge requests
+    def _may_split(self) -> bool:
+        d = self.cfg.decisions
+        return bool(d.enabled and d.split.enabled and self.decider.enabled
+                    and self.cfg.submission.mode == "merge_request")   # forks can't target another MR's branch
+
+    def _had_request(self, repo: Any, branch: str) -> bool:
+        try:
+            return self.forge.branch_had_change_request(repo, branch)
+        except Exception:
+            log.warning("Could not check for earlier merge requests from %s", branch, exc_info=True)
+            return False
+
+    def _split_comment(self, plan: SplitPlan) -> str:
+        p = f" ({plan.probability:.0%}, {plan.source})" if plan.probability is not None else ""
+        return (f"🪜 This issue looks better as {len(plan.parts)} smaller merge requests{p}, so I'll deliver it as a "
+                "stack: each part is its own merge request on top of the previous one, so each can be reviewed "
+                f"on its own.\n\n{plan.outline()}\n\nMerge them in order; GitLab retargets the next one when one "
+                "is merged.")
+
+    def _stacked(self, issue: Issue, plan: SplitPlan, repo: Any, target: str, branch: str, dry_run: bool,
+                 holder: dict[str, Any]) -> tuple[Outcome, GitWorkspace | None, AgentResult | None]:
+        """Work the parts in order. Parts that already have an open merge request are skipped, so a retry carries
+        on where the last attempt stopped."""
+        n = len(plan.parts)
+        prev, prev_mr = target, None
+        opened: list[Any] = []
+        last: tuple[Outcome, GitWorkspace | None, AgentResult | None] | None = None
+        for k in range(1, n + 1):
+            b = part_branch(branch, k)
+            existing = self.forge.find_open_change_request(repo, b)
+            if existing:
+                prev, prev_mr = b, existing
+                opened.append(existing)
+                continue
+            if self._had_request(repo, b):              # merged (or closed by a person): that part is settled
+                log.info("%s: part %d (%s) already had a merge request; moving on", issue.ref, k, b)
+                prev, prev_mr = b, None                 # the next part starts from it, or from the target if gone
+                continue
+            if last and last[1] and not (self.cfg.runner.keep_workspaces or dry_run):
+                last[1].cleanup()                       # the previous part is done; process() cleans up the last
+            last = self._build(issue, repo, target, b, dry_run, holder, part=k, plan=plan, start=prev,
+                               prev_mr=prev_mr)
+            outcome = last[0]
+            if outcome.status != MR_OPENED:
+                if opened and outcome.status not in (DRY_RUN,):
+                    outcome.detail = (f"part {k} of {n}: {outcome.detail}" if outcome.detail else f"part {k} of {n}")
+                return last
+            mr = holder.get("mr")
+            prev, prev_mr = b, mr
+            opened.append(mr)
+        if last is None:                                 # every part already has a merge request
+            self._labels(issue, add=[self.cfg.labels.review], remove=[self.cfg.labels.in_progress], dry_run=dry_run)
+            if not dry_run:
+                self.splits.clear(issue.ref)
+            return Outcome(MR_EXISTS, issue.ref, mr_url=opened[-1].web_url if opened else None), None, None
+        if not dry_run:
+            self.splits.clear(issue.ref)
+        return last
+
+    # ------------------------------------------------------------------ one branch -> one merge request
+    def _build(self, issue: Issue, repo: Any, target: str, branch: str, dry_run: bool, holder: dict[str, Any], *,
+               part: int | None = None, plan: SplitPlan | None = None, start: str | None = None,
+               prev_mr: Any = None) -> tuple[Outcome, GitWorkspace | None, AgentResult | None]:
+        """Implement the issue (or one part of it) on `branch`, starting from `start` (default: the target),
+        and open a merge request into `start`."""
+        cfg, L, sub = self.cfg, self.cfg.labels, self.cfg.submission
+        n = len(plan.parts) if plan else 0
+        final = part is None or part == n
         push_target = None if dry_run else self.forge.prepare_push_target(repo, sub.mode)
         url = push_target.push_url if push_target else repo.clone_url
 
-        gw = self._workspace(f"{project_dir_name(issue.project_path)}-{issue.iid}")
+        gw = self._workspace(f"{project_dir_name(issue.project_path)}-{issue.iid}" + (f"-p{part}" if part else ""))
         holder["gw"] = gw
         # Look at the remote first: an earlier attempt (or a person) may already have pushed this branch.
         remote_tip = None
@@ -391,22 +488,43 @@ class IssueWorker:
                 log.info("%s: %s belongs to a closed merge request; starting fresh", issue.ref, branch)
                 remote_tip = None
         gw.clone(repo.clone_url, target, depth=cfg.runner.clone_depth)
+        base_ref = f"refs/remotes/origin/{target}"
+        mr_target = target
+        if start and start != target:
+            # A stacked part starts from the previous part's branch, unless that has been merged meanwhile.
+            try:
+                if gw.remote_sha(url, start):
+                    gw.fetch_ref(url, start, f"refs/remotes/origin/{start}")
+                    base_ref, mr_target = f"refs/remotes/origin/{start}", start
+                else:
+                    log.info("%s: %s is gone (merged?); part %s starts from %s", issue.ref, start, part, target)
+                    prev_mr = None
+            except GitError:
+                raise GitError(f"could not fetch {start}, the branch of the previous part")
+            if base_ref != f"refs/remotes/origin/{target}":
+                gw.git("checkout", "-q", "--detach", base_ref)
+                gw.base_sha = gw.git("rev-parse", "HEAD")
         resumed: list[str] | None = None
         if remote_tip:
             try:
-                gw.resume_branch(url, branch, f"refs/remotes/origin/{target}")
+                gw.resume_branch(url, branch, base_ref)
                 resumed = gw.git("log", "--format=%h %an: %s", f"{gw.base_sha}..HEAD").splitlines()
                 log.info("%s: continuing on the existing branch %s (%d commits)", issue.ref, branch, len(resumed))
             except GitError:
                 log.warning("%s: could not continue on %s; starting fresh", issue.ref, branch, exc_info=True)
                 remote_tip = None
-                gw.git("checkout", "-q", "--detach", f"refs/remotes/origin/{target}")
+                gw.git("checkout", "-q", "--detach", base_ref)
                 gw.base_sha = gw.git("rev-parse", "HEAD")
         if not remote_tip:
             gw.create_branch(branch)
-        gw.tests_base = gw.base_sha   # type: ignore[attr-defined]
-        self._track(issue, holder, gw, url, dry_run)
-        resume_context = self._restore(issue, gw, url, resumed)
+        # Tests that exist on the target branch are protected; tests added by earlier parts aren't.
+        gw.tests_base = (gw.git("merge-base", "HEAD", f"refs/remotes/origin/{target}", check=False) or gw.base_sha
+                         ) if part and part > 1 else gw.base_sha   # type: ignore[attr-defined]
+        self._track(issue, holder, gw, url, dry_run, part=part)
+        resume_context = self._restore(issue, gw, url, resumed, part=part)
+        if plan and part:
+            resume_context = "\n\n".join(x for x in (part_context(plan, part, mr_target if mr_target != target
+                                                                     else None, prev_mr), resume_context) if x)
         tasking = self._prepare(issue, gw)
 
         test_permission = self._grant(gw, issue)
@@ -418,7 +536,7 @@ class IssueWorker:
             previous_handoff=self.state.load_handoff(issue.ref),
             branch_context=resume_context,
             test_permission=test_permission,
-            finish_check=self._tests_check(gw, gw.base_sha, target, issue),
+            finish_check=self._tests_check(gw, getattr(gw, "tests_base", gw.base_sha), target, issue),
             planning=cfg.planning,
             checklist=(IssueChecklist(self.forge, issue)
                        if cfg.runner.update_issue_checklist and not dry_run else None),
@@ -445,8 +563,17 @@ class IssueWorker:
         self._pushed(issue, gw)
         stat = gw.git("diff", "--stat", f"{gw.base_sha}..HEAD")
 
+        if plan and part:
+            stack = (f"**Part {part} of {n}** of {issue.ref}, delivered as stacked merge requests:\n\n"
+                     f"{plan.outline(current=part)}\n\n")
+            if mr_target != target:
+                stack += (f"This merge request targets `{mr_target}`" + (f" ({prev_mr.web_url})" if prev_mr else "")
+                          + f": review and merge that first; GitLab then retargets this one to `{target}`.\n\n")
+            head = (f"Closes {issue.ref}" if final else f"Part of {issue.ref}") + "\n\n" + stack
+        else:
+            head = f"Closes {issue.ref}\n\n"
         description = (
-            f"Closes {issue.ref}\n\n## Summary\n\n{result.summary or '(no summary provided)'}\n\n"
+            f"{head}## Summary\n\n{result.summary or '(no summary provided)'}\n\n"
             f"## Files changed\n\n```\n{stat}\n```\n"
         )
         if reverted:
@@ -456,11 +583,14 @@ class IssueWorker:
         description += f"\n---\n{self._footer(result)}\n"
         me = self.forge.whoami()
         reviewers = [issue.author_id] if sub.request_review_from_issue_author and issue.author_id not in (0, me.id) else []
+        title = result.mr_title or f"{issue.title} (#{issue.iid})"
+        if plan and part:
+            title = f"[{part}/{n}] {result.mr_title or plan.parts[part - 1].title} (#{issue.iid})"
         spec = ChangeRequestSpec(
-            title=result.mr_title or f"{issue.title} (#{issue.iid})",
+            title=title,
             description=self._redact(description),
             source_branch=branch,
-            target_branch=target,
+            target_branch=mr_target,
             labels=list(sub.extra_labels),
             reviewer_ids=reviewers,
             draft=sub.draft,
@@ -468,11 +598,17 @@ class IssueWorker:
             squash=sub.squash,
         )
         mr = self.forge.create_change_request(repo, push_target, spec)
+        holder["mr"] = mr
         self.state.clear_handoff(issue.ref)
-        self.progress.clear(gw, key=issue.ref, url=url, branch=holder["save"][2])
+        self.progress.clear(gw, key=holder["save"][0], url=url, branch=holder["save"][2])
+        if not final:
+            self._comment(issue, f"✅ Part {part} of {n} is up for review: {mr.web_url}\n\n{result.summary[:1500]}\n\n"
+                                 f"Next: part {part + 1}, {plan.parts[part].title}.\n\n{self._footer(result)}", False)
+            return Outcome(MR_OPENED, issue.ref, mr_url=mr.web_url, agent=result), gw, result
         self._labels(issue, add=[L.review], remove=[L.in_progress], dry_run=False)
-        self._comment(issue, f"✅ I've opened {mr.web_url} for review.\n\n{result.summary[:2000]}\n\n{self._footer(result)}",
-                      False)
+        what = (f"the last part ({part} of {n}) as {mr.web_url}; all {n} parts are now up for review, in order"
+                if part else f"{mr.web_url} for review")
+        self._comment(issue, f"✅ I've opened {what}.\n\n{result.summary[:2000]}\n\n{self._footer(result)}", False)
         return Outcome(MR_OPENED, issue.ref, mr_url=mr.web_url, agent=result), gw, result
 
     # ------------------------------------------------------------------ related issue -> existing branch

@@ -169,8 +169,8 @@ class _ReviewMixin(_FollowUpMixin):
         return [self._to_mr(o) for o in objs]
 
     def list_merged_merge_requests(self, project: str | None = None, since: str | None = None,
-                                   limit: int = 100) -> list[MergeRequest]:
-        params: dict[str, Any] = {"state": "merged", "iterator": True, "order_by": "updated_at", "sort": "desc"}
+                                   limit: int = 100, state: str = "merged") -> list[MergeRequest]:
+        params: dict[str, Any] = {"state": state, "iterator": True, "order_by": "updated_at", "sort": "desc"}
         if since:
             params["updated_after"] = since
         found: list[MergeRequest] = []
@@ -183,6 +183,18 @@ class _ReviewMixin(_FollowUpMixin):
                 if len(found) >= limit:
                     return found
         return found
+
+    def mr_diff_text(self, mr: MergeRequest, max_chars: int = 200_000) -> str:
+        """The merge request's diff as unified-diff text (from GitLab's stored changes; no clone needed)."""
+        data = self._mr(mr).changes()
+        out, size = [], 0
+        for c in (data.get("changes") if isinstance(data, dict) else None) or []:
+            chunk = f"diff --git a/{c.get('old_path')} b/{c.get('new_path')}\n{c.get('diff') or ''}"
+            out.append(chunk)
+            size += len(chunk)
+            if size > max_chars:
+                break
+        return "\n".join(out)[:max_chars]
 
     def get_merge_request(self, project: str | int, iid: int) -> MergeRequest:
         return self._to_mr(self.gl.projects.get(project, lazy=True).mergerequests.get(iid))

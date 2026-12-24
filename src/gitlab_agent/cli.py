@@ -89,7 +89,76 @@ def cmd_check(cfg: Config, args: argparse.Namespace) -> int:
         except Exception as exc:
             ok = False
             print(f"Model gateway FAILED: {type(exc).__name__}: {exc}")
+        if cfg.decisions.enabled:
+            from .decisions import Decider
+
+            try:
+                status = Decider(cfg, LLMClient(cfg.llm)).ping()
+            except Exception as exc:
+                status = f"FAILED: {type(exc).__name__}: {exc}"
+            target = cfg.decisions.model or f"no decision model; fallback {cfg.decisions.fallback}"
+            print(f"Decisions ({target}): {status}")
+            if status.startswith("FAILED"):
+                ok = False
+            elif cfg.decisions.model and "(emulated)" in status:
+                print("  note: the decision model didn't answer, so the chat model stood in (see the log above)")
     return 0 if ok else 1
+
+
+def cmd_decisions_eval(cfg: Config, args: argparse.Namespace) -> int:
+    """Run the reviewer's approval check over finished merge requests to see how a threshold would behave.
+    Read-only: nothing is posted or approved."""
+    import csv
+    import time as _time
+
+    from .decisions import Decider
+    from .forge.gitlab import GitLabForge
+    from .llm import LLMClient
+    from .review.worker import APPROVE_QUESTION, approval_input
+
+    if not cfg.decisions.enabled:
+        print("decisions.enabled is false in the config; nothing to evaluate.", file=sys.stderr)
+        return 2
+    forge = GitLabForge(cfg)
+    decider = Decider(cfg, LLMClient(cfg.llm))
+    me = forge.whoami().username
+    rows = []
+    for state in ("merged", "closed"):
+        for mr in forge.list_merged_merge_requests(project=args.project, limit=args.limit, state=state):
+            try:
+                diff = forge.mr_diff_text(mr, cfg.decisions.max_input_chars)
+            except Exception as exc:
+                print(f"  {mr.ref}: no diff ({exc})", file=sys.stderr)
+                continue
+            human = [n for n in forge.load_mr_notes(mr) if n.author_username != me]
+            r = decider.ask(approval_input(mr, "", diff), [APPROVE_QUESTION], purpose="eval.approve", ref=mr.ref)
+            a = r.get("safe_to_approve") if r else None
+            p = a.probability if a else None
+            rows.append({"ref": mr.ref, "state": state, "human_comments": len(human),
+                         "p_safe": "" if p is None else round(p, 3), "source": r.source if r else "",
+                         "title": mr.title[:80]})
+            print(f"  {mr.ref:<40} {state:<7} comments={len(human):<3} p={'-' if p is None else f'{p:.2f}'}")
+    if not rows:
+        print("No merged or closed merge requests found.")
+        return 0
+    scored = [r for r in rows if r["p_safe"] != ""]
+    merged = [r for r in scored if r["state"] == "merged"]
+    closed = [r for r in scored if r["state"] == "closed"]
+    print(f"\n{len(scored)} scored ({len(merged)} merged, {len(closed)} closed without merging)")
+    print("threshold | merged it would approve | closed it would approve (should be low)")
+    for t in (0.5, 0.6, 0.7, 0.8, 0.9, 0.95):
+        m = sum(1 for r in merged if r["p_safe"] >= t)
+        c = sum(1 for r in closed if r["p_safe"] >= t)
+        print(f"  {t:.2f}    | {m}/{len(merged):<22} | {c}/{len(closed)}")
+    out = Path(cfg.agent.state_dir) / f"decisions-eval-{_time.strftime('%Y%m%d-%H%M%S')}.csv"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    print(f"\nRows: {out}\nCurrent threshold: decisions.approve.threshold = {cfg.decisions.approve.threshold}. "
+          "Merged merge requests are the final, accepted versions, so treat this as a rough guide.")
+    return 0
 
 
 def cmd_learn_history(cfg: Config, args: argparse.Namespace) -> int:
@@ -229,6 +298,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--batch-size", type=int, default=8, help="Merge requests per reflection call (default 8)")
     p.add_argument("--dry-run", action="store_true", help="Show what would be learned; write nothing")
     p.add_argument("--force", action="store_true", help="Also go through merge requests already learned from")
+    p = sub.add_parser("decisions-eval", help="Score finished merge requests with the approval check, to choose "
+                                              "decisions.approve.threshold (read-only)")
+    p.add_argument("--project", help="Only this project (path or id)")
+    p.add_argument("--limit", type=int, default=30, help="Newest N merged and N closed merge requests (default 30)")
     p = sub.add_parser("healthcheck", help="Exit non-zero if the loop's heartbeat is stale (for Docker HEALTHCHECK)")
     p.add_argument("--max-age", type=int)
 
@@ -242,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "run": cmd_run, "once": cmd_once, "process": cmd_process, "check": cmd_check,
         "show-tasking": cmd_show_tasking, "healthcheck": cmd_healthcheck, "learn-history": cmd_learn_history,
+        "decisions-eval": cmd_decisions_eval,
     }
     return handlers[args.command](cfg, args)
 

@@ -388,6 +388,16 @@ class _GitLabHandler(_JSONHandler):
             if mr is None:
                 return 404, {"message": "404 Merge Request Not Found"}
             sub = rest[2:]
+            if sub == ["changes"] and method == "GET":
+                if "changes" in mr:
+                    return 200, {**mr, "changes": mr["changes"]}
+                out = subprocess.run(["git", "--git-dir", project["http_url_to_repo"], "diff",
+                                      f"{mr['target_branch']}...{mr['source_branch']}"], capture_output=True, text=True)
+                files = re.findall(r"^diff --git a/(\S+) b/(\S+)$", out.stdout, re.M)
+                chunks = re.split(r"^diff --git .*$", out.stdout, flags=re.M)[1:]
+                return 200, {**mr, "changes": [{"old_path": a, "new_path": b, "diff": c.split("\n@@", 1)[-1]
+                                                and "@@" + c.split("\n@@", 1)[-1]}
+                                               for (a, b), c in zip(files, chunks)]}
             if not sub and method == "GET":
                 users = {u["id"]: u for u in [app.user, app.alice, *app.tokens.values()]}
                 return 200, {**mr, "reviewers": [users.get(i, {"id": i}) for i in mr["reviewer_ids"]]}
@@ -504,6 +514,10 @@ class FakeLLM(_Server):
         self.headers: list[dict[str, str]] = []
         self.served_model: str | None = None  # model name to report back; default echoes the request
         self._calls = itertools.count(1)
+        # POST /v1/decisions: set `decide` to a callable(request_json) -> {"answers": [...]} (or (status, body))
+        # to serve it; left None, the endpoint answers 404 like a gateway without a decision model.
+        self.decide: Any = None
+        self.decision_requests: list[dict[str, Any]] = []
         super().__init__(_LLMHandler)
 
     def next_response(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -545,6 +559,15 @@ class _LLMHandler(_JSONHandler):
 
     def do_POST(self) -> None:
         app: FakeLLM = self.server.app  # type: ignore[attr-defined]
+        if self.path.endswith("/decisions"):
+            req = self._body()
+            app.decision_requests.append(req)
+            if app.decide is None:
+                return self._send(404, {"error": {"message": "no decision model"}})
+            out = app.decide(req)
+            status, body = out if isinstance(out, tuple) else (200, out)
+            return self._send(status, {"model": req.get("model"), "usage": {"input_tokens": 50}, **body}
+                              if status == 200 else body)
         if not self.path.endswith("/chat/completions"):
             return self._send(404, {"error": "not found"})
         req = self._body()

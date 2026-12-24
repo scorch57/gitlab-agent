@@ -624,6 +624,55 @@ When it wants to change something it can't, it says so under `questions` in the 
 `agent-pm::obsolete` and a comment for a maintainer to confirm and close) or `off` (no tools). Each cycle the task
 message also lists open issues with very similar titles as candidates for one being obsolete.
 
+## Decision checks (`decisions`)
+
+Optional typed checks at fixed points in the workflow. Each one asks a yes/no or pick-one question and gets
+back a **probability**, which is compared with a threshold. They are framework checkpoints, not a tool the
+model can call or talk its way around. Off by default (`decisions.enabled: false`).
+
+| Check | Role | Question | Below the threshold |
+|---|---|---|---|
+| `decisions.approve` | reviewer | Is this MR safe to approve as is? (asked only when the review found nothing) | No approval: the summary says "approval left to a human" with the score, `review.request_reviewers_on_approve` / `mention_on_approve` are used, status `held` |
+| `decisions.resolved` | reviewer | For each thread the review calls fixed: do the changes since the last review fix it? (fixed / partly / not fixed) | The thread stays open with "🤔 Not confirmed fixed" and the score; it counts as an open item, so no approval |
+| `decisions.split` | developer | Should this issue be several smaller merge requests? | One merge request, as before |
+
+**Where the answers come from.** With `decisions.model` set, questions go to the gateway's
+`POST /v1/decisions` (the OpenAI Decisions format) using `llm.base_url` and key unless `decisions.base_url` /
+`api_key` are set. LiteLLM 1.104.2+ serves this for decision models, including a self-hosted vLLM 0.32+; see
+the commented `decider` entry in `config/litellm.yaml`. Without a decision model, or when that call fails,
+`decisions.fallback: chat` asks the chat model (`decisions.chat_model`, default `llm.model`) for the same typed
+answers and its own confidence. That keeps the checks working while the decision model is being set up, but
+the numbers are less calibrated, and comments say so. `fallback: none` skips the check instead. For the
+approval check, `decisions.approve.when_unavailable` chooses what happens then: `approve` (as before) or `hold`.
+
+**Splitting into stacked merge requests.** For issues of at least `split.min_issue_chars`, the developer asks
+whether to split before starting (only in `merge_request` mode; a fork's MR can't target another MR's branch).
+If P(split) ≥ `split.threshold`, the planning model (`planning.model`, else `llm.model`) splits the issue into
+2–`split.max_parts` ordered parts. The issue gets a comment with the plan, and each part is worked as its own
+run, branch and merge request, **stacked** on the previous one:
+
+```
+main <- [1/3] agent/12-big-thing-p1   "Part of #12"
+     <- [2/3] agent/12-big-thing-p2   targets agent/12-big-thing-p1
+     <- [3/3] agent/12-big-thing-p3   targets agent/12-big-thing-p2, "Closes #12"
+```
+
+* The model doing part *k* sees the whole plan, its own part, and that earlier parts are already in its checkout.
+* Reviewers review one part's diff at a time. Merge them in order: when a lower one is merged and its branch
+  deleted, GitLab retargets the next one to `main`.
+* The plan (or a "don't split" answer) is kept in `<state_dir>/splits/`, so a retry carries on with the same
+  stack and isn't asked again. Parts that already have an open, merged or closed merge request are skipped, and
+  a part whose lower branch is gone (merged) starts from the target branch.
+* A failed part saves its unfinished work to `agent/wip/issue-<iid>-p<k>` like any other run.
+* Tests on the target branch stay protected in every part; tests added by earlier parts don't.
+* Follow-ups and reviews treat each part's merge request like any other.
+
+**Choosing thresholds.** Every decision is logged to `<state_dir>/decisions.jsonl` (question, answer,
+probability, which model answered). `gitlab-agent decisions-eval [--project P] [--limit N]` scores the newest
+merged and closed-without-merging merge requests with the approval check, prints how many of each would be
+approved at thresholds from 0.5 to 0.95, and writes a CSV. It's read-only. Merged MRs are the accepted final
+versions, so use it as a rough guide. `gitlab-agent check` also reports which model answers decisions.
+
 ## Reviewer role
 
 A second deployment of the same image with `agent.role: reviewer`. Use `config/reviewer.yaml`
@@ -737,6 +786,8 @@ instances, because `scope=all` includes every public and internal project the us
 | `runner.save_progress_on_failure` | true | Push a failed or interrupted run's unfinished work to `agent/wip/…` (see [Unfinished work](#unfinished-work-is-pushed-and-picked-up-again)) |
 | `runner.resume_from_remote` | true | Before continuing, resume an existing issue branch and re-apply saved work |
 | `runner.rebase_on_push_rejection` | true | Replay onto commits pushed meanwhile instead of failing the push |
+| `decisions.enabled` / `model` / `fallback` | false / – / `chat` | Typed checks with probabilities via `/v1/decisions` (see [Decision checks](#decision-checks-decisions)) |
+| `decisions.approve.threshold` / `resolved.threshold` / `split.threshold` | 0.8 / 0.8 / 0.75 | How sure each check must be |
 
 To run **several deployments** (different agent users, intervals, projects or tasking
 directories), run more containers, each with its own `.env`/config. Use one container per
@@ -805,6 +856,7 @@ gitlab-agent process <project> <mr-iid> --mr       # developer: run a follow-up 
 gitlab-agent process <project> <0|milestone-iid>   # manager: one planning cycle for the project goal or a stage
 gitlab-agent check [--skip-llm]          # validate config, dirs, GitLab auth, gateway
 gitlab-agent show-tasking --project p --iid n [--labels a,b] [--prompt] [--tasking-dir DIR]
+gitlab-agent decisions-eval [--project p] [--limit n]   # score finished MRs with the approval check
 gitlab-agent healthcheck                 # used by Docker HEALTHCHECK (heartbeat freshness)
 ```
 
@@ -854,6 +906,8 @@ src/gitlab_agent/
                     status issue), prompts
   git_ops.py        workspace + push guardrails
   progress.py       unfinished work: save to agent/wip/… on failure, re-apply on the next attempt, crash salvage
+  decisions.py      typed checks with probabilities: /v1/decisions client, chat fallback, decisions.jsonl
+  stacking.py       split a big issue into stacked merge requests (plan, state, part context)
   llm.py            OpenAI-compatible gateway client
   tasking.py        tasking-directory layer resolution
   forge/            Forge interface + GitLab implementation (add others here)
