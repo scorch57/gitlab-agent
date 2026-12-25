@@ -1,8 +1,9 @@
 """Typed checks with probabilities: "is this safe to approve?", "is this finding fixed?", "should this be split?".
 
 The framework asks these at fixed checkpoints (they are never a tool the model can call). With
-``decisions.model`` set, questions go to the gateway's ``POST /v1/decisions`` endpoint (OpenAI Decisions
-format; LiteLLM serves it for decision models, including a self-hosted vLLM). Each answer comes back with a
+``decisions.model`` set, questions go to the gateway's ``POST /v1/systemone`` (System One format, the default;
+yes/no questions carry ``criteria`` for true and false) or ``POST /v1/decisions`` (OpenAI Decisions format).
+LiteLLM serves both for decision models, including a self-hosted vLLM. Each answer comes back with a
 probability, which the checkpoint compares with its threshold.
 
 Without a decision model, or when the call fails, ``decisions.fallback: chat`` asks the chat model for the same
@@ -39,9 +40,21 @@ class Question:
     instructions: str
     choices: list[Choice] = field(default_factory=list)   # choice
     levels: list[str] = field(default_factory=list)       # score: labels from lowest to highest
+    criteria: dict[str, str] = field(default_factory=dict)  # predicate: {"true": ..., "false": ...}
+
+    def full_instructions(self) -> str:
+        """The instructions with the yes/no criteria written in, for formats that have no criteria field."""
+        text = self.instructions
+        if self.criteria.get("true"):
+            text += f"\nAnswer yes if {self.criteria['true']}."
+        if self.criteria.get("false"):
+            text += f"\nAnswer no if {self.criteria['false']}."
+        return text
 
     def to_api(self) -> dict[str, Any]:
-        q: dict[str, Any] = {"type": self.type, "name": self.name, "instructions": self.instructions}
+        """OpenAI Decisions format (POST /v1/decisions). It has no criteria field, so they're folded into the
+        instructions, which is what LiteLLM does with System One criteria for OpenAI models too."""
+        q: dict[str, Any] = {"type": self.type, "name": self.name, "instructions": self.full_instructions()}
         if self.type == "choice":
             q["choices"] = [{"value": c.value, **({"description": c.description} if c.description else {})}
                             for c in self.choices]
@@ -49,16 +62,25 @@ class Question:
             q["levels"] = [{"label": l} for l in self.levels]
         return q
 
+    def to_systemone(self) -> dict[str, Any]:
+        """System One format (POST /v1/systemone): yes/no is `noul` with `criteria: {true, false}`, a choice's
+        criteria map each label to its description, and a score's criteria list the levels, lowest first."""
+        q: dict[str, Any] = {"type": "noul" if self.type == "predicate" else self.type,
+                             "instructions": self.instructions}
+        if self.type == "predicate":
+            if self.criteria:
+                q["criteria"] = {k: v for k, v in self.criteria.items() if v}
+        elif self.type == "choice":
+            q["criteria"] = {c.value: c.description or c.value for c in self.choices}
+        elif self.type == "score":
+            q["criteria"] = list(self.levels)
+        return q
 
-def predicate(name: str, question: str, *, yes: str = "", no: str = "") -> Question:
-    """A yes/no question. `yes` and `no` say what each answer means, so the model isn't left to guess where the
-    line is (both are written into the instructions, which is all the Decisions format carries)."""
-    text = question
-    if yes:
-        text += f"\nAnswer yes if {yes}."
-    if no:
-        text += f"\nAnswer no if {no}."
-    return Question("predicate", name, text)
+
+def predicate(name: str, question: str, *, true: str = "", false: str = "") -> Question:
+    """A yes/no question. `true` and `false` say what each answer means, so the model isn't left to guess where
+    the line is. They're sent as System One `criteria` (or folded into the instructions for /v1/decisions)."""
+    return Question("predicate", name, question, criteria={k: v for k, v in (("true", true), ("false", false)) if v})
 
 
 def choice(name: str, instructions: str, options: list[tuple[str, str]]) -> Question:
@@ -170,7 +192,11 @@ def parse_answers(body: dict[str, Any]) -> dict[str, Answer]:
             out[name] = Answer(name, kind, choice=chosen, probabilities=probs, confidence=_f(a.get("confidence")),
                                probability=probs.get(chosen or "", _f(a.get("confidence"))))
         elif kind == "score":
-            out[name] = Answer(name, kind, score=_num(a.get("score")), probabilities=_probs(a.get("probabilities"), "label"),
+            probs = _probs(a.get("probabilities"), "label")
+            legend = a.get("legend") if isinstance(a.get("legend"), dict) else {}
+            if legend:                     # System One keys score probabilities by level index
+                probs = {str(legend.get(k, k)): v for k, v in probs.items()}
+            out[name] = Answer(name, kind, score=_num(a.get("score")), probabilities=probs,
                                confidence=_f(a.get("confidence")))
         else:
             out[name] = Answer(name, "refusal")
@@ -265,8 +291,8 @@ class Decider:
         if not self.d.enabled:
             return "off"
         r = self.ask("The sky is blue.", [predicate("check", "Does the input say the sky is blue?",
-                                                    yes="the input states that the sky is blue",
-                                                    no="the input doesn't say that, or says something else")],
+                                                    true="the input states that the sky is blue",
+                                                    false="the input doesn't say that, or says something else")],
                      purpose="ping")
         if r is None:
             return "FAILED (no decision model or fallback answered)"
@@ -285,10 +311,17 @@ class Decider:
                                       max_retries=1, default_headers=self.cfg.llm.extra_headers or None)
             return self._client
 
+    def request(self, text: str, questions: list[Question]) -> tuple[str, dict[str, Any]]:
+        """(path, body) for the configured endpoint."""
+        if self.d.endpoint == "systemone":
+            return "/systemone", {"model": self.d.model, "state": text,
+                                  "questions": {q.name: q.to_systemone() for q in questions}}
+        return "/decisions", {"model": self.d.model, "input": text, "questions": [q.to_api() for q in questions]}
+
     def _api(self, text: str, questions: list[Question]) -> DecisionResult:
-        body = {"model": self.d.model, "input": text, "questions": [q.to_api() for q in questions]}
-        # The generic post (not client.decisions) works with every SDK version the image may have.
-        data = self._openai().post("/decisions", body=body, cast_to=object)
+        path, body = self.request(text, questions)
+        # The generic post (not a typed client method) works with every SDK version the image may have.
+        data = self._openai().post(path, body=body, cast_to=object)
         if not isinstance(data, dict):
             raise RuntimeError(f"unexpected response: {str(data)[:300]}")
         answers = parse_answers(data)
@@ -303,7 +336,7 @@ class Decider:
         for q in questions:
             if q.type == "predicate":
                 ans: dict[str, Any] = {"type": "boolean"}
-                lines.append(f"- `{q.name}` (yes/no): {q.instructions}")
+                lines.append(f"- `{q.name}` (yes/no): {q.full_instructions()}")
             elif q.type == "choice":
                 ans = {"type": "string", "enum": [c.value for c in q.choices]}
                 opts = "; ".join(f"`{c.value}`" + (f" = {c.description}" if c.description else "") for c in q.choices)

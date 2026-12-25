@@ -51,8 +51,10 @@ def test_big_issue_becomes_a_stack_of_merge_requests(build, gitlab, tmp_path):
     (o,) = service.run_once()
     assert o.status == "mr_opened", o.detail
 
-    assert llm.decision_requests[0]["questions"][0]["name"] == "should_split"
-    assert "Build the greeting toolkit" in llm.decision_requests[0]["input"]
+    asked = llm.decision_requests[0]
+    assert asked["_path"] == "/v1/systemone" and asked["questions"]["should_split"]["type"] == "noul"
+    assert "a typo or wording fix" in asked["questions"]["should_split"]["criteria"]["false"]
+    assert "Build the greeting toolkit" in asked["state"]
     one, two = gitlab.mrs
     assert (one["source_branch"], one["target_branch"]) == (f"{BRANCH}-p1", "main")
     assert (two["source_branch"], two["target_branch"]) == (f"{BRANCH}-p2", f"{BRANCH}-p1")

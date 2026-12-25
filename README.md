@@ -637,7 +637,8 @@ model can call or talk its way around. Off by default (`decisions.enabled: false
 | `decisions.split` | developer | Should this issue be several smaller merge requests? | One merge request, as before |
 
 **Where the answers come from.** With `decisions.model` set, questions go to the gateway's
-`POST /v1/decisions` (the OpenAI Decisions format) using `llm.base_url` and key unless `decisions.base_url` /
+`POST /v1/systemone` (System One format, `decisions.endpoint: systemone`, the default) or `POST /v1/decisions`
+(OpenAI Decisions format, `endpoint: decisions`), using `llm.base_url` and key unless `decisions.base_url` /
 `api_key` are set. LiteLLM 1.104.2+ serves this for decision models, including a self-hosted vLLM 0.32+; see
 the commented `decider` entry in `config/litellm.yaml`. Without a decision model, or when that call fails,
 `decisions.fallback: chat` asks the chat model (`decisions.chat_model`, default `llm.model`) for the same typed
@@ -793,7 +794,7 @@ instances, because `scope=all` includes every public and internal project the us
 | `runner.save_progress_on_failure` | true | Push a failed or interrupted run's unfinished work to `agent/wip/…` (see [Unfinished work](#unfinished-work-is-pushed-and-picked-up-again)) |
 | `runner.resume_from_remote` | true | Before continuing, resume an existing issue branch and re-apply saved work |
 | `runner.rebase_on_push_rejection` | true | Replay onto commits pushed meanwhile instead of failing the push |
-| `decisions.enabled` / `model` / `fallback` | false / – / `chat` | Typed checks with probabilities via `/v1/decisions` (see [Decision checks](#decision-checks-decisions)) |
+| `decisions.enabled` / `model` / `fallback` | false / – / `chat` | Typed checks with probabilities via `/v1/systemone` or `/v1/decisions` (see [Decision checks](#decision-checks-decisions)) |
 | `decisions.approve.threshold` / `resolved.threshold` / `split.threshold` | 0.8 / 0.8 / 0.75 | How sure each check must be |
 
 To run **several deployments** (different agent users, intervals, projects or tasking
@@ -913,7 +914,7 @@ src/gitlab_agent/
                     status issue), prompts
   git_ops.py        workspace + push guardrails
   progress.py       unfinished work: save to agent/wip/… on failure, re-apply on the next attempt, crash salvage
-  decisions.py      typed checks with probabilities: /v1/decisions client, chat fallback, decisions.jsonl
+  decisions.py      typed checks with probabilities: /v1/systemone + /v1/decisions client, chat fallback, decisions.jsonl
   stacking.py       split a big issue into stacked merge requests (plan, state, part context)
   llm.py            OpenAI-compatible gateway client
   tasking.py        tasking-directory layer resolution

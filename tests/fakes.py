@@ -559,9 +559,9 @@ class _LLMHandler(_JSONHandler):
 
     def do_POST(self) -> None:
         app: FakeLLM = self.server.app  # type: ignore[attr-defined]
-        if self.path.endswith("/decisions"):
+        if self.path.endswith("/decisions") or self.path.endswith("/systemone"):
             req = self._body()
-            app.decision_requests.append(req)
+            app.decision_requests.append({**req, "_path": self.path})
             if app.decide is None:
                 return self._send(404, {"error": {"message": "no decision model"}})
             out = app.decide(req)

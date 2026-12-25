@@ -479,12 +479,16 @@ class SplitGate(DecisionGate):
 class DecisionsSection(BaseModel):
     """Typed yes/no / pick-one checks with probabilities (decisions.py).
 
-    With ``model`` set, questions go to the gateway's ``POST /v1/decisions`` (OpenAI Decisions format, e.g. a
-    LiteLLM ``model_list`` entry for a decision model served by vLLM). Without it, or when that call fails,
+    With ``model`` set, questions go to the gateway's ``POST /v1/systemone`` or ``/v1/decisions`` (see ``endpoint``),
+    e.g. a LiteLLM ``model_list`` entry for a decision model served by vLLM. Without it, or when that call fails,
     ``fallback: chat`` asks the chat model for the same typed answers with a confidence (less calibrated).
     """
     enabled: bool = False
     model: str | None = None              # decision model alias on the gateway; None = use the fallback only
+    # systemone: POST /v1/systemone (System One format: yes/no questions carry `criteria: {true, false}`; vLLM's own
+    # route). decisions: POST /v1/decisions (OpenAI Decisions format; criteria are written into the instructions).
+    # LiteLLM serves both routes for every decision model.
+    endpoint: Literal["systemone", "decisions"] = "systemone"
     base_url: str | None = None           # default: llm.base_url
     api_key: SecretStr | None = None      # default: llm.api_key
     timeout_seconds: float = 60

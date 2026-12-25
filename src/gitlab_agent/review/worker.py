@@ -61,9 +61,9 @@ FINAL_CHECK = (
 APPROVE_QUESTION = predicate(
     "safe_to_approve",
     "Can this merge request be approved as it is?",
-    yes=("the change is correct, does everything its title and description say, and has no bugs, security "
+    true=("the change is correct, does everything its title and description say, and has no bugs, security "
          "problems or risky changes left to fix"),
-    no=("anything in it is wrong, missing, insecure or risky enough that a reviewer should ask for changes or look "
+    false=("anything in it is wrong, missing, insecure or risky enough that a reviewer should ask for changes or look "
         "more closely before approving"))
 
 

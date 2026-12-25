@@ -148,9 +148,10 @@ planning:                   # optional: a separate planning model (read-only exp
   max_plan_chars: 8000
   # temperature: 0.2
 
-decisions:                  # optional typed checks with probabilities (POST /v1/decisions); see README "Decision checks"
+decisions:                  # optional typed checks with probabilities (via the model gateway); see README "Decision checks"
   enabled: false
   model: null               # decision model alias on the gateway, e.g. decider; null = the chat model answers instead
+  endpoint: systemone       # systemone (yes/no questions carry criteria for true/false) | decisions (OpenAI format)
   fallback: chat            # chat | none: what answers when there's no decision model or it fails
   split:                    # developer: split a big issue into stacked merge requests
     enabled: true

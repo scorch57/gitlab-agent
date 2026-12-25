@@ -12,18 +12,28 @@ from .test_review_complete import FIXED, first_review_then_push, submit
 ON = {"decisions__enabled": True, "decisions__model": "decider"}
 
 
+def questions_of(req) -> list[dict]:
+    """The questions of a /v1/systemone (keyed object) or /v1/decisions (list) request, each with its name."""
+    q = req["questions"]
+    return [{"name": k, **v} for k, v in q.items()] if isinstance(q, dict) else q
+
+
+def text_of(req) -> str:
+    return req.get("state", req.get("input"))
+
+
 def answers(**values):
-    """A /v1/decisions responder: predicate name -> probability, choice name -> (choice, p)."""
+    """A decisions responder: yes/no name -> probability, choice name -> (choice, p)."""
     def respond(req):
         out = []
-        for q in req["questions"]:
+        for q in questions_of(req):
             v = values.get(q["name"], values.get("*"))
-            if q["type"] == "predicate":
+            if q["type"] in ("predicate", "noul"):
                 out.append({"type": "predicate", "name": q["name"], "probability": v})
             else:
                 value, p = v
-                probs = [{"value": c["value"], "probability": p if c["value"] == value else (1 - p) / 2}
-                         for c in q["choices"]]
+                options = [c["value"] for c in q["choices"]] if "choices" in q else list(q["criteria"])
+                probs = [{"value": o, "probability": p if o == value else (1 - p) / 2} for o in options]
                 out.append({"type": "choice", "name": q["name"], "choice": value, "probabilities": probs,
                             "confidence": p})
         return {"answers": out}
@@ -39,8 +49,11 @@ def test_confident_check_approves_and_says_so(build, gl, tmp_path):
     assert o.status == "approved", o.detail
     assert mr["approved_by"] == [REVIEWER["id"]]
     req = llm.decision_requests[0]
-    assert req["model"] == "decider" and req["questions"][0]["name"] == "safe_to_approve"
-    assert "+def greet(name):" in req["input"] and "Small, correct helper." in req["input"]
+    assert req["model"] == "decider" and req["_path"] == "/v1/systemone"
+    q = req["questions"]["safe_to_approve"]
+    assert q["type"] == "noul" and q["instructions"] == "Can this merge request be approved as it is?"
+    assert q["criteria"]["true"].startswith("the change is correct") and q["criteria"]["false"].startswith("anything")
+    assert "+def greet(name):" in req["state"] and "Small, correct helper." in req["state"]
     assert "approval check: 93% (decisions:decider)" in mr["notes"][-1]["body"]
     log = [json.loads(l) for l in (tmp_path / "state" / "decisions.jsonl").read_text().splitlines()]
     assert log[0]["purpose"] == "review.approve" and log[0]["ref"] == "group/demo!1"
@@ -122,8 +135,11 @@ def test_fix_the_check_doubts_stays_open(build, gl, tmp_path):
     (o,) = service.run_once()
     assert o.status == "concerns" and mr["approved_by"] == []
     asked = llm.decision_requests[0]
-    assert asked["questions"][0]["name"] == "finding_0" and "add() subtracts" in asked["questions"][0]["instructions"]
-    assert "+    return a + b" in asked["input"]                         # judged on the changes since the review
+    q = questions_of(asked)[0]
+    assert q["name"] == "finding_0" and "add() subtracts" in q["instructions"]
+    assert q["criteria"] == {"fixed": "the problem is gone", "partly": "some of it is still there",
+                             "not_fixed": "the problem is still there"}
+    assert "+    return a + b" in text_of(asked)                         # judged on the changes since the review
     reply = thread["notes"][-1]["body"]
     assert reply.startswith("🤔 Not confirmed fixed in") and "rates it 20% likely fixed" in reply
     assert not thread["notes"][0]["resolved"]
@@ -138,7 +154,7 @@ def test_fix_the_check_confirms_is_resolved_and_approved(build, gl, tmp_path):
     assert o.status == "approved", o.detail
     assert thread["notes"][-1]["body"].startswith("✅ Fixed in")
     assert all(n["resolved"] for n in thread["notes"] if n["resolvable"])
-    assert [q["questions"][0]["name"] for q in llm.decision_requests] == ["finding_0", "safe_to_approve"]
+    assert [questions_of(q)[0]["name"] for q in llm.decision_requests] == ["finding_0", "safe_to_approve"]
 
 
 def test_resolved_check_can_be_turned_off(build, gl, tmp_path):
@@ -148,7 +164,7 @@ def test_resolved_check_can_be_turned_off(build, gl, tmp_path):
     llm.decide = answers(finding_0=("not_fixed", 0.99), safe_to_approve=0.95)
     (o,) = service.run_once()
     assert o.status == "approved"
-    assert [q["questions"][0]["name"] for q in llm.decision_requests] == ["safe_to_approve"]
+    assert [questions_of(q)[0]["name"] for q in llm.decision_requests] == ["safe_to_approve"]
 
 
 # ----------------------------------------------------------------------------- client
@@ -168,17 +184,19 @@ def test_parse_answers_handles_every_type():
     assert got["r"].refused
 
 
-def test_long_input_is_cut_and_questions_are_sent_in_the_openai_format(make_config, tmp_path):
+def test_long_input_is_cut_and_the_decisions_endpoint_gets_the_openai_format(make_config, tmp_path):
     from .fakes import FakeLLM
     llm = FakeLLM([])
     try:
-        cfg = make_config(llm.url, decisions__enabled=True, decisions__model="d", decisions__max_input_chars=1000)
+        cfg = make_config(llm.url, decisions__enabled=True, decisions__model="d", decisions__max_input_chars=1000,
+                          decisions__endpoint="decisions")
         llm.decide = answers(a=0.5, b=("x", 0.9))
         from gitlab_agent.llm import LLMClient
         r = Decider(cfg, LLMClient(cfg.llm)).ask("A" * 5000, [predicate("a", "?"), choice("b", "?", [("x", "an x"),
                                                                                                     ("y", "")])],
                                                  purpose="t")
         req = llm.decision_requests[0]
+        assert req["_path"] == "/v1/decisions"
         assert len(req["input"]) < 1100 and "[… cut …]" in req["input"]
         assert req["questions"][1] == {"type": "choice", "name": "b", "instructions": "?",
                                        "choices": [{"value": "x", "description": "an x"}, {"value": "y"}]}
@@ -198,7 +216,7 @@ def test_decisions_eval_scores_merged_and_closed_merge_requests(build, gl, tmp_p
     good["state"], bad["state"] = "merged", "closed"
     _, _, _, cfg, llm = reviewer(build, [], **ON)
     llm.decide = lambda req: {"answers": [{"type": "predicate", "name": "safe_to_approve",
-                                           "probability": 0.2 if "eval(input())" in req["input"] else 0.9}]}
+                                           "probability": 0.2 if "eval(input())" in text_of(req) else 0.9}]}
     assert cmd_decisions_eval(cfg, argparse.Namespace(project="group/demo", limit=10)) == 0
     out = capsys.readouterr().out
     assert "2 scored (1 merged, 1 closed without merging)" in out
@@ -324,12 +342,27 @@ def test_unusable_approval_answer_follows_when_unavailable(build, gl, tmp_path):
     assert "couldn't give a usable answer (the model's top token wasn't yes/no" in mr["notes"][-1]["body"]
 
 
-def test_yes_no_questions_say_what_each_answer_means():
+def test_yes_no_questions_carry_criteria_for_true_and_false():
     from gitlab_agent.review.worker import APPROVE_QUESTION
     from gitlab_agent.stacking import SPLIT_QUESTION
     for q in (APPROVE_QUESTION, SPLIT_QUESTION):
-        api = q.to_api()
-        assert api["type"] == "predicate"
+        s1 = q.to_systemone()
+        assert s1["type"] == "noul" and set(s1["criteria"]) == {"true", "false"}
+        assert "Answer yes if" not in s1["instructions"]                    # the question stays readable
+        api = q.to_api()                                                   # /v1/decisions has no criteria field
+        assert api["type"] == "predicate" and "criteria" not in api
         assert "\nAnswer yes if " in api["instructions"] and "\nAnswer no if " in api["instructions"]
-    assert "a typo or wording fix" in SPLIT_QUESTION.instructions
-    assert predicate("x", "Q?").instructions == "Q?"                       # meanings stay optional
+    assert "a typo or wording fix" in SPLIT_QUESTION.criteria["false"]
+    assert predicate("x", "Q?").to_systemone() == {"type": "noul", "instructions": "Q?"}   # criteria are optional
+
+
+def test_systemone_request_shapes():
+    from gitlab_agent.decisions import Question
+    q = choice("c", "Which?", [("a", "first"), ("b", "")])
+    assert q.to_systemone() == {"type": "choice", "instructions": "Which?", "criteria": {"a": "first", "b": "b"}}
+    assert Question("score", "s", "How?", levels=["low", "high"]).to_systemone() == {
+        "type": "score", "instructions": "How?", "criteria": ["low", "high"]}
+    got = parse_answers({"answers": {"s": {"type": "score", "score": 0.95, "confidence": 0.86,
+                                           "legend": {"0": "calm", "1": "annoyed"},
+                                           "probabilities": {"0": 0.07, "1": 0.93}}}})
+    assert got["s"].probabilities == {"calm": 0.07, "annoyed": 0.93} and got["s"].score == 0.95

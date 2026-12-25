@@ -53,10 +53,10 @@ class SplitPlan:
 SPLIT_QUESTION = predicate(
     "should_split",
     "Should this issue be delivered as several smaller merge requests stacked on each other, instead of one?",
-    yes=("the issue plainly contains two or more separable pieces of work (for example independent features, a "
+    true=("the issue plainly contains two or more separable pieces of work (for example independent features, a "
          "refactor plus a feature, many similar items, or a change too large to review comfortably at once), and "
          "each piece could be reviewed and pass its tests on its own"),
-    no=("the issue is one coherent change that fits comfortably in a single merge request, such as a bug fix, a "
+    false=("the issue is one coherent change that fits comfortably in a single merge request, such as a bug fix, a "
         "typo or wording fix, a small feature, or a change whose parts only make sense together"))
 
 PLANNER_SYSTEM = """\
