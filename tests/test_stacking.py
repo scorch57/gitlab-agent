@@ -173,3 +173,22 @@ def test_fork_mode_never_splits(build):
     assert worker._may_split() is False                 # a fork's MR can't target another MR's branch
     _, worker, *_ = build([], **ON)
     assert worker._may_split() is True
+
+
+def test_split_wording_comes_from_the_config(build, gitlab):
+    gitlab.add_issue(1, 1, "Greeting toolkit", BIG)
+    service, *_, llm = build([write("greet.py", "x = 1\n"), finish("All")], decisions__split={
+        "criteria": {"true": "it lists several items that can each be built and tested alone, even small ones"}}, **ON)
+    llm.decide = split_says(0.1)
+    service.run_once()
+    q = llm.decision_requests[0]["questions"]["should_split"]
+    assert q["criteria"]["true"] == "it lists several items that can each be built and tested alone, even small ones"
+    assert "a typo or wording fix" in q["criteria"]["false"]          # not overridden: built-in wording
+    assert q["instructions"].startswith("Should this issue be delivered as several")
+
+
+def test_split_criteria_only_take_true_and_false(make_config):
+    import pytest
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError, match="only 'true' and 'false'"):
+        make_config("http://x", decisions__split={"criteria": {"yes": "x"}})

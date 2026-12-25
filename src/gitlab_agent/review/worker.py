@@ -16,7 +16,7 @@ from ..agent import DONE, TEXT_ONLY, AgentRunner, Control, Transcript, merge_too
 from ..agent.loop import TOOL_CALLING_PROBLEM
 from ..agent.tools import readonly_tools
 from ..config import Config
-from ..decisions import Decider, choice, predicate
+from ..decisions import Decider, choice, customized, predicate
 from ..forge.base import Forge, MergeRequest
 from ..git_ops import GitError, GitIdentity, GitWorkspace
 from ..learning import LearningStore
@@ -156,7 +156,8 @@ class ReviewWorker:
         gate = self.cfg.decisions.approve
         if not gate.enabled or not self.cfg.decisions.enabled:
             return True, ""
-        result = self.decider.ask(approval_input(mr, review.get("summary") or "", diff_text), [APPROVE_QUESTION],
+        result = self.decider.ask(approval_input(mr, review.get("summary") or "", diff_text),
+                                  [customized(APPROVE_QUESTION, gate)],
                                   purpose="review.approve", ref=mr.ref)
         a = result.get("safe_to_approve") if result else None
         if a is None or a.probability is None:

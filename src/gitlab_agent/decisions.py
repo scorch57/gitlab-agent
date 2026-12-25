@@ -83,6 +83,13 @@ def predicate(name: str, question: str, *, true: str = "", false: str = "") -> Q
     return Question("predicate", name, question, criteria={k: v for k, v in (("true", true), ("false", false)) if v})
 
 
+def customized(q: Question, gate: Any) -> Question:
+    """`q` with the wording from a config gate (`instructions`, `criteria.true` / `criteria.false`) applied."""
+    instructions = getattr(gate, "instructions", None) or q.instructions
+    criteria = {**q.criteria, **{k: v for k, v in (getattr(gate, "criteria", None) or {}).items() if v}}
+    return Question(q.type, q.name, instructions, choices=list(q.choices), levels=list(q.levels), criteria=criteria)
+
+
 def choice(name: str, instructions: str, options: list[tuple[str, str]]) -> Question:
     return Question("choice", name, instructions, choices=[Choice(v, d) for v, d in options])
 

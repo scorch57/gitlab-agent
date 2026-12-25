@@ -465,12 +465,27 @@ class DecisionGate(BaseModel):
     threshold: float = Field(default=0.8, ge=0.0, le=1.0)
 
 
-class ApproveGate(DecisionGate):
+class YesNoGate(DecisionGate):
+    """A yes/no check whose wording can be tuned: `instructions` replaces the question and `criteria` the meaning
+    of each answer ({"true": "...", "false": "..."}); anything left out keeps the built-in wording."""
+    instructions: str | None = None
+    criteria: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("criteria")
+    @classmethod
+    def _criteria_keys(cls, v: dict[str, str]) -> dict[str, str]:
+        extra = set(v) - {"true", "false"}
+        if extra:
+            raise ValueError(f"criteria takes only 'true' and 'false' (got {sorted(extra)})")
+        return v
+
+
+class ApproveGate(YesNoGate):
     # When the check can't run (no decision model and no fallback, or both failed): approve as before, or hold.
     when_unavailable: Literal["approve", "hold"] = "approve"
 
 
-class SplitGate(DecisionGate):
+class SplitGate(YesNoGate):
     threshold: float = Field(default=0.75, ge=0.0, le=1.0)
     max_parts: int = Field(default=4, ge=2, le=8)
     min_issue_chars: int = 400     # shorter issues are never split (saves the call)

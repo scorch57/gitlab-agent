@@ -668,6 +668,21 @@ main <- [1/3] agent/12-big-thing-p1   "Part of #12"
 * Tests on the target branch stay protected in every part; tests added by earlier parts don't.
 * Follow-ups and reviews treat each part's merge request like any other.
 
+**Tuning the wording.** The split and approval checks are yes/no questions with criteria saying what yes
+and no mean. Where your policy differs from the built-in wording, override it in the config; anything left
+out keeps the built-in text:
+
+```yaml
+decisions:
+  split:
+    criteria:
+      true: "the issue asks for several items or steps that can each be built, tested and reviewed on its own, even if each is small"
+      # false: ...            # keep the built-in meaning of "no"
+    # instructions: "..."      # replaces the question itself
+```
+
+Try new wording in the LiteLLM playground first (it's what `decisions.jsonl` shows was sent).
+
 **Answers that don't mean anything are ignored.** A decision model scores the answer tokens (yes/no, or the
 choice values). When the provider reports that most of the model's probability went to other tokens
 (`diagnostics.label_mass` below `decisions.min_label_mass`, default 0.5, or `argmax_is_label: false`), the

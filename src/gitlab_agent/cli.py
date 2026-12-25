@@ -111,7 +111,7 @@ def cmd_decisions_eval(cfg: Config, args: argparse.Namespace) -> int:
     import csv
     import time as _time
 
-    from .decisions import Decider
+    from .decisions import Decider, customized
     from .forge.gitlab import GitLabForge
     from .llm import LLMClient
     from .review.worker import APPROVE_QUESTION, approval_input
@@ -131,7 +131,8 @@ def cmd_decisions_eval(cfg: Config, args: argparse.Namespace) -> int:
                 print(f"  {mr.ref}: no diff ({exc})", file=sys.stderr)
                 continue
             human = [n for n in forge.load_mr_notes(mr) if n.author_username != me]
-            r = decider.ask(approval_input(mr, "", diff), [APPROVE_QUESTION], purpose="eval.approve", ref=mr.ref)
+            r = decider.ask(approval_input(mr, "", diff), [customized(APPROVE_QUESTION, cfg.decisions.approve)],
+                            purpose="eval.approve", ref=mr.ref)
             a = r.get("safe_to_approve") if r else None
             p = a.probability if a else None
             rows.append({"ref": mr.ref, "state": state, "human_comments": len(human),

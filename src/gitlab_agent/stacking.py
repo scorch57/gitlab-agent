@@ -26,7 +26,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .decisions import Decider, predicate
+from .decisions import Decider, customized, predicate
 
 log = logging.getLogger(__name__)
 
@@ -115,7 +115,7 @@ def decide_split(cfg: Any, decider: Decider, llm: Any, issue: Any) -> SplitPlan:
     now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
     if len(f"{issue.title}\n{issue.description or ''}") < gate.min_issue_chars:
         return SplitPlan(False, source="too short to split", created=now)
-    result = decider.ask(text, [SPLIT_QUESTION], purpose="developer.split", ref=issue.ref)
+    result = decider.ask(text, [customized(SPLIT_QUESTION, gate)], purpose="developer.split", ref=issue.ref)
     a = result.get("should_split") if result else None
     if a is None or a.probability is None:
         why = result.why("should_split") if result else "nothing answered"

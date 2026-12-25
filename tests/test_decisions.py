@@ -366,3 +366,14 @@ def test_systemone_request_shapes():
                                            "legend": {"0": "calm", "1": "annoyed"},
                                            "probabilities": {"0": 0.07, "1": 0.93}}}})
     assert got["s"].probabilities == {"calm": 0.07, "annoyed": 0.93} and got["s"].score == 0.95
+
+
+def test_approval_wording_comes_from_the_config(build, gl, tmp_path):
+    open_mr(gl, tmp_path, "feature/greet", {"greet.py": GREET})
+    service, *_, llm = reviewer(build, CLEAN, decisions__approve={"instructions": "Ship it as is?",
+                                                                  "criteria": {"false": "anything is off"}}, **ON)
+    llm.decide = answers(safe_to_approve=0.95)
+    service.run_once()
+    q = llm.decision_requests[0]["questions"]["safe_to_approve"]
+    assert q["instructions"] == "Ship it as is?" and q["criteria"]["false"] == "anything is off"
+    assert q["criteria"]["true"].startswith("the change is correct")

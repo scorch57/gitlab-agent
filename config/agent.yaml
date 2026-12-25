@@ -158,6 +158,9 @@ decisions:                  # optional typed checks with probabilities (via the 
     threshold: 0.75         # P(should split) needed
     max_parts: 4
     min_issue_chars: 400    # shorter issues are never checked
+    # criteria:             # override what yes/no mean (README "Tuning the wording"); unset keeps the built-in text
+    #   true: "..."
+    #   false: "..."
 
 tasking:
   read_repo_instructions: true
