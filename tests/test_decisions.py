@@ -217,3 +217,39 @@ def test_check_reports_the_decision_model(build, gl, capsys):
     llm.decide = lambda req: {"answers": [{"type": "predicate", "name": "check", "probability": 0.97}]}
     assert cmd_check(cfg, argparse.Namespace(skip_llm=False)) == 0
     assert "Decisions (decider): decisions:decider: 97% yes" in capsys.readouterr().out
+
+
+def test_parse_answers_accepts_the_system_one_shape():
+    """As returned for a vLLM-served model (gemma-4-12b) through LiteLLM."""
+    got = parse_answers({
+        "model": "gemma-4-12b",
+        "answers": {
+            "should_split": {"type": "noul", "noul": 0.9968273166810936,
+                             "probabilities": {"yes": 0.9968273166810936, "no": 0.00317268331890635},
+                             "confidence": 0.9967412203968854},
+            "finding_0": {"type": "choice", "choice": "fixed",
+                          "probabilities": {"fixed": 0.7, "partly": 0.2, "not_fixed": 0.1}, "confidence": 0.6},
+            "level": {"type": "score", "score": 2.2, "probabilities": {"low": 0.1, "mid": 0.5, "high": 0.4}},
+        },
+        "object": "structured_decision",
+        "diagnostics": {"should_split": {"label_mass": 0.9999, "argmax_is_label": True}},
+    })
+    a = got["should_split"]
+    assert a.type == "predicate" and round(a.p(), 4) == 0.9968 and a.describe() == "100% yes"
+    assert got["finding_0"].choice == "fixed" and got["finding_0"].p("partly") == 0.2
+    assert got["level"].score == 2.2 and got["level"].probabilities["mid"] == 0.5
+
+
+def test_system_one_shaped_reply_drives_the_split_check(make_config):
+    from gitlab_agent.llm import LLMClient
+
+    from .fakes import FakeLLM
+    llm = FakeLLM([])
+    try:
+        cfg = make_config(llm.url, decisions__enabled=True, decisions__model="decider")
+        llm.decide = lambda req: {"answers": {"should_split": {"type": "noul", "noul": 0.97,
+                                                               "probabilities": {"yes": 0.97, "no": 0.03}}}}
+        r = Decider(cfg, LLMClient(cfg.llm)).ask("issue", [predicate("should_split", "?")], purpose="t")
+        assert r.get("should_split").p() == 0.97 and not r.emulated
+    finally:
+        llm.close()

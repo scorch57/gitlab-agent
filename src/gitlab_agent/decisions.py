@@ -105,23 +105,50 @@ class DecisionResult:
         return "the chat model's own confidence, not a calibrated decision model" if self.emulated else self.source
 
 
+def _probs(raw: Any, key: str) -> dict[str, float]:
+    """Per-value probabilities, as a list of {value|label, probability} or as a {value: probability} map."""
+    if isinstance(raw, dict):
+        return {str(k): _f(v) or 0.0 for k, v in raw.items()}
+    out: dict[str, float] = {}
+    for p in raw or []:
+        if isinstance(p, dict):
+            label = p.get(key) if p.get(key) is not None else p.get("value")
+            out[str(label)] = _f(p.get("probability")) or 0.0
+    return out
+
+
 def parse_answers(body: dict[str, Any]) -> dict[str, Answer]:
+    """Answers in the OpenAI Decisions shape (a list of typed answers) or the System One shape (a map keyed by
+    question name, yes/no answers typed ``noul``), whichever the gateway or provider returned."""
+    raw = body.get("answers") or []
+    items = list(raw.items()) if isinstance(raw, dict) else [(None, a) for a in raw]
     out: dict[str, Answer] = {}
-    for a in body.get("answers") or []:
-        kind, name = a.get("type"), a.get("name")
+    for key, a in items:
+        if not isinstance(a, dict):
+            continue
+        name = a.get("name") or key
+        kind = a.get("type")
         if not name:
             continue
-        if kind == "predicate":
-            out[name] = Answer(name, kind, probability=_f(a.get("probability")))
+        if kind == "refusal" or a.get("refusal"):
+            out[name] = Answer(name, "refusal")
+        elif kind in ("predicate", "noul"):
+            probs = _probs(a.get("probabilities"), "value")
+            yes = next((probs[k] for k in ("yes", "true", "True") if k in probs), None)
+            p = _f(a.get("probability"))
+            p = _f(a.get("noul")) if p is None else p
+            out[name] = Answer(name, "predicate", probability=yes if p is None else p, probabilities=probs,
+                               confidence=_f(a.get("confidence")))
         elif kind == "choice":
-            probs = {str(p.get("value")): _f(p.get("probability")) or 0.0 for p in a.get("probabilities") or []}
-            chosen = None if a.get("choice") is None else str(a.get("choice"))
+            probs = _probs(a.get("probabilities"), "value")
+            chosen = a.get("choice", a.get("value"))
+            if chosen is None and probs:
+                chosen = max(probs, key=probs.get)
+            chosen = None if chosen is None else str(chosen)
             out[name] = Answer(name, kind, choice=chosen, probabilities=probs, confidence=_f(a.get("confidence")),
                                probability=probs.get(chosen or "", _f(a.get("confidence"))))
         elif kind == "score":
-            probs = {str(p.get("label", p.get("value"))): _f(p.get("probability")) or 0.0
-                     for p in a.get("probabilities") or []}
-            out[name] = Answer(name, kind, score=_num(a.get("score")), probabilities=probs,
+            out[name] = Answer(name, kind, score=_num(a.get("score")), probabilities=_probs(a.get("probabilities"), "label"),
                                confidence=_f(a.get("confidence")))
         else:
             out[name] = Answer(name, "refusal")
