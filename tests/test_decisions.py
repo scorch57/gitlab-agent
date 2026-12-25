@@ -377,3 +377,12 @@ def test_approval_wording_comes_from_the_config(build, gl, tmp_path):
     q = llm.decision_requests[0]["questions"]["safe_to_approve"]
     assert q["instructions"] == "Ship it as is?" and q["criteria"]["false"] == "anything is off"
     assert q["criteria"]["true"].startswith("the change is correct")
+
+
+def test_criteria_accept_bare_yaml_true_false_keys(tmp_path):
+    import yaml
+    from gitlab_agent.config import SplitGate
+    raw = yaml.safe_load("criteria:\n  true: several parts\n  false: one change\n")
+    assert set(raw["criteria"]) == {True, False}          # what YAML hands over
+    gate = SplitGate(**raw)
+    assert gate.criteria == {"true": "several parts", "false": "one change"}

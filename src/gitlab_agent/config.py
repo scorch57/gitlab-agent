@@ -471,6 +471,14 @@ class YesNoGate(DecisionGate):
     instructions: str | None = None
     criteria: dict[str, str] = Field(default_factory=dict)
 
+    @field_validator("criteria", mode="before")
+    @classmethod
+    def _yaml_bool_keys(cls, v):
+        # YAML reads a bare `true:` / `false:` key as a boolean; take it as the word.
+        if isinstance(v, dict):
+            return {(str(k).lower() if isinstance(k, bool) else k): x for k, x in v.items()}
+        return v
+
     @field_validator("criteria")
     @classmethod
     def _criteria_keys(cls, v: dict[str, str]) -> dict[str, str]:
