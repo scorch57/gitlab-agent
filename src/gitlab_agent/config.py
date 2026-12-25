@@ -489,6 +489,14 @@ class SplitGate(YesNoGate):
     threshold: float = Field(default=0.75, ge=0.0, le=1.0)
     max_parts: int = Field(default=4, ge=2, le=8)
     min_issue_chars: int = 400     # shorter issues are never split (saves the call)
+    # stacked: each part is its own merge request, stacked on the previous one (smaller reviews).
+    # commits: the parts are worked one after another on the same branch, one run and one commit each, and
+    #          submitted as one merge request (smaller pieces of work for a model with a small context).
+    # Issues grouped onto an existing merge request's branch, and fork mode, always use commits.
+    deliver: Literal["stacked", "commits"] = "stacked"
+    # The developer model's working context, told to the split check and the planner so parts fit in it.
+    # 0 = from runner.max_context_tokens, else runner.max_context_chars / 3.
+    context_tokens: int = Field(default=0, ge=0)
 
 
 class DecisionsSection(BaseModel):

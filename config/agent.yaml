@@ -153,11 +153,13 @@ decisions:                  # optional typed checks with probabilities (via the 
   model: null               # decision model alias on the gateway, e.g. decider; null = the chat model answers instead
   endpoint: systemone       # systemone (yes/no questions carry criteria for true/false) | decisions (OpenAI format)
   fallback: chat            # chat | none: what answers when there's no decision model or it fails
-  split:                    # developer: split a big issue into stacked merge requests
+  split:                    # developer: split a big issue into smaller parts, each its own run
     enabled: true
     threshold: 0.75         # P(should split) needed
     max_parts: 4
     min_issue_chars: 400    # shorter issues are never checked
+    deliver: stacked        # stacked: a merge request per part | commits: one branch, a commit per part, one MR
+    context_tokens: 0       # the developer model's working context; 0 = runner.max_context_tokens or chars / 3
     # criteria:             # override what yes/no mean (README "Tuning the wording"); unset keeps the built-in text
     #   true: "..."
     #   false: "..."

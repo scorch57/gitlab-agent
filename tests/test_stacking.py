@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from .fakes import git
+from .test_review import push_branch
 
 ON = {"decisions__enabled": True, "decisions__model": "decider"}
 BIG = ("Build the greeting toolkit.\n\n" + "1. A `greet(name)` helper in greet.py returning 'hi <name>', with tests.\n"
@@ -168,11 +169,11 @@ def test_dry_run_plans_the_stack_but_creates_nothing(build, gitlab, tmp_path):
     assert gitlab.comments(1, 1) == [] and not (tmp_path / "state" / "splits").exists()
 
 
-def test_fork_mode_never_splits(build):
-    _, worker, *_ = build([], submission__mode="pull_request", **ON)
-    assert worker._may_split() is False                 # a fork's MR can't target another MR's branch
-    _, worker, *_ = build([], **ON)
-    assert worker._may_split() is True
+def test_fork_mode_splits_as_commits(build):
+    _, worker, _, cfg, _ = build([], submission__mode="pull_request", **ON)
+    assert worker._deliver(cfg.decisions.split) == "commits"     # a fork's MR can't target another MR's branch
+    _, worker, _, cfg, _ = build([], **ON)
+    assert worker._deliver(cfg.decisions.split) == "stacked"
 
 
 def test_split_wording_comes_from_the_config(build, gitlab):
@@ -192,3 +193,151 @@ def test_split_criteria_only_take_true_and_false(make_config):
     from pydantic import ValidationError
     with pytest.raises(ValidationError, match="only 'true' and 'false'"):
         make_config("http://x", decisions__split={"criteria": {"yes": "x"}})
+
+
+# ----------------------------------------------------------------------------- parts as commits on one branch
+COMMITS = {"decisions__split": {"deliver": "commits"}}
+
+
+def branch_log(gitlab, branch, base="main"):
+    return git("log", "--format=%s", f"{base}..{branch}", cwd=bare(gitlab)).splitlines()
+
+
+def test_parts_as_commits_on_one_branch_make_one_merge_request(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Greeting toolkit", BIG)
+    seen = {}
+
+    def part_two(req):
+        seen["branch_files"] = files_on(gitlab, BRANCH)      # part 1 was pushed before part 2 started
+        return write("farewell.py", "def farewell(n):\n    return f'bye {n}'\n")
+    service, *_, llm = build([[("submit_parts", PARTS)],
+                              write("greet.py", "def greet(n):\n    return f'hi {n}'\n"), finish("Add greet()"),
+                              part_two, finish("Add farewell()")], **COMMITS, **ON)
+    llm.decide = split_says(0.9)
+    (o,) = service.run_once()
+    assert o.status == "mr_opened", o.detail
+
+    assert "greet.py" in seen["branch_files"] and "farewell.py" not in seen["branch_files"]
+    (mr,) = gitlab.mrs
+    assert (mr["source_branch"], mr["target_branch"]) == (BRANCH, "main")
+    assert "[1/2]" not in mr["title"] and mr["description"].startswith("Closes group/demo#1")
+    assert "Done in 2 parts, one commit each" in mr["description"]
+    assert "**Part 1: Add greet()**" in mr["description"] and "**Part 2: Add farewell()**" in mr["description"]
+    assert branch_log(gitlab, BRANCH) == ["Part 2/2: Add farewell()", "Part 1/2: Add greet()"]
+
+    planner = llm.requests[0]["messages"][0]["content"]
+    assert "on the same branch, one commit per part" in planner
+    tasks = [task_of(r) for r in llm.requests[1:] if r["messages"][0]["role"] == "system"]
+    assert any("worked one after another on this branch; you are doing part 1 of 2" in t for t in tasks)
+    assert any("Part 1 is already done and committed on this branch" in t for t in tasks)
+    comments = gitlab.comments(1, 1)
+    assert any("one commit per part, submitted together" in c for c in comments)
+    assert any(c.startswith("✅ Part 1 of 2 done (Add greet()), committed to") for c in comments)
+    assert not list((tmp_path / "state" / "splits").glob("*.json"))
+
+
+def test_a_failed_part_resumes_after_the_finished_ones(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Greeting toolkit", BIG)
+    service, *_, llm = build([[("submit_parts", PARTS)],
+                              write("greet.py", "def greet(n):\n    return n\n"), finish("Add greet()"),
+                              write("farewell.py", "def farewell(n):\n    return n\n")],      # part 2 runs out
+                             runner__max_iterations=2, **COMMITS, **ON)
+    llm.decide = split_says(0.9)
+    (o,) = service.run_once()
+    assert o.status == "failed" and "part 2 of 2" in o.detail and gitlab.mrs == []
+    assert branch_log(gitlab, BRANCH) == ["Part 1/2: Add greet()"]            # finished part is on the remote
+
+    gitlab.issues[(1, 1)]["labels"] = []
+    service2, *_, llm2 = build([finish("Add farewell()")], **COMMITS, **ON)
+    llm2.decide = split_says(0.0)
+    (o2,) = service2.run_once()
+    assert o2.status == "mr_opened", o2.detail
+    assert llm2.decision_requests == [] and len(llm2.requests) == 1          # only part 2 ran
+    task = task_of(llm2.requests[0])
+    assert "you are doing part 2 of 2" in task and "Unfinished work from the previous attempt" in task
+    assert branch_log(gitlab, BRANCH) == ["Part 2/2: Add farewell()", "Part 1/2: Add greet()"]
+    assert "(done in an earlier attempt)" in gitlab.mrs[0]["description"]
+
+
+def test_a_grouped_issue_is_split_into_commits_on_the_shared_branch(build, gitlab):
+    from .test_grouping import choose, first_mr
+    mr = first_mr(build, gitlab, title=("Greeting basics", "Add a hello() helper in hello.py."))
+    gitlab.add_issue(1, 2, "Greeting toolkit", BIG)
+    service, *_, llm = build([choose(1, reason="both add greeting helpers"), [("submit_parts", PARTS)],
+                              write("greet.py", "x = 1\n"), finish("Add greet()"),
+                              write("farewell.py", "y = 2\n"), finish("Add farewell()")], **ON)   # deliver: stacked
+    llm.decide = split_says(0.9)
+    (o,) = service.run_once()
+    assert o.status == "mr_extended", o.detail
+    assert len(gitlab.mrs) == 1                                              # no stack: the shared branch
+    log = branch_log(gitlab, mr["source_branch"])
+    assert log[:2] == ["Part 2/2: Add farewell()", "Part 1/2: Add greet()"] and len(log) == 3
+    side = "agent/2-greeting-toolkit"
+    assert side not in git("for-each-ref", "--format=%(refname:short)", "refs/heads", cwd=bare(gitlab)).split()
+    assert any("one after another on the branch of" in c for c in gitlab.comments(1, 2))
+    assert "Closes group/demo#2" in mr["description"]
+
+
+def test_projects_can_turn_splitting_off_or_choose_how(build, gitlab, tmp_path):
+    proj = tmp_path / "tasking" / "projects" / "group__demo"
+    proj.mkdir(parents=True)
+    (proj / "config.yaml").write_text("split: false\n")
+    gitlab.add_issue(1, 1, "Greeting toolkit", BIG)
+    service, *_, llm = build([write("greet.py", "x = 1\n"), finish("All")], **ON)
+    llm.decide = split_says(0.99)
+    (o,) = service.run_once()
+    assert o.status == "mr_opened" and llm.decision_requests == []
+
+    (proj / "config.yaml").write_text("split:\n  deliver: commits\n  threshold: 0.5\n")
+    gitlab.issues[(1, 1)]["state"] = "closed"
+    gitlab.add_issue(1, 2, "Greeting toolkit two", BIG)
+    service, *_, llm = build([[("submit_parts", PARTS)], write("a.py", "a = 1\n"), finish("A"),
+                              write("b.py", "b = 1\n"), finish("B")], grouping__mode="off", **ON)
+    llm.decide = split_says(0.6)                     # above the project's 0.5, below the config's 0.75
+    (o,) = service.run_once()
+    assert o.status == "mr_opened", o.detail
+    assert gitlab.mrs[-1]["source_branch"] == "agent/2-greeting-toolkit-two"   # one MR, parts as commits
+
+
+def test_parts_are_sized_to_the_developer_context(build, gitlab):
+    gitlab.add_issue(1, 1, "Greeting toolkit", BIG)
+    service, *_, llm = build([[("submit_parts", PARTS)], write("a.py", "a = 1\n"), finish("A"),
+                              write("b.py", "b = 1\n"), finish("B")], runner__max_context_tokens=30000, **ON)
+    llm.decide = split_says(0.9)
+    service.run_once()
+    assert "about 30,000 tokens" in llm.decision_requests[0]["state"]
+    assert "more than the developer described in the input can finish within its working context" in \
+        llm.decision_requests[0]["questions"]["should_split"]["criteria"]["true"]
+    planner = llm.requests[0]["messages"][0]["content"]
+    assert "holds about 30,000 tokens (roughly 90,000 characters)" in planner
+    assert "each part is its own merge request, done in its own session" in planner
+
+
+def test_a_grouped_split_resumes_on_top_of_a_moved_merge_request(build, gitlab, tmp_path):
+    from .test_grouping import choose, first_mr
+    mr = first_mr(build, gitlab, title=("Greeting basics", "Add a hello() helper in hello.py."))
+    gitlab.add_issue(1, 2, "Greeting toolkit", BIG)
+    service, *_, llm = build([choose(1, reason="both add greeting helpers"), [("submit_parts", PARTS)],
+                              write("greet.py", "x = 1\n"), finish("Add greet()"),
+                              write("farewell.py", "y = 2\n")], runner__max_iterations=2, **ON)
+    llm.decide = split_says(0.9)
+    (o,) = service.run_once()
+    assert o.status == "failed"
+    side = "agent/2-greeting-toolkit"
+    assert branch_log(gitlab, side, mr["source_branch"]) == ["Part 1/2: Add greet()"]   # kept off the MR
+    assert len(branch_log(gitlab, mr["source_branch"])) == 1
+
+    work = tmp_path / "person"                                           # a person pushes to the MR: it moved
+    git("clone", "-q", "-b", mr["source_branch"], str(bare(gitlab)), str(work))
+    (work / "notes.md").write_text("a person pushed this\n")
+    git("add", "-A", cwd=work)
+    git("-c", "user.name=Alice", "-c", "user.email=alice@example.com", "commit", "-qm", "notes from a person", cwd=work)
+    git("push", "-q", "origin", "HEAD", cwd=work)
+    gitlab.issues[(1, 2)]["labels"] = []
+    service2, *_, llm2 = build([choose(1, reason="both add greeting helpers"), finish("Add farewell()")], **ON)
+    (o2,) = service2.run_once()
+    assert o2.status == "mr_extended", o2.detail
+    log = branch_log(gitlab, mr["source_branch"])
+    assert log[:2] == ["Part 2/2: Add farewell()", "Part 1/2: Add greet()"] and len(log) == 4
+    assert "notes.md" in files_on(gitlab, mr["source_branch"])          # the person's commit is kept
+    assert side not in git("for-each-ref", "--format=%(refname:short)", "refs/heads", cwd=bare(gitlab)).split()

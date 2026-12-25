@@ -44,7 +44,7 @@ log = logging.getLogger(__name__)
 _TOOL_NAME_RX = re.compile(r"[^a-zA-Z0-9_]+")
 _SKIP_SCRIPT_SUFFIXES = {".yaml", ".yml", ".md", ".txt", ".json"}
 _ALLOWED_OVERRIDES = {"model", "planner_model", "temperature", "max_iterations", "disabled_tools", "env", "setup",
-                      "verify", "max_verify_attempts", "max_comments"}
+                      "verify", "max_verify_attempts", "max_comments", "split"}
 
 
 def label_dir_name(label: str) -> str:
@@ -91,6 +91,9 @@ class TaskingContext:
     planner_model: str | None = None   # tasking override of planning.model
     skills: dict[str, Any] = field(default_factory=dict)   # name -> Skill (see skills.py)
     skills_text: str = ""                                    # catalog + automatically applied skills
+    # decisions.split settings for this project/label/issue: `split: false`, `split: true`, or a mapping such as
+    # {deliver: commits, threshold: 0.6, criteria: {true: ...}} merged over the config's decisions.split
+    split: dict[str, Any] = field(default_factory=dict)
 
     @property
     def scripts(self) -> list[ScriptSpec]:
@@ -201,6 +204,9 @@ def resolve_tasking(
             ctx.max_comments = int(o["max_comments"])
         if "max_verify_attempts" in o:
             ctx.max_verify_attempts = int(o["max_verify_attempts"])
+        if "split" in o:
+            v = o["split"]
+            ctx.split.update({"enabled": bool(v)} if isinstance(v, bool) else dict(v or {}))
         ctx.disabled_tools |= set(o.get("disabled_tools") or [])
         ctx.env.update({str(k): str(v) for k, v in (o.get("env") or {}).items()})
         ctx.setup += [str(c) for c in (o.get("setup") or [])]

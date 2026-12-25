@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+import subprocess
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -13,7 +14,7 @@ from .checklist import IssueChecklist
 from .test_permission import current_permission, permission_note
 from .agent import COMPLETED, GAVE_UP, AgentResult, AgentRunner
 from .agent.tools.base import ToolContext, scrubbed_env
-from .config import Config
+from .config import Config, SplitGate
 from .forge.base import ChangeRequestSpec, Forge, Issue
 from .git_ops import GitError, GitIdentity, GitWorkspace, branch_name_for
 from .progress import ProgressKeeper, wip_branch
@@ -379,8 +380,8 @@ class IssueWorker:
             self._comment(issue, f"There is already an open merge request for this issue: {existing.web_url}", dry_run)
             return Outcome(MR_EXISTS, issue.ref, mr_url=existing.web_url), None, None
 
-        plan = self.splits.load(issue.ref)               # an earlier attempt already split it: keep that stack
-        if plan and plan.split:
+        plan = self.splits.load(issue.ref)               # an earlier attempt already split it: keep that plan
+        if plan and plan.split and plan.deliver == "stacked":
             return self._stacked(issue, plan, repo, target, branch, dry_run, holder)
 
         home = None
@@ -389,25 +390,54 @@ class IssueWorker:
                 home = IssueGrouper(cfg, self.forge, self.runner.llm).find_home(issue)
             except Exception:
                 log.exception("Could not check %s against open merge requests; starting a new branch", issue.ref)
+
+        if plan is None:
+            gate = self._split_gate(issue)
+            if gate is not None:
+                # A grouped issue shares its merge request's branch, so its parts are commits on that branch.
+                deliver = "commits" if home else self._deliver(gate)
+                plan = decide_split(cfg, self.decider, self.runner.llm, issue, gate=gate, deliver=deliver)
+                log.info("%s: split check: %s (%s)", issue.ref,
+                         f"{len(plan.parts)} parts as {plan.deliver}" if plan.split else "no split", plan.source)
+                if not dry_run:
+                    self.splits.save(issue.ref, plan)
+                if plan.split:
+                    self._comment(issue, self._split_comment(plan, home), dry_run)
+        split = plan if plan and plan.split else None
         if home:
-            return self._extend(issue, home, dry_run, holder)
+            return self._extend(issue, home, dry_run, holder, plan=split)
+        if split and split.deliver == "stacked":
+            return self._stacked(issue, split, repo, target, branch, dry_run, holder)
+        return self._build(issue, repo, target, branch, dry_run, holder, plan=split)
 
-        if plan is None and self._may_split():
-            plan = decide_split(cfg, self.decider, self.runner.llm, issue)
-            log.info("%s: split check: %s (%s)", issue.ref, "split" if plan.split else "one merge request",
-                     plan.source)
-            if not dry_run:
-                self.splits.save(issue.ref, plan)
-            if plan.split:
-                self._comment(issue, self._split_comment(plan), dry_run)
-                return self._stacked(issue, plan, repo, target, branch, dry_run, holder)
-        return self._build(issue, repo, target, branch, dry_run, holder)
-
-    # ------------------------------------------------------------------ split into stacked merge requests
-    def _may_split(self) -> bool:
+    # ------------------------------------------------------------------ splitting
+    def _split_gate(self, issue: Issue) -> SplitGate | None:
+        """The effective decisions.split settings for this issue (the config, plus any `split:` in the operator
+        tasking layers for its project, labels or the issue), or None when splitting is off for it."""
         d = self.cfg.decisions
-        return bool(d.enabled and d.split.enabled and self.decider.enabled
-                    and self.cfg.submission.mode == "merge_request")   # forks can't target another MR's branch
+        if not (d.enabled and self.decider.enabled):
+            return None
+        gate = d.split
+        try:
+            override = resolve_tasking(self.cfg.agent.tasking_dir, issue).split
+        except Exception:
+            log.warning("%s: could not read tasking split settings", issue.ref, exc_info=True)
+            override = {}
+        if override:
+            merged = gate.model_dump()
+            merged.update({k: v for k, v in override.items() if k != "criteria"})
+            merged["criteria"] = {**gate.criteria, **(override.get("criteria") or {})}
+            gate = SplitGate.model_validate(merged)
+        return gate if gate.enabled else None
+
+    def _deliver(self, gate: SplitGate) -> str:
+        # A fork's merge request can't target another merge request's branch, so forks can't stack.
+        return gate.deliver if self.cfg.submission.mode == "merge_request" else "commits"
+
+    def _may_split(self) -> bool:
+        """Is splitting possible at all with this deployment's config (projects can still turn it off)?"""
+        d = self.cfg.decisions
+        return bool(d.enabled and d.split.enabled and self.decider.enabled)
 
     def _had_request(self, repo: Any, branch: str) -> bool:
         try:
@@ -416,12 +446,73 @@ class IssueWorker:
             log.warning("Could not check for earlier merge requests from %s", branch, exc_info=True)
             return False
 
-    def _split_comment(self, plan: SplitPlan) -> str:
+    def _split_comment(self, plan: SplitPlan, home: Home | None = None) -> str:
         p = f" ({plan.probability:.0%}, {plan.source})" if plan.probability is not None else ""
+        if plan.deliver == "commits":
+            where = f"on the branch of {home.mr.web_url}" if home else "on one branch"
+            return (f"🪜 I'll do this issue in {len(plan.parts)} smaller parts{p}, one after another {where}: one "
+                    f"session and one commit per part, submitted together.\n\n{plan.outline()}")
         return (f"🪜 This issue looks better as {len(plan.parts)} smaller merge requests{p}, so I'll deliver it as a "
                 "stack: each part is its own merge request on top of the previous one, so each can be reviewed "
                 f"on its own.\n\n{plan.outline()}\n\nMerge them in order; GitLab retargets the next one when one "
                 "is merged.")
+
+    def _run_parts(self, issue: Issue, gw: GitWorkspace, plan: SplitPlan, holder: dict[str, Any], dry_run: bool,
+                   run: Any, push_part: Any, first_context: str | None, work_branch: str,
+                   mr: Any = None) -> tuple[AgentResult | None, Outcome | None]:
+        """Work a split issue's parts one after another in this workspace: one run and one commit per part,
+        each pushed to `work_branch` (no pipeline) so a retry continues after the last finished part."""
+        n = len(plan.parts)
+        summaries, results = [], []
+        first = True
+        for k in range(1, n + 1):
+            title = plan.parts[k - 1].title
+            if k in plan.done:
+                summaries.append(f"**Part {k}: {title}** (done in an earlier attempt)")
+                continue
+            context = part_context(plan, k, None, None)
+            if first and first_context:
+                context += "\n\n" + first_context
+            first = False
+            result = run(context)
+            results.append(result)
+            if self._taken_over(issue, mr):
+                log.info("%s: a human took over during part %d; not pushing anything", issue.ref, k)
+                return result, Outcome(STOPPED, issue.ref, detail="human override set during the run", agent=result)
+            if result.handoff and not dry_run:
+                self.state.save_handoff(issue.ref, result.handoff)
+            stop = self._unfinished(issue, result, dry_run, holder)
+            if stop:
+                stop.detail = f"part {k} of {n} ({title}): {stop.detail}"
+                return result, stop
+            gw.revert_paths(self.cfg.runner.forbidden_paths)
+            msg = result.commit_message or title
+            msg = f"Part {k}/{n}: {msg}" if not msg.lower().startswith("part ") else msg
+            if f"#{issue.iid}" not in msg:
+                msg += f"\n\nRefs {issue.ref}"
+            committed = gw.commit_all(msg)
+            summaries.append(f"**Part {k}: {title}**" + (f": {result.summary}" if committed else
+                                                         ": no changes were needed"))
+            plan.done.append(k)
+            if not dry_run:
+                if committed:
+                    push_part()
+                    gw.pushed_sha = gw.git("rev-parse", "HEAD")
+                    self._pushed(issue, gw)
+                self.splits.save(issue.ref, plan)
+                self.state.clear_handoff(issue.ref)
+                if k < n:
+                    self._comment(issue, f"✅ Part {k} of {n} done ({title})"
+                                         + (f", committed to `{work_branch}`" if committed else ", no changes needed")
+                                         + f". Next: part {k + 1}, {plan.parts[k].title}.\n\n{self._footer(result)}",
+                                  False)
+        last = results[-1] if results else AgentResult(status=COMPLETED)
+        usage = {"prompt_tokens": sum(r.usage.get("prompt_tokens", 0) for r in results),
+                 "completion_tokens": sum(r.usage.get("completion_tokens", 0) for r in results)}
+        combined = replace(last, summary=f"Done in {n} parts, one commit each:\n\n" + "\n\n".join(summaries),
+                           mr_title=None, commit_message="", iterations=sum(r.iterations for r in results),
+                           usage=usage)
+        return combined, None
 
     def _stacked(self, issue: Issue, plan: SplitPlan, repo: Any, target: str, branch: str, dry_run: bool,
                  holder: dict[str, Any]) -> tuple[Outcome, GitWorkspace | None, AgentResult | None]:
@@ -468,9 +559,11 @@ class IssueWorker:
                part: int | None = None, plan: SplitPlan | None = None, start: str | None = None,
                prev_mr: Any = None) -> tuple[Outcome, GitWorkspace | None, AgentResult | None]:
         """Implement the issue (or one part of it) on `branch`, starting from `start` (default: the target),
-        and open a merge request into `start`."""
+        and open a merge request into `start`. With a commits-mode `plan` (and no `part`), all the parts are
+        worked here one after another and submitted as one merge request."""
         cfg, L, sub = self.cfg, self.cfg.labels, self.cfg.submission
-        n = len(plan.parts) if plan else 0
+        in_commits = bool(plan and plan.deliver == "commits" and part is None)
+        n = len(plan.parts) if plan and not in_commits else 0
         final = part is None or part == n
         push_target = None if dry_run else self.forge.prepare_push_target(repo, sub.mode)
         url = push_target.push_url if push_target else repo.clone_url
@@ -528,27 +621,43 @@ class IssueWorker:
         tasking = self._prepare(issue, gw)
 
         test_permission = self._grant(gw, issue)
-        result = self.runner.run(
-            issue=issue, workspace=gw.path, branch=branch, target_branch=target,
-            request_kind=self.request_kind, tasking=tasking,
-            transcript_path=self.state.transcript_path(issue),
-            has_changes=lambda: bool(gw.changed_files()),
-            previous_handoff=self.state.load_handoff(issue.ref),
-            branch_context=resume_context,
-            test_permission=test_permission,
-            finish_check=self._tests_check(gw, getattr(gw, "tests_base", gw.base_sha), target, issue),
-            planning=cfg.planning,
-            checklist=(IssueChecklist(self.forge, issue)
-                       if cfg.runner.update_issue_checklist and not dry_run else None),
-        )
-        if self._taken_over(issue):
-            log.info("%s: a human took over during the run; not pushing anything", issue.ref)
-            return Outcome(STOPPED, issue.ref, detail="human override set during the run", agent=result), gw, result
-        if result.handoff and not dry_run:
-            self.state.save_handoff(issue.ref, result.handoff)
-        stop = self._unfinished(issue, result, dry_run, holder)
-        if stop:
-            return stop, gw, result
+
+        def run(context: str | None) -> AgentResult:
+            return self.runner.run(
+                issue=issue, workspace=gw.path, branch=branch, target_branch=target,
+                request_kind=self.request_kind, tasking=tasking,
+                transcript_path=self.state.transcript_path(issue),
+                has_changes=lambda: bool(gw.changed_files()),
+                previous_handoff=self.state.load_handoff(issue.ref),
+                branch_context=context,
+                test_permission=test_permission,
+                finish_check=self._tests_check(gw, getattr(gw, "tests_base", gw.base_sha), target, issue),
+                planning=cfg.planning,
+                checklist=(IssueChecklist(self.forge, issue)
+                           if cfg.runner.update_issue_checklist and not dry_run else None),
+            )
+
+        if in_commits:
+            assert plan is not None
+            if not remote_tip and plan.done:
+                log.info("%s: %s isn't on the remote any more; starting the parts again", issue.ref, branch)
+                plan.done = []
+            result, stop = self._run_parts(
+                issue, gw, plan, holder, dry_run, run,
+                push_part=lambda: gw.push_progress(url, branch, skip_ci=cfg.runner.progress_skip_ci),
+                first_context=resume_context, work_branch=branch)
+            if stop:
+                return stop, gw, result
+        else:
+            result = run(resume_context)
+            if self._taken_over(issue):
+                log.info("%s: a human took over during the run; not pushing anything", issue.ref)
+                return Outcome(STOPPED, issue.ref, detail="human override set during the run", agent=result), gw, result
+            if result.handoff and not dry_run:
+                self.state.save_handoff(issue.ref, result.handoff)
+            stop = self._unfinished(issue, result, dry_run, holder)
+            if stop:
+                return stop, gw, result
         reverted, stop = self._commit(issue, gw, result, dry_run)
         if stop:
             return stop, gw, result
@@ -601,6 +710,8 @@ class IssueWorker:
         holder["mr"] = mr
         self.state.clear_handoff(issue.ref)
         self.progress.clear(gw, key=holder["save"][0], url=url, branch=holder["save"][2])
+        if in_commits and not dry_run:
+            self.splits.clear(issue.ref)
         if not final:
             self._comment(issue, f"✅ Part {part} of {n} is up for review: {mr.web_url}\n\n{result.summary[:1500]}\n\n"
                                  f"Next: part {part + 1}, {plan.parts[part].title}.\n\n{self._footer(result)}", False)
@@ -613,10 +724,13 @@ class IssueWorker:
 
     # ------------------------------------------------------------------ related issue -> existing branch
     def _extend(
-        self, issue: Issue, home: Home, dry_run: bool, holder: dict[str, Any]
+        self, issue: Issue, home: Home, dry_run: bool, holder: dict[str, Any], plan: SplitPlan | None = None
     ) -> tuple[Outcome, GitWorkspace | None, AgentResult | None]:
-        """Implement `issue` on the branch of an open merge request for closely related work, and add it there."""
+        """Implement `issue` on the branch of an open merge request for closely related work, and add it there.
+        With a split `plan`, its parts are worked one after another on that branch, a commit each; finished
+        parts are kept on the issue's own branch name until the whole issue is added to the merge request."""
         cfg, L, mr = self.cfg, self.cfg.labels, home.mr
+        work = branch_name_for(cfg.submission.branch_prefix, issue.iid, issue.title)
         others = ", ".join(i.ref for i in home.issues)
         src = self.forge.get_repo(mr.source_project_id or mr.project_id)
 
@@ -627,6 +741,8 @@ class IssueWorker:
         tests_base = (gw.merge_base_with(self.forge.get_repo(mr.project_id).clone_url, mr.target_branch)
                       if cfg.runner.protect_existing_tests else None)
         gw.tests_base = tests_base   # type: ignore[attr-defined]
+        if plan:
+            self._resume_parts(issue, gw, plan, src.clone_url, mr.source_branch, work)
         self._track(issue, holder, gw, src.clone_url, dry_run)
         resume_context = self._restore(issue, gw, src.clone_url, None)
         tasking = self._prepare(issue, gw)
@@ -640,28 +756,38 @@ class IssueWorker:
             "needs. Don't redo, rename or remove the earlier issues' work unless this issue asks for it. Look at the "
             "existing files before you start."
         )
-        if resume_context:
-            context += "\n\n" + resume_context
         test_permission = self._grant(gw, issue)
-        result = self.runner.run(
-            issue=issue, workspace=gw.path, branch=mr.source_branch, target_branch=mr.target_branch,
-            request_kind=self.request_kind, tasking=tasking,
-            transcript_path=self.state.transcript_path(issue),
-            has_changes=lambda: bool(gw.changed_files()),
-            previous_handoff=self.state.load_handoff(issue.ref),
-            branch_context=context,
-            test_permission=test_permission,
-            finish_check=self._tests_check(gw, tests_base, mr.target_branch, issue),
-            planning=cfg.planning,
-        )
-        if self._taken_over(issue, mr):
-            log.info("%s: a human took over during the run; not pushing to %s", issue.ref, mr.ref)
-            return Outcome(STOPPED, issue.ref, detail="human override set during the run", agent=result), gw, result
-        if result.handoff and not dry_run:
-            self.state.save_handoff(issue.ref, result.handoff)
-        stop = self._unfinished(issue, result, dry_run, holder)
-        if stop:
-            return stop, gw, result
+
+        def run(extra: str | None) -> AgentResult:
+            return self.runner.run(
+                issue=issue, workspace=gw.path, branch=mr.source_branch, target_branch=mr.target_branch,
+                request_kind=self.request_kind, tasking=tasking,
+                transcript_path=self.state.transcript_path(issue),
+                has_changes=lambda: bool(gw.changed_files()),
+                previous_handoff=self.state.load_handoff(issue.ref),
+                branch_context=context + (f"\n\n{extra}" if extra else ""),
+                test_permission=test_permission,
+                finish_check=self._tests_check(gw, tests_base, mr.target_branch, issue),
+                planning=cfg.planning,
+            )
+
+        if plan:
+            result, stop = self._run_parts(
+                issue, gw, plan, holder, dry_run, run,
+                push_part=lambda: gw.push_progress(src.clone_url, work, skip_ci=cfg.runner.progress_skip_ci),
+                first_context=resume_context, work_branch=work, mr=mr)
+            if stop:
+                return stop, gw, result
+        else:
+            result = run(resume_context)
+            if self._taken_over(issue, mr):
+                log.info("%s: a human took over during the run; not pushing to %s", issue.ref, mr.ref)
+                return Outcome(STOPPED, issue.ref, detail="human override set during the run", agent=result), gw, result
+            if result.handoff and not dry_run:
+                self.state.save_handoff(issue.ref, result.handoff)
+            stop = self._unfinished(issue, result, dry_run, holder)
+            if stop:
+                return stop, gw, result
         reverted, stop = self._commit(issue, gw, result, dry_run)
         if stop:
             return stop, gw, result
@@ -681,11 +807,44 @@ class IssueWorker:
             f"{home.reason}.\n\n{result.summary[:2000]}\n\n```\n{stat}\n```\n\n---\n{self._footer(result)}"))
         self.state.clear_handoff(issue.ref)
         self.progress.clear(gw, key=issue.ref, url=src.clone_url, branch=holder["save"][2])
+        if plan:
+            self.splits.clear(issue.ref)
+            try:
+                if gw.remote_sha(src.clone_url, work):
+                    gw.delete_remote_branch(src.clone_url, work)    # its commits are on the MR's branch now
+            except Exception:
+                log.warning("%s: could not delete %s", issue.ref, work, exc_info=True)
         self._labels(issue, add=[L.review], remove=[L.in_progress], dry_run=False)
         self._comment(issue, f"✅ I've added this to {mr.web_url}, together with {others}, because {home.reason}."
                              f"\n\n{result.summary[:2000]}\n\n{self._footer(result)}", False)
         return Outcome(MR_EXTENDED, issue.ref, mr_url=mr.web_url, agent=result,
                        detail=f"added to {mr.ref} ({home.how}): {home.reason}"), gw, result
+
+    def _resume_parts(self, issue: Issue, gw: GitWorkspace, plan: SplitPlan, url: str, mr_branch: str,
+                      work: str) -> None:
+        """A grouped, split issue: put the parts an earlier attempt finished (kept on `work`) back on top of the
+        merge request's branch, replaying them if that branch moved; otherwise start the parts again."""
+        tip = None
+        if plan.done and self.cfg.runner.resume_from_remote:
+            try:
+                tip = gw.remote_sha(url, work) and gw.fetch_ref(url, work, "refs/agent/parts")
+            except GitError:
+                log.warning("%s: could not read %s", issue.ref, work, exc_info=True)
+        if not tip:
+            plan.done = []
+            return
+        base = gw.base_sha
+        try:
+            gw.git("checkout", "-q", "-B", mr_branch, tip)
+            if subprocess.run(["git", "merge-base", "--is-ancestor", base, "HEAD"], cwd=gw.path,
+                              capture_output=True).returncode != 0:
+                gw.rebase_onto_remote(url, mr_branch)        # the MR moved on: replay the finished parts on it
+            gw.pushed_sha = gw.git("rev-parse", "HEAD")
+            log.info("%s: continuing after part(s) %s from %s", issue.ref, plan.done, work)
+        except GitError:
+            log.warning("%s: the finished parts on %s don't apply any more; starting them again", issue.ref, work)
+            gw.git("checkout", "-q", "-B", mr_branch, base)
+            plan.done = []
 
     def _extended_description(self, mr, issue: Issue, result: AgentResult, stat: str, reverted: list[str],
                               permitted: str = "") -> str:

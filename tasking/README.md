@@ -34,6 +34,8 @@ env: {NODE_ENV: test}       # extra env for commands/scripts (merged across laye
 setup: ["npm ci"]           # run in the repo before the agent starts (concatenated across layers)
 verify: ["npm test"]        # must pass when the agent calls finish (concatenated across layers)
 max_verify_attempts: 2      # how many times the agent may fix and retry after verify fails
+split: false                # splitting big issues (decisions.split): false / true / a mapping of its settings,
+                            # e.g. {deliver: commits, threshold: 0.6}
 ```
 
 Scalars: the most specific layer wins. `env` merges. `setup`/`verify` concatenate.

@@ -646,11 +646,24 @@ answers and its own confidence. That keeps the checks working while the decision
 the numbers are less calibrated, and comments say so. `fallback: none` skips the check instead. For the
 approval check, `decisions.approve.when_unavailable` chooses what happens then: `approve` (as before) or `hold`.
 
-**Splitting into stacked merge requests.** For issues of at least `split.min_issue_chars`, the developer asks
-whether to split before starting (only in `merge_request` mode; a fork's MR can't target another MR's branch).
-If P(split) ≥ `split.threshold`, the planning model (`planning.model`, else `llm.model`) splits the issue into
-2–`split.max_parts` ordered parts. The issue gets a comment with the plan, and each part is worked as its own
-run, branch and merge request, **stacked** on the previous one:
+**Splitting an issue into smaller parts.** For issues of at least `split.min_issue_chars`, the developer asks
+whether to split before starting. If P(split) ≥ `split.threshold`, the planning model (`planning.model`, else
+`llm.model`) splits the issue into 2–`split.max_parts` ordered parts, and the issue gets a comment with the plan.
+Each part is its own run, so the model only ever works on one step at a time. This suits a model with a
+small context. With a frontier model it's often unnecessary; leave it off for that deployment, or set
+`split: false` for a project in its tasking `config.yaml`.
+
+**Sized to the developer's context.** The split check and the planner are told how much the developer model
+can hold at once: `split.context_tokens`, else `runner.max_context_tokens`, else `runner.max_context_chars / 3`.
+"More than the developer can finish within its working context" counts as a reason to split, and the planner
+sizes the parts to fit, splitting further if one wouldn't.
+
+**How the parts are delivered** (`split.deliver`):
+
+* `commits`: the parts are worked one after another **on the same branch**, one run and one commit each
+  (`Part 1/3: …`), and submitted as **one merge request** whose description lists the parts. Each finished part
+  is pushed to the branch without a pipeline, so a retry carries on after the last finished part.
+* `stacked` (default): each part is its own merge request, **stacked** on the previous one:
 
 ```
 main <- [1/3] agent/12-big-thing-p1   "Part of #12"
@@ -667,6 +680,16 @@ main <- [1/3] agent/12-big-thing-p1   "Part of #12"
 * A failed part saves its unfinished work to `agent/wip/issue-<iid>-p<k>` like any other run.
 * Tests on the target branch stay protected in every part; tests added by earlier parts don't.
 * Follow-ups and reviews treat each part's merge request like any other.
+
+**Splitting and grouping work together.** Grouping decides which *branch* an issue goes on: closely related
+issues share one merge request. Splitting decides the *size* of each piece of work. A grouped issue that is
+split always uses `commits` on the shared branch. Its finished parts wait on the issue's own branch name (for a
+retry) and are added to the merge request together, replayed onto it if it moved meanwhile. Fork mode also
+always uses `commits`, because a fork's merge request can't target another merge request's branch.
+
+**Per project.** `split:` in a tasking `config.yaml` (global, project, label or issue layer) adjusts these
+settings for the issues it covers: `split: false`, `split: true`, or a mapping such as
+`split: {deliver: commits, threshold: 0.6, criteria: {true: "..."}}`, merged over `decisions.split`.
 
 **Tuning the wording.** The split and approval checks are yes/no questions with criteria saying what yes
 and no mean. Where your policy differs from the built-in wording, override it in the config; anything left

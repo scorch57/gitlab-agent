@@ -44,6 +44,8 @@ class SplitPlan:
     probability: float | None = None
     source: str = ""
     created: str = ""
+    deliver: str = "stacked"       # "stacked" (a merge request per part) or "commits" (one branch, a commit per part)
+    done: list[int] = field(default_factory=list)   # commits: parts already committed and pushed
 
     def outline(self, current: int | None = None) -> str:
         return "\n".join(f"{i}. {'**' if i == current else ''}{p.title}{'** ← this part' if i == current else ''}"
@@ -54,8 +56,9 @@ SPLIT_QUESTION = predicate(
     "should_split",
     "Should this issue be delivered as several smaller merge requests stacked on each other, instead of one?",
     true=("the issue plainly contains two or more separable pieces of work (for example independent features, a "
-         "refactor plus a feature, many similar items, or a change too large to review comfortably at once), and "
-         "each piece could be reviewed and pass its tests on its own"),
+         "refactor plus a feature, many similar items, a change too large to review comfortably at once, or more "
+         "than the developer described in the input can finish within its working context), and each piece could "
+         "be built and pass its tests on its own"),
     false=("the issue is one coherent change that fits comfortably in a single merge request, such as a bug fix, a "
         "typo or wording fix, a small feature, or a change whose parts only make sense together"))
 
@@ -92,7 +95,8 @@ class SplitStore:
             return None
         return SplitPlan(split=bool(data.get("split")), parts=[Part(**p) for p in data.get("parts") or []],
                          probability=data.get("probability"), source=data.get("source", ""),
-                         created=data.get("created", ""))
+                         created=data.get("created", ""), deliver=data.get("deliver", "stacked"),
+                         done=[int(k) for k in data.get("done") or []])
 
     def save(self, key: str, plan: SplitPlan) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -108,10 +112,23 @@ def issue_text(issue: Any) -> str:
     return f"# Issue {issue.ref}: {issue.title}\n\n{issue.description or ''}" + (f"\n\n## Comments\n{notes}" if notes else "")
 
 
-def decide_split(cfg: Any, decider: Decider, llm: Any, issue: Any) -> SplitPlan:
+def context_tokens(cfg: Any, gate: Any) -> int:
+    """How much the developer model can hold in one session (tokens)."""
+    return int(gate.context_tokens or cfg.runner.max_context_tokens or cfg.runner.max_context_chars // 3)
+
+
+def developer_note(tokens: int) -> str:
+    return (f"## The developer\nEach piece of work is done by a model whose working context holds about {tokens:,} "
+            f"tokens (roughly {tokens * 3:,} characters) at once: the instructions, every file it reads, command "
+            "output and its own edits. It can't keep more than that in view.")
+
+
+def decide_split(cfg: Any, decider: Decider, llm: Any, issue: Any, gate: Any = None,
+                 deliver: str = "stacked") -> SplitPlan:
     """Ask whether to split, and if so, plan the parts. Always returns a plan (split=False when not splitting)."""
-    gate = cfg.decisions.split
-    text = issue_text(issue)
+    gate = gate or cfg.decisions.split
+    tokens = context_tokens(cfg, gate)
+    text = issue_text(issue) + "\n\n" + developer_note(tokens)
     now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
     if len(f"{issue.title}\n{issue.description or ''}") < gate.min_issue_chars:
         return SplitPlan(False, source="too short to split", created=now)
@@ -122,16 +139,33 @@ def decide_split(cfg: Any, decider: Decider, llm: Any, issue: Any) -> SplitPlan:
         return SplitPlan(False, source=f"no usable answer from the split check: {why}", created=now)
     if a.probability < gate.threshold:
         return SplitPlan(False, probability=a.probability, source=result.note(), created=now)
-    parts = plan_parts(cfg, llm, text, gate.max_parts)
+    parts = plan_parts(cfg, llm, text, gate.max_parts, tokens=tokens, deliver=deliver)
     if len(parts) < 2:
         log.info("%s: the split check said split (%.0f%%) but no usable plan came back", issue.ref, a.probability * 100)
         return SplitPlan(False, probability=a.probability, source="no usable split plan", created=now)
-    return SplitPlan(True, parts=parts, probability=a.probability, source=result.note(), created=now)
+    return SplitPlan(True, parts=parts, probability=a.probability, source=result.note(), created=now, deliver=deliver)
 
 
-def plan_parts(cfg: Any, llm: Any, text: str, max_parts: int) -> list[Part]:
+SIZING = """
+- Size every part for the developer: {how}. It works in a session that holds about {tokens:,} tokens (roughly \
+{chars:,} characters), including the instructions, every file it reads, command output and its own edits. A part \
+should need only a few files read and changed, well within that; if one wouldn't fit, split it further."""
+
+
+def plan_parts(cfg: Any, llm: Any, text: str, max_parts: int, *, tokens: int = 0, deliver: str = "stacked") -> list[Part]:
     model = cfg.planning.model or None
-    messages = [{"role": "system", "content": PLANNER_SYSTEM.format(min_parts=2, max_parts=max_parts)},
+    system = PLANNER_SYSTEM.format(min_parts=2, max_parts=max_parts)
+    if deliver == "commits":
+        system = system.replace("implemented in order as stacked merge requests: part 1 targets the default branch, and "
+                                "each later part is built on top of the previous part's branch.",
+                                "implemented in order on the same branch, one commit per part, and submitted together "
+                                "as one merge request.")
+    if tokens:
+        how = ("each part is done in its own session, with the earlier parts already in the code"
+               if deliver == "commits" else "each part is its own merge request, done in its own session")
+        system = system.replace("\n- Use as few parts", SIZING.format(how=how, tokens=tokens, chars=tokens * 3)
+                                + "\n- Use as few parts")
+    messages = [{"role": "system", "content": system},
                 {"role": "user", "content": text[: cfg.decisions.max_input_chars]}]
     try:
         turn = llm.chat(messages, [SUBMIT_PARTS], model=model)
@@ -153,6 +187,17 @@ def part_branch(branch: str, k: int) -> str:
 def part_context(plan: SplitPlan, k: int, prev_branch: str | None, prev_mr: Any) -> str:
     n = len(plan.parts)
     part = plan.parts[k - 1]
+    if plan.deliver == "commits":
+        lines = [f"## This issue is split into {n} parts, worked one after another on this branch; you are doing "
+                 f"part {k} of {n}", plan.outline(current=k), "",
+                 f"### Part {k}: {part.title}", part.description, "",
+                 "Do **only this part**; each part is a separate session and gets its own commit. Later parts come "
+                 "after you: don't start them. When you finish, the code must work and its tests must pass."]
+        if k > 1:
+            done = "Part 1 is" if k == 2 else f"Parts 1 to {k - 1} are"
+            lines.append(f"\n{done} already done and committed on this branch. Build on that work; don't redo or "
+                         "undo it. Read only the files this part needs.")
+        return "\n".join(lines)
     lines = [f"## This issue is split into {n} stacked merge requests; you are doing part {k} of {n}",
              plan.outline(current=k), "",
              f"### Part {k}: {part.title}", part.description, "",
