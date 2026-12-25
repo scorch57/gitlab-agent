@@ -50,11 +50,14 @@ class SplitPlan:
                          for i, p in enumerate(self.parts, 1))
 
 
-SPLIT_QUESTION = (
-    "Would this issue be clearly better delivered as two or more smaller merge requests stacked on each other, "
-    "each one reviewable and working (tests passing) on its own, instead of one merge request? Answer yes only "
-    "when it plainly contains several separable pieces of work: independent features, a refactor plus a feature, "
-    "many similar items, or one change too large to review comfortably at once.")
+SPLIT_QUESTION = predicate(
+    "should_split",
+    "Should this issue be delivered as several smaller merge requests stacked on each other, instead of one?",
+    yes=("the issue plainly contains two or more separable pieces of work (for example independent features, a "
+         "refactor plus a feature, many similar items, or a change too large to review comfortably at once), and "
+         "each piece could be reviewed and pass its tests on its own"),
+    no=("the issue is one coherent change that fits comfortably in a single merge request, such as a bug fix, a "
+        "typo or wording fix, a small feature, or a change whose parts only make sense together"))
 
 PLANNER_SYSTEM = """\
 You split one GitLab issue into {min_parts}-{max_parts} parts that will be implemented in order as stacked merge \
@@ -112,10 +115,11 @@ def decide_split(cfg: Any, decider: Decider, llm: Any, issue: Any) -> SplitPlan:
     now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
     if len(f"{issue.title}\n{issue.description or ''}") < gate.min_issue_chars:
         return SplitPlan(False, source="too short to split", created=now)
-    result = decider.ask(text, [predicate("should_split", SPLIT_QUESTION)], purpose="developer.split", ref=issue.ref)
+    result = decider.ask(text, [SPLIT_QUESTION], purpose="developer.split", ref=issue.ref)
     a = result.get("should_split") if result else None
     if a is None or a.probability is None:
-        return SplitPlan(False, source="the split check didn't answer", created=now)
+        why = result.why("should_split") if result else "nothing answered"
+        return SplitPlan(False, source=f"no usable answer from the split check: {why}", created=now)
     if a.probability < gate.threshold:
         return SplitPlan(False, probability=a.probability, source=result.note(), created=now)
     parts = plan_parts(cfg, llm, text, gate.max_parts)

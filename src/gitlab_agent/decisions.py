@@ -50,8 +50,15 @@ class Question:
         return q
 
 
-def predicate(name: str, instructions: str) -> Question:
-    return Question("predicate", name, instructions)
+def predicate(name: str, question: str, *, yes: str = "", no: str = "") -> Question:
+    """A yes/no question. `yes` and `no` say what each answer means, so the model isn't left to guess where the
+    line is (both are written into the instructions, which is all the Decisions format carries)."""
+    text = question
+    if yes:
+        text += f"\nAnswer yes if {yes}."
+    if no:
+        text += f"\nAnswer no if {no}."
+    return Question("predicate", name, text)
 
 
 def choice(name: str, instructions: str, options: list[tuple[str, str]]) -> Question:
@@ -67,6 +74,9 @@ class Answer:
     score: float | None = None                  # score: probability-weighted level index
     probabilities: dict[str, float] = field(default_factory=dict)
     confidence: float | None = None
+    label_mass: float | None = None             # share of the model's probability on valid answers (diagnostics)
+    argmax_is_label: bool | None = None         # was the model's top token a valid answer? (diagnostics)
+    unusable: str = ""                          # why the answer can't be trusted, if it can't
 
     @property
     def refused(self) -> bool:
@@ -83,6 +93,8 @@ class Answer:
     def describe(self) -> str:
         if self.refused:
             return "declined to answer"
+        if self.unusable:
+            return f"no usable answer ({self.unusable})"
         if self.type == "predicate":
             return f"{(self.probability or 0) * 100:.0f}% yes"
         if self.type == "choice":
@@ -98,8 +110,17 @@ class DecisionResult:
     usage: dict[str, Any] = field(default_factory=dict)
 
     def get(self, name: str) -> Answer | None:
+        """The answer, or None if there's none, it was declined, or it can't be trusted (see `why`)."""
         a = self.answers.get(name)
-        return None if a is None or a.refused else a
+        return None if a is None or a.refused or a.unusable else a
+
+    def why(self, name: str) -> str:
+        a = self.answers.get(name)
+        if a is None:
+            return "no answer came back"
+        if a.refused:
+            return "the model declined to answer"
+        return a.unusable
 
     def note(self) -> str:
         return "the chat model's own confidence, not a calibrated decision model" if self.emulated else self.source
@@ -122,6 +143,7 @@ def parse_answers(body: dict[str, Any]) -> dict[str, Answer]:
     question name, yes/no answers typed ``noul``), whichever the gateway or provider returned."""
     raw = body.get("answers") or []
     items = list(raw.items()) if isinstance(raw, dict) else [(None, a) for a in raw]
+    diagnostics = body.get("diagnostics") if isinstance(body.get("diagnostics"), dict) else {}
     out: dict[str, Answer] = {}
     for key, a in items:
         if not isinstance(a, dict):
@@ -152,7 +174,29 @@ def parse_answers(body: dict[str, Any]) -> dict[str, Answer]:
                                confidence=_f(a.get("confidence")))
         else:
             out[name] = Answer(name, "refusal")
+        d = diagnostics.get(name) or a.get("diagnostics") or {}
+        if isinstance(d, dict) and name in out:
+            out[name].label_mass = _f(d.get("label_mass"))
+            if isinstance(d.get("argmax_is_label"), bool):
+                out[name].argmax_is_label = d["argmax_is_label"]
     return out
+
+
+def check_usable(answers: dict[str, Answer], min_label_mass: float) -> None:
+    """Mark answers whose probabilities don't mean anything: the model mostly wanted to say something else."""
+    for a in answers.values():
+        if a.refused:
+            continue
+        mass = a.label_mass
+        if mass is None and a.type == "predicate" and a.confidence is not None and a.probability is not None:
+            # No diagnostics: System One's confidence is label mass x the top probability, so recover the mass.
+            top = max(a.probability, 1 - a.probability)
+            mass = a.confidence / top if top > 0 else None
+        if a.argmax_is_label is False:
+            a.unusable = (f"the model's top token wasn't yes/no or a listed option; only "
+                          f"{(mass or 0) * 100:.0f}% of its probability went to valid answers")
+        elif mass is not None and mass < min_label_mass:
+            a.unusable = f"only {mass * 100:.0f}% of the model's probability went to valid answers"
 
 
 def _num(v: Any) -> float | None:
@@ -208,6 +252,11 @@ class Decider:
             except Exception as exc:
                 error += f" | chat fallback: {type(exc).__name__}: {exc}"[:500]
                 log.warning("Chat fallback for decision %s (%s) failed: %s", purpose, ref, exc)
+        if result is not None and not result.emulated:
+            check_usable(result.answers, self.d.min_label_mass)
+            for a in result.answers.values():
+                if a.unusable:
+                    log.warning("Decision %s (%s) %s: %s; treating it as no answer", purpose, ref, a.name, a.unusable)
         self._log(purpose, ref, questions, result, error, len(text))
         return result
 
@@ -215,7 +264,9 @@ class Decider:
         """For `gitlab-agent check`: what answers decisions, and does it work?"""
         if not self.d.enabled:
             return "off"
-        r = self.ask("The sky is blue.", [predicate("check", "Does the input say the sky is blue?")],
+        r = self.ask("The sky is blue.", [predicate("check", "Does the input say the sky is blue?",
+                                                    yes="the input states that the sky is blue",
+                                                    no="the input doesn't say that, or says something else")],
                      purpose="ping")
         if r is None:
             return "FAILED (no decision model or fallback answered)"

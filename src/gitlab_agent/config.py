@@ -491,6 +491,10 @@ class DecisionsSection(BaseModel):
     fallback: Literal["chat", "none"] = "chat"
     chat_model: str | None = None         # fallback model; default llm.model
     max_input_chars: int = 60_000
+    # A decision model scores the answer tokens (yes/no, the choice values). When most of its probability goes
+    # to other tokens, the yes/no split is meaningless: e.g. "85% yes" built from 2% of the mass. Such answers
+    # (label mass below this, or a top token that isn't an answer) count as no answer at all.
+    min_label_mass: float = Field(default=0.5, ge=0.0, le=1.0)
     log: bool = True                      # every decision -> <state_dir>/decisions.jsonl (for checking thresholds)
     approve: ApproveGate = Field(default_factory=ApproveGate)       # reviewer: second check before approving
     resolved: DecisionGate = Field(default_factory=DecisionGate)    # reviewer: confirm "fixed" before resolving

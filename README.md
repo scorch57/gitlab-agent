@@ -667,6 +667,13 @@ main <- [1/3] agent/12-big-thing-p1   "Part of #12"
 * Tests on the target branch stay protected in every part; tests added by earlier parts don't.
 * Follow-ups and reviews treat each part's merge request like any other.
 
+**Answers that don't mean anything are ignored.** A decision model scores the answer tokens (yes/no, or the
+choice values). When the provider reports that most of the model's probability went to other tokens
+(`diagnostics.label_mass` below `decisions.min_label_mass`, default 0.5, or `argmax_is_label: false`), the
+yes/no split is meaningless, for example "85% yes" built from 2% of the probability. Such an answer counts as
+no answer: no split, the thread stays as the review judged it, and the approval follows `when_unavailable`.
+The log records why. Without diagnostics, the label mass is recovered from System One's `confidence`.
+
 **Choosing thresholds.** Every decision is logged to `<state_dir>/decisions.jsonl` (question, answer,
 probability, which model answered). `gitlab-agent decisions-eval [--project P] [--limit N]` scores the newest
 merged and closed-without-merging merge requests with the approval check, prints how many of each would be

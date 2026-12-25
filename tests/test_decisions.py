@@ -92,7 +92,7 @@ def test_when_nothing_can_answer_the_setting_decides(build, gl, tmp_path):
                            decisions__approve={"when_unavailable": "hold"}, **ON)
     (o2,) = service.run_once()
     assert o2.status == "held" and mr2["approved_by"] == []
-    assert "couldn't run" in mr2["notes"][-1]["body"]
+    assert "couldn't give a usable answer (nothing could answer it)" in mr2["notes"][-1]["body"]
     assert mr["iid"] != mr2["iid"]
 
 
@@ -253,3 +253,83 @@ def test_system_one_shaped_reply_drives_the_split_check(make_config):
         assert r.get("should_split").p() == 0.97 and not r.emulated
     finally:
         llm.close()
+
+
+TYPO_REPLY = {   # gemma-4-12b via vLLM, asked whether "Fix the typo in the README heading" should be split
+    "model": "gemma-4-12b",
+    "answers": {"should_split": {"type": "noul", "noul": 0.8519528019683106,
+                                 "probabilities": {"yes": 0.8519528019683106, "no": 0.1480471980316895},
+                                 "confidence": 0.017313195284707834}},
+    "object": "structured_decision",
+    "diagnostics": {"should_split": {"label_mass": 0.020321777503059166, "argmax_is_label": False}},
+}
+
+
+def ask_once(make_config, reply, question="should_split", **overrides):
+    from gitlab_agent.llm import LLMClient
+
+    from .fakes import FakeLLM
+    llm = FakeLLM([])
+    try:
+        cfg = make_config(llm.url, decisions__enabled=True, decisions__model="decider", **overrides)
+        llm.decide = lambda req: reply
+        return Decider(cfg, LLMClient(cfg.llm)).ask("Fix the typo in the README heading.",
+                                                    [predicate(question, "?")], purpose="t")
+    finally:
+        llm.close()
+
+
+def test_answer_built_from_a_sliver_of_probability_is_no_answer(make_config):
+    r = ask_once(make_config, TYPO_REPLY)
+    assert r.get("should_split") is None                 # not "85% yes"
+    assert "top token wasn't yes/no" in r.why("should_split") and "only 2% of its probability" in r.why("should_split")
+    assert r.answers["should_split"].describe().startswith("no usable answer")
+
+
+def test_label_mass_is_recovered_from_confidence_without_diagnostics(make_config):
+    reply = {"answers": {"should_split": {k: v for k, v in TYPO_REPLY["answers"]["should_split"].items()}}}
+    r = ask_once(make_config, reply)
+    assert r.get("should_split") is None and "only 2% of the model's probability" in r.why("should_split")
+    good = {"answers": {"should_split": {"type": "noul", "noul": 0.9968, "probabilities": {"yes": 0.9968, "no": 0.0032},
+                                         "confidence": 0.9967}},
+            "diagnostics": {"should_split": {"label_mass": 0.9999, "argmax_is_label": True}}}
+    assert ask_once(make_config, good).get("should_split").p() == 0.9968
+
+
+def test_min_label_mass_is_configurable(make_config):
+    reply = {**TYPO_REPLY, "diagnostics": {"should_split": {"label_mass": 0.4, "argmax_is_label": True}}}
+    assert ask_once(make_config, reply).get("should_split") is None
+    assert ask_once(make_config, reply, decisions__min_label_mass=0.3).get("should_split") is not None
+
+
+def test_unusable_split_answer_means_one_merge_request(build, gitlab, tmp_path):
+    from .test_stacking import BIG, finish, write
+    gitlab.add_issue(1, 1, "Greeting toolkit", BIG)
+    service, *_, llm = build([write("greet.py", "x = 1\n"), finish("All of it")], **ON)
+    llm.decide = lambda req: {**TYPO_REPLY, "answers": {"should_split": {**TYPO_REPLY["answers"]["should_split"],
+                                                                         "noul": 0.99}}}
+    (o,) = service.run_once()
+    assert o.status == "mr_opened" and len(gitlab.mrs) == 1
+    saved = json.loads((tmp_path / "state" / "splits" / "group_demo_1.json").read_text())
+    assert saved["split"] is False and "no usable answer" in saved["source"]
+
+
+def test_unusable_approval_answer_follows_when_unavailable(build, gl, tmp_path):
+    mr = open_mr(gl, tmp_path, "feature/greet", {"greet.py": GREET})
+    service, *_, llm = reviewer(build, CLEAN, decisions__approve={"when_unavailable": "hold"}, **ON)
+    llm.decide = lambda req: {"answers": [{"type": "predicate", "name": "safe_to_approve", "probability": 0.99}],
+                              "diagnostics": {"safe_to_approve": {"label_mass": 0.05, "argmax_is_label": False}}}
+    (o,) = service.run_once()
+    assert o.status == "held" and mr["approved_by"] == []
+    assert "couldn't give a usable answer (the model's top token wasn't yes/no" in mr["notes"][-1]["body"]
+
+
+def test_yes_no_questions_say_what_each_answer_means():
+    from gitlab_agent.review.worker import APPROVE_QUESTION
+    from gitlab_agent.stacking import SPLIT_QUESTION
+    for q in (APPROVE_QUESTION, SPLIT_QUESTION):
+        api = q.to_api()
+        assert api["type"] == "predicate"
+        assert "\nAnswer yes if " in api["instructions"] and "\nAnswer no if " in api["instructions"]
+    assert "a typo or wording fix" in SPLIT_QUESTION.instructions
+    assert predicate("x", "Q?").instructions == "Q?"                       # meanings stay optional

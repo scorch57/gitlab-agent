@@ -60,8 +60,11 @@ FINAL_CHECK = (
 
 APPROVE_QUESTION = predicate(
     "safe_to_approve",
-    "Is this merge request correct, complete for what it says it does, and free of bugs, security problems and "
-    "risky changes, so that it can be approved as it is?")
+    "Can this merge request be approved as it is?",
+    yes=("the change is correct, does everything its title and description say, and has no bugs, security "
+         "problems or risky changes left to fix"),
+    no=("anything in it is wrong, missing, insecure or risky enough that a reviewer should ask for changes or look "
+        "more closely before approving"))
 
 
 def approval_input(mr: MergeRequest, summary: str, diff_text: str) -> str:
@@ -157,8 +160,9 @@ class ReviewWorker:
                                   purpose="review.approve", ref=mr.ref)
         a = result.get("safe_to_approve") if result else None
         if a is None or a.probability is None:
+            why = result.why("safe_to_approve") if result else "nothing could answer it"
             if gate.when_unavailable == "hold":
-                return False, "the approval check couldn't run, so I'm not approving automatically"
+                return False, f"the approval check couldn't give a usable answer ({why}), so I'm not approving automatically"
             return True, ""
         if a.probability < gate.threshold:
             return False, (f"the approval check rates it {a.probability:.0%} safe to approve as is (needs "
