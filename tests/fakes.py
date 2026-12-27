@@ -518,6 +518,8 @@ class FakeLLM(_Server):
         # to serve it; left None, the endpoint answers 404 like a gateway without a decision model.
         self.decide: Any = None
         self.decision_requests: list[dict[str, Any]] = []
+        # callable(request_json) -> prompt_tokens to report; default a fixed 100
+        self.prompt_tokens: Any = None
         super().__init__(_LLMHandler)
 
     def next_response(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -541,7 +543,8 @@ class FakeLLM(_Server):
             "id": "chatcmpl-test", "object": "chat.completion", "created": 0,
             "model": self.served_model or req.get("model"),
             "choices": [{"index": 0, "finish_reason": finish, "message": message}],
-            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+            "usage": {"prompt_tokens": self.prompt_tokens(req) if self.prompt_tokens else 100,
+                      "completion_tokens": 20, "total_tokens": 120},
         }
 
     def tool_results(self) -> list[str]:

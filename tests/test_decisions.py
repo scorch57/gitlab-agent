@@ -233,7 +233,7 @@ def test_check_reports_the_decision_model(build, gl, capsys):
 
     _, _, _, cfg, llm = reviewer(build, ["ok"], **ON)
     llm.decide = lambda req: {"answers": [{"type": "predicate", "name": "check", "probability": 0.97}]}
-    assert cmd_check(cfg, argparse.Namespace(skip_llm=False)) == 0
+    assert cmd_check(cfg, argparse.Namespace(skip_llm=False, skip_tool_check=True)) == 0
     assert "Decisions (decider): decisions:decider: 97% yes" in capsys.readouterr().out
 
 

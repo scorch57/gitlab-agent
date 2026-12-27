@@ -89,6 +89,20 @@ def cmd_check(cfg: Config, args: argparse.Namespace) -> int:
         except Exception as exc:
             ok = False
             print(f"Model gateway FAILED: {type(exc).__name__}: {exc}")
+        if not getattr(args, "skip_tool_check", False):
+            from .toolcheck import check_model, default_context_tokens
+
+            ctx_tokens = getattr(args, "context_tokens", None)
+            ctx_tokens = default_context_tokens(cfg) if ctx_tokens is None else ctx_tokens
+            models = [cfg.llm.model]
+            if cfg.agent.role == "developer" and cfg.planning.model and cfg.planning.model not in models:
+                models.append(cfg.planning.model)
+            llm = LLMClient(cfg.llm)
+            for model in models:
+                fine, lines = check_model(llm, model, parse_text=cfg.runner.parse_text_tool_calls,
+                                          context_tokens=ctx_tokens)
+                print("\n".join(lines))
+                ok = ok and fine
         if cfg.decisions.enabled:
             from .decisions import Decider
 
@@ -282,6 +296,10 @@ def main(argv: list[str] | None = None) -> int:
                         "(failed pipeline, review threads and comments)")
     p = sub.add_parser("check", help="Validate config and connectivity to GitLab and the model gateway")
     p.add_argument("--skip-llm", action="store_true")
+    p.add_argument("--skip-tool-check", action="store_true",
+                   help="don't test that the model calls tools and gets a long prompt whole")
+    p.add_argument("--context-tokens", type=int, default=None, metavar="N",
+                   help="size of the long-prompt test (default 8000, capped by runner.max_context_tokens; 0 = skip it)")
     p = sub.add_parser("show-tasking", help="Show which tasking layers, tools and prompt apply to an issue")
     p.add_argument("--project", required=True, help="Full project path, e.g. group/project")
     p.add_argument("--iid", type=int, default=1)

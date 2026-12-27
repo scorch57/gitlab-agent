@@ -51,6 +51,17 @@ docker compose exec agent gitlab-agent check      # verifies GitLab auth + gatew
 docker compose logs -f agent
 ```
 
+`check` also tests what a run depends on, for the chat model and (developer) the planning model:
+
+| Line | What it tests | When it fails |
+|---|---|---|
+| `Tool calling (<model>)` | asked to call one tool with a code word, the model does so through the tool-calling interface | the model answered in text: the gateway or server isn't passing tool calls through (vLLM needs `--enable-auto-tool-choice` and a `--tool-call-parser`; Ollama behind LiteLLM needs the `ollama_chat/` prefix), or the model is too small. `ONLY AS TEXT` means it wrote the call as text: runs still work through `runner.parse_text_tool_calls`, but native tool calling isn't set up |
+| `Long prompt (<model>, ~N tokens)` | the code word at the start of a long message still reaches the model, and the gateway's token count matches what was sent | the server is cutting long requests, e.g. Ollama's default `num_ctx`: raise it to `runner.max_context_tokens`, or lower that setting to the model's real window |
+
+The long prompt is 8,000 tokens by default (at most 80% of `runner.max_context_tokens`). Test the full budget with
+`check --context-tokens 90000`, skip it with `--context-tokens 0`, or skip both with `--skip-tool-check`. Either
+failure makes `check` exit with 1; without it, runs end with "model stopped without calling …".
+
 Assign an issue to the agent's GitLab user. Within one poll interval it gets the
 `agent::in-progress` label, and when the work is done a draft MR appears that says
 `Closes <issue>`.
