@@ -643,7 +643,7 @@ model can call or talk its way around. Off by default (`decisions.enabled: false
 
 | Check | Role | Question | Below the threshold |
 |---|---|---|---|
-| `decisions.approve` | reviewer | Is this MR safe to approve as is? (asked only when the review found nothing) | No approval: the summary says "approval left to a human" with the score, `review.request_reviewers_on_approve` / `mention_on_approve` are used, status `held` |
+| `decisions.approve` | reviewer | Is this MR safe to approve as is? (asked only when the review found nothing) | No approval: the summary says it needs a human to approve, why, and what to do (nothing from the author); label `agent-review::needs-human` (`review.labels.held`); `review.request_reviewers_on_approve` / `mention_on_approve` are used; status `held` |
 | `decisions.resolved` | reviewer | For each thread the review calls fixed: do the changes since the last review fix it? (fixed / partly / not fixed) | The thread stays open with "🤔 Not confirmed fixed" and the score; it counts as an open item, so no approval |
 | `decisions.split` | developer | Should this issue be several smaller merge requests? | One merge request, as before |
 
@@ -767,7 +767,8 @@ empty storage won't re-review anything, and nobody can suppress a review by past
    agent hands off to humans; see below.
 6. **Any concern → no approval.** It withdraws an approval it gave an earlier commit
    (`review.unapprove_on_concerns`).
-7. Posts a summary note and sets `agent-review::approved` or `agent-review::concerns`.
+7. Posts a summary note and sets `agent-review::approved` or `agent-review::concerns` (or
+   `agent-review::needs-human` when the approval check holds a clean review).
 
 **Complete reviews** (`review.thoroughness: complete`, the default). Anything the reviewer would raise on
 a later commit should be raised in the first review, so fixes come in one round instead of trickling in:

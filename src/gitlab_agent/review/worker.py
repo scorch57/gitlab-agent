@@ -151,11 +151,11 @@ class ReviewWorker:
                                 "a human to confirm.")
         return doubts
 
-    def _approval_check(self, mr: MergeRequest, review: dict[str, Any], diff_text: str) -> tuple[bool, str]:
-        """Second check before approving a clean review: (approve?, note for the summary)."""
+    def _approval_check(self, mr: MergeRequest, review: dict[str, Any], diff_text: str) -> tuple[bool, str, str]:
+        """Second check before approving a clean review: (approve?, technical note, plain reason when held)."""
         gate = self.cfg.decisions.approve
         if not gate.enabled or not self.cfg.decisions.enabled:
-            return True, ""
+            return True, "", ""
         result = self.decider.ask(approval_input(mr, review.get("summary") or "", diff_text),
                                   [customized(APPROVE_QUESTION, gate)],
                                   purpose="review.approve", ref=mr.ref)
@@ -163,12 +163,15 @@ class ReviewWorker:
         if a is None or a.probability is None:
             why = result.why("safe_to_approve") if result else "nothing could answer it"
             if gate.when_unavailable == "hold":
-                return False, f"the approval check couldn't give a usable answer ({why}), so I'm not approving automatically"
-            return True, ""
+                return (False, f"the approval check couldn't give a usable answer ({why}), so I'm not approving "
+                        "automatically", "it couldn't give a usable answer this time")
+            return True, "", ""
         if a.probability < gate.threshold:
             return False, (f"the approval check rates it {a.probability:.0%} safe to approve as is (needs "
-                           f"{gate.threshold:.0%}; {result.note()})")
-        return True, f"approval check: {a.probability:.0%} ({result.note()})"
+                           f"{gate.threshold:.0%}; {result.note()})"), (
+                f"it rated the change {a.probability:.0%} likely to be safe to approve as it is, and automatic "
+                f"approval needs {gate.threshold:.0%}")
+        return True, f"approval check: {a.probability:.0%} ({result.note()})", ""
 
     # ------------------------------------------------------------------ helpers
     def _redact(self, text: str) -> str:
@@ -193,7 +196,7 @@ class ReviewWorker:
 
     def _set_labels(self, mr: MergeRequest, verdict_label: str) -> None:
         L = self.cfg.review.labels
-        all_labels = [l for l in (L.approved, L.concerns) if l]
+        all_labels = [l for l in (L.approved, L.concerns, L.held) if l]
         add = [verdict_label] if verdict_label else []
         remove = [l for l in all_labels if l not in add]
         try:
@@ -530,10 +533,10 @@ class ReviewWorker:
         has_concerns = bool(comments or overflow or concerns or open_threads or unchecked_threads or not_reviewed
                             or interrupted)
         approve = not has_concerns and rv.approve_when_clean
-        check_note = ""
+        check_note = held_reason = ""
         held = False
         if approve:
-            approve, check_note = self._approval_check(mr, review, diff_text)
+            approve, check_note, held_reason = self._approval_check(mr, review, diff_text)
             held = not approve
 
         placed, unplaced = [], []
@@ -616,7 +619,7 @@ class ReviewWorker:
         elif approval == "approved":
             title, verdict, status = "✅ no concerns, approved", "approved", APPROVED
         elif approval == "held":
-            title, verdict, status = "✅ no concerns, approval left to a human", "clean", HELD
+            title, verdict, status = "✅ no concerns, needs a human to approve", "clean", HELD
         elif approval.startswith("failed"):
             title, verdict, status = "✅ no concerns (approval failed)", "clean", APPROVAL_FAILED
         else:
@@ -653,7 +656,14 @@ class ReviewWorker:
         if approval.startswith("failed"):
             parts += ["", f"I found no concerns but couldn't approve: `{approval[8:]}`"]
         if held:
-            parts += ["", f"The review found nothing to raise, but I'm not approving: {check_note}. Please take a look."]
+            parts += ["", "**Why it isn't approved:** the review found nothing for the author to change. Before "
+                      "approving by itself, the reviewer asks a second model whether the change is safe to approve "
+                      f"as it is, and {held_reason}. That check gives a number, not reasons, so no problems are "
+                      "behind it beyond what's listed here.",
+                      "", "**What to do:** someone who can approve looks over the change and approves it, or comments "
+                      "on anything they find. Nothing is needed from the author. A new commit gets a fresh "
+                      "automated review.",
+                      "", f"<sub>{check_note}</sub>"]
         elif approval == "approved" and check_note:
             parts += ["", f"<sub>{check_note}</sub>"]
         if approval in ("approved", "held") and rv.mention_on_approve:
@@ -663,7 +673,8 @@ class ReviewWorker:
         parts += ["", "---", self._footer(mr, iterations, usage, model_text), marker(mr.sha, verdict)]
 
         L = rv.labels
-        self._set_labels(mr, L.concerns if has_concerns else (L.approved if approval == "approved" else ""))
+        self._set_labels(mr, L.concerns if has_concerns else L.approved if approval == "approved"
+                         else L.held if approval == "held" else "")
         # The marker note is written last: once it exists, the review of this commit is complete.
         self.forge.comment_mr(mr, self._redact("\n".join(parts)))
         self.state.set_reviewed(mr.ref, mr.sha)

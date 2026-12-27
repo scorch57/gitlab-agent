@@ -6,7 +6,7 @@ import json
 
 from gitlab_agent.decisions import Decider, choice, parse_answers, predicate
 
-from .test_review import CLEAN, GREET, REVIEWER, gl, open_mr, reviewer  # noqa: F401  (gl is a fixture)
+from .test_review import CLEAN, GREET, REVIEWER, gl, open_mr, push_branch, reviewer  # noqa: F401  (gl is a fixture)
 from .test_review_complete import FIXED, first_review_then_push, submit
 
 ON = {"decisions__enabled": True, "decisions__model": "decider"}
@@ -68,9 +68,11 @@ def test_unsure_check_holds_the_approval_for_a_human(build, gl, tmp_path):
     assert o.status == "held", o.detail
     assert mr["approved_by"] == []
     note = mr["notes"][-1]["body"]
-    assert "approval left to a human" in note and "rates it 41% safe to approve as is (needs 80%" in note
+    assert "needs a human to approve" in note and "rates it 41% safe to approve as is (needs 80%" in note
+    assert "it rated the change 41% likely to be safe to approve as it is, and automatic approval needs 80%" in note
+    assert "**What to do:** someone who can approve" in note and "Nothing is needed from the author" in note
     assert "@alice" in note and 7 in mr["reviewer_ids"]
-    assert "agent-review::approved" not in mr["labels"]
+    assert "agent-review::needs-human" in mr["labels"] and "agent-review::approved" not in mr["labels"]
     assert service.run_once() == []                       # recorded as reviewed: not asked again for this commit
 
 
@@ -386,3 +388,29 @@ def test_criteria_accept_bare_yaml_true_false_keys(tmp_path):
     assert set(raw["criteria"]) == {True, False}          # what YAML hands over
     gate = SplitGate(**raw)
     assert gate.criteria == {"true": "several parts", "false": "one change"}
+
+
+def test_a_later_approval_replaces_the_needs_human_label(build, gl, tmp_path):
+    mr = open_mr(gl, tmp_path, "feature/greet", {"greet.py": GREET})
+    service, *_, llm = reviewer(build, CLEAN + CLEAN, **ON)
+    llm.decide = answers(safe_to_approve=0.41)
+    (o,) = service.run_once()
+    assert o.status == "held" and "agent-review::needs-human" in mr["labels"]
+    push_branch(gl, "feature/greet", {"greet.py": GREET + "# tidy\n"}, tmp_path)   # a new commit
+    gl.refresh_mr(mr)
+    gl.set_pipeline(mr, "success")
+    llm.decide = answers(safe_to_approve=0.95)
+    (o2,) = service.run_once()
+    assert o2.status == "approved", o2.detail
+    assert "agent-review::approved" in mr["labels"] and "agent-review::needs-human" not in mr["labels"]
+
+
+def test_an_unusable_answer_with_hold_explains_itself(build, gl, tmp_path):
+    mr = open_mr(gl, tmp_path, "feature/greet", {"greet.py": GREET})
+    service, *_, llm = reviewer(build, CLEAN, decisions__approve={"when_unavailable": "hold"},
+                                decisions__fallback="none", **ON)
+    llm.decide = lambda req: (500, {"error": "down"})
+    (o,) = service.run_once()
+    assert o.status == "held", o.detail
+    note = mr["notes"][-1]["body"]
+    assert "and it couldn't give a usable answer this time." in note and "agent-review::needs-human" in mr["labels"]

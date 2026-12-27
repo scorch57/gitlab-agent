@@ -373,6 +373,7 @@ class ReviewLabels(BaseModel):
     # Applied to the merge request after a review. Set to "" to disable.
     approved: str = "agent-review::approved"
     concerns: str = "agent-review::concerns"
+    held: str = "agent-review::needs-human"     # no concerns, but the approval check left approval to a human
 
 
 class ReviewSection(BaseModel):

@@ -60,6 +60,7 @@ review:
   labels:
     approved: agent-review::approved
     concerns: agent-review::concerns
+    held: agent-review::needs-human   # no concerns, but the approval check (decisions.approve) held it
 
 llm:
   base_url: ${LLM_BASE_URL:-http://litellm:4000/v1}
