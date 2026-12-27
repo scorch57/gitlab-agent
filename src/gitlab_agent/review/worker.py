@@ -151,27 +151,37 @@ class ReviewWorker:
                                 "a human to confirm.")
         return doubts
 
-    def _approval_check(self, mr: MergeRequest, review: dict[str, Any], diff_text: str) -> tuple[bool, str, str]:
-        """Second check before approving a clean review: (approve?, technical note, plain reason when held)."""
+    def _approval_check(self, mr: MergeRequest, review: dict[str, Any], diff_text: str) -> tuple[bool, str, str, str]:
+        """Second check before approving a clean review.
+
+        Returns (approve?, technical note, plain reason when held, plain note when advisory and doubtful)."""
         gate = self.cfg.decisions.approve
         if not gate.enabled or not self.cfg.decisions.enabled:
-            return True, "", ""
+            return True, "", "", ""
+        advisory = gate.mode == "advisory"
         result = self.decider.ask(approval_input(mr, review.get("summary") or "", diff_text),
                                   [customized(APPROVE_QUESTION, gate)],
                                   purpose="review.approve", ref=mr.ref)
         a = result.get("safe_to_approve") if result else None
         if a is None or a.probability is None:
             why = result.why("safe_to_approve") if result else "nothing could answer it"
+            note = f"the approval check couldn't give a usable answer ({why})"
+            if advisory:
+                return True, note, "", "it couldn't give a usable answer this time"
             if gate.when_unavailable == "hold":
-                return (False, f"the approval check couldn't give a usable answer ({why}), so I'm not approving "
-                        "automatically", "it couldn't give a usable answer this time")
-            return True, "", ""
+                return False, note + ", so I'm not approving automatically", "it couldn't give a usable answer this time", ""
+            return True, "", "", ""
         if a.probability < gate.threshold:
-            return False, (f"the approval check rates it {a.probability:.0%} safe to approve as is (needs "
-                           f"{gate.threshold:.0%}; {result.note()})"), (
+            note = (f"the approval check rates it {a.probability:.0%} safe to approve as is (needs "
+                    f"{gate.threshold:.0%}; {result.note()})")
+            if advisory:
+                return True, note + ", advisory only", "", (
+                    f"it rated the change {a.probability:.0%} likely to be safe to approve as it is, below the "
+                    f"{gate.threshold:.0%} it would need if it were enforced")
+            return False, note, (
                 f"it rated the change {a.probability:.0%} likely to be safe to approve as it is, and automatic "
-                f"approval needs {gate.threshold:.0%}")
-        return True, f"approval check: {a.probability:.0%} ({result.note()})", ""
+                f"approval needs {gate.threshold:.0%}"), ""
+        return True, f"approval check: {a.probability:.0%} ({result.note()})", "", ""
 
     # ------------------------------------------------------------------ helpers
     def _redact(self, text: str) -> str:
@@ -533,10 +543,10 @@ class ReviewWorker:
         has_concerns = bool(comments or overflow or concerns or open_threads or unchecked_threads or not_reviewed
                             or interrupted)
         approve = not has_concerns and rv.approve_when_clean
-        check_note = held_reason = ""
+        check_note = held_reason = advisory_note = ""
         held = False
         if approve:
-            approve, check_note, held_reason = self._approval_check(mr, review, diff_text)
+            approve, check_note, held_reason, advisory_note = self._approval_check(mr, review, diff_text)
             held = not approve
 
         placed, unplaced = [], []
@@ -548,7 +558,8 @@ class ReviewWorker:
         record = {"summary": review["summary"], "concerns": concerns,
                   "comments": [c.__dict__ for c in comments + overflow], "approve": approve,
                   "previous": {k: list(v) for k, v in statuses.items()}, "not_reviewed": not_reviewed,
-                  "approval_check": check_note, "held": held, "not_confirmed_fixed": sorted(doubts)}
+                  "approval_check": check_note, "held": held, "advisory_doubt": bool(advisory_note),
+                  "not_confirmed_fixed": sorted(doubts)}
         if dry_run:
             return ReviewOutcome(DRY_RUN, mr.ref, mr.sha, review=record,
                                  detail=f"approve={approve} inline={len(placed)} other={len(unplaced)} "
@@ -663,6 +674,11 @@ class ReviewWorker:
                       "", "**What to do:** someone who can approve looks over the change and approves it, or comments "
                       "on anything they find. Nothing is needed from the author. A new commit gets a fresh "
                       "automated review.",
+                      "", f"<sub>{check_note}</sub>"]
+        elif approval == "approved" and advisory_note:
+            parts += ["", "**Second opinion (advisory):** besides the review, a second model is asked whether the "
+                      f"change is safe to approve as it is, and {advisory_note}. It gives a number, not reasons, and "
+                      "doesn't block approval here; a human may want a closer look.",
                       "", f"<sub>{check_note}</sub>"]
         elif approval == "approved" and check_note:
             parts += ["", f"<sub>{check_note}</sub>"]

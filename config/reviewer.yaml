@@ -83,8 +83,9 @@ decisions:                  # optional typed checks with probabilities (via the 
   fallback: chat            # chat | none: what answers when there's no decision model or it fails
   approve:                  # second check before approving a clean review
     enabled: true
-    threshold: 0.8          # P(safe to approve) needed; below it, approval is left to a human
-    when_unavailable: approve   # approve | hold, when nothing could answer
+    mode: advisory          # advisory: approve as before, show the score | gate: below the threshold, leave it to a human
+    threshold: 0.8          # P(safe to approve) needed (gate), or below which the summary flags it (advisory)
+    when_unavailable: approve   # gate mode: approve | hold, when nothing could answer
   resolved:                 # second check before resolving a thread the review calls fixed
     enabled: true
     threshold: 0.8

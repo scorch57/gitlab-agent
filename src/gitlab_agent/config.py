@@ -490,7 +490,10 @@ class YesNoGate(DecisionGate):
 
 
 class ApproveGate(YesNoGate):
-    # When the check can't run (no decision model and no fallback, or both failed): approve as before, or hold.
+    # advisory: approve a clean review as before and show the score in the summary.
+    # gate: below the threshold, leave approval to a human (status held, label review.labels.held).
+    mode: Literal["advisory", "gate"] = "advisory"
+    # gate mode, when the check can't run (no decision model and no fallback, or both failed): approve, or hold.
     when_unavailable: Literal["approve", "hold"] = "approve"
 
 

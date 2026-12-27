@@ -643,7 +643,7 @@ model can call or talk its way around. Off by default (`decisions.enabled: false
 
 | Check | Role | Question | Below the threshold |
 |---|---|---|---|
-| `decisions.approve` | reviewer | Is this MR safe to approve as is? (asked only when the review found nothing) | No approval: the summary says it needs a human to approve, why, and what to do (nothing from the author); label `agent-review::needs-human` (`review.labels.held`); `review.request_reviewers_on_approve` / `mention_on_approve` are used; status `held` |
+| `decisions.approve` | reviewer | Is this MR safe to approve as is? (asked only when the review found nothing) | `mode: advisory` (default): approved as before; the summary adds a "Second opinion (advisory)" paragraph with the score. `mode: gate`: no approval; the summary says it needs a human to approve, why, and what to do (nothing from the author); label `agent-review::needs-human` (`review.labels.held`); `review.request_reviewers_on_approve` / `mention_on_approve` are used; status `held` |
 | `decisions.resolved` | reviewer | For each thread the review calls fixed: do the changes since the last review fix it? (fixed / partly / not fixed) | The thread stays open with "🤔 Not confirmed fixed" and the score; it counts as an open item, so no approval |
 | `decisions.split` | developer | Should this issue be several smaller merge requests? | One merge request, as before |
 
@@ -655,7 +655,12 @@ the commented `decider` entry in `config/litellm.yaml`. Without a decision model
 `decisions.fallback: chat` asks the chat model (`decisions.chat_model`, default `llm.model`) for the same typed
 answers and its own confidence. That keeps the checks working while the decision model is being set up, but
 the numbers are less calibrated, and comments say so. `fallback: none` skips the check instead. For the
-approval check, `decisions.approve.when_unavailable` chooses what happens then: `approve` (as before) or `hold`.
+approval check in `gate` mode, `decisions.approve.when_unavailable` chooses what happens then: `approve` (as
+before) or `hold`; in `advisory` mode the review is approved and the summary says the check had no answer.
+
+**Advisory first.** The approval check only blocks approvals with `decisions.approve.mode: gate`. Leave it on
+`advisory` until `decisions-eval` and a few weeks of summaries show the score separates good merge requests from
+ones that needed changes; then switch to `gate` with a threshold the evidence supports.
 
 **Splitting an issue into smaller parts.** For issues of at least `split.min_issue_chars`, the developer asks
 whether to split before starting. If P(split) ≥ `split.threshold`, the planning model (`planning.model`, else

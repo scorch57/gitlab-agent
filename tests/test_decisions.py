@@ -10,6 +10,7 @@ from .test_review import CLEAN, GREET, REVIEWER, gl, open_mr, push_branch, revie
 from .test_review_complete import FIXED, first_review_then_push, submit
 
 ON = {"decisions__enabled": True, "decisions__model": "decider"}
+GATE = {"mode": "gate"}
 
 
 def questions_of(req) -> list[dict]:
@@ -62,7 +63,7 @@ def test_confident_check_approves_and_says_so(build, gl, tmp_path):
 def test_unsure_check_holds_the_approval_for_a_human(build, gl, tmp_path):
     mr = open_mr(gl, tmp_path, "feature/greet", {"greet.py": GREET})
     service, *_, llm = reviewer(build, CLEAN, review__request_reviewers_on_approve=["alice"],
-                                review__mention_on_approve=["@alice"], **ON)
+                                review__mention_on_approve=["@alice"], decisions__approve=GATE, **ON)
     llm.decide = answers(safe_to_approve=0.41)
     (o,) = service.run_once()
     assert o.status == "held", o.detail
@@ -78,7 +79,7 @@ def test_unsure_check_holds_the_approval_for_a_human(build, gl, tmp_path):
 
 def test_threshold_is_configurable(build, gl, tmp_path):
     mr = open_mr(gl, tmp_path, "feature/greet", {"greet.py": GREET})
-    service, *_, llm = reviewer(build, CLEAN, decisions__approve={"threshold": 0.4}, **ON)
+    service, *_, llm = reviewer(build, CLEAN, decisions__approve={**GATE, "threshold": 0.4}, **ON)
     llm.decide = answers(safe_to_approve=0.41)
     (o,) = service.run_once()
     assert o.status == "approved" and mr["approved_by"] == [REVIEWER["id"]]
@@ -104,7 +105,7 @@ def test_when_nothing_can_answer_the_setting_decides(build, gl, tmp_path):
 
     mr2 = open_mr(gl, tmp_path, "feature/other", {"other.py": GREET}, title="Other")
     service, *_ = reviewer(build, CLEAN, decisions__fallback="none",
-                           decisions__approve={"when_unavailable": "hold"}, **ON)
+                           decisions__approve={**GATE, "when_unavailable": "hold"}, **ON)
     (o2,) = service.run_once()
     assert o2.status == "held" and mr2["approved_by"] == []
     assert "couldn't give a usable answer (nothing could answer it)" in mr2["notes"][-1]["body"]
@@ -121,7 +122,7 @@ def test_off_by_default(build, gl, tmp_path):
 
 def test_dry_run_reports_the_check_without_posting(build, gl, tmp_path):
     mr = open_mr(gl, tmp_path, "feature/greet", {"greet.py": GREET})
-    service, worker, forge, cfg, llm = reviewer(build, CLEAN, **ON)
+    service, worker, forge, cfg, llm = reviewer(build, CLEAN, decisions__approve=GATE, **ON)
     llm.decide = answers(safe_to_approve=0.2)
     o = worker.process(forge.get_merge_request(1, mr["iid"]), dry_run=True)
     assert o.status == "dry_run" and o.review["held"] is True and "20%" in o.review["approval_check"]
@@ -336,7 +337,7 @@ def test_unusable_split_answer_means_one_merge_request(build, gitlab, tmp_path):
 
 def test_unusable_approval_answer_follows_when_unavailable(build, gl, tmp_path):
     mr = open_mr(gl, tmp_path, "feature/greet", {"greet.py": GREET})
-    service, *_, llm = reviewer(build, CLEAN, decisions__approve={"when_unavailable": "hold"}, **ON)
+    service, *_, llm = reviewer(build, CLEAN, decisions__approve={**GATE, "when_unavailable": "hold"}, **ON)
     llm.decide = lambda req: {"answers": [{"type": "predicate", "name": "safe_to_approve", "probability": 0.99}],
                               "diagnostics": {"safe_to_approve": {"label_mass": 0.05, "argmax_is_label": False}}}
     (o,) = service.run_once()
@@ -392,7 +393,7 @@ def test_criteria_accept_bare_yaml_true_false_keys(tmp_path):
 
 def test_a_later_approval_replaces_the_needs_human_label(build, gl, tmp_path):
     mr = open_mr(gl, tmp_path, "feature/greet", {"greet.py": GREET})
-    service, *_, llm = reviewer(build, CLEAN + CLEAN, **ON)
+    service, *_, llm = reviewer(build, CLEAN + CLEAN, decisions__approve=GATE, **ON)
     llm.decide = answers(safe_to_approve=0.41)
     (o,) = service.run_once()
     assert o.status == "held" and "agent-review::needs-human" in mr["labels"]
@@ -407,10 +408,49 @@ def test_a_later_approval_replaces_the_needs_human_label(build, gl, tmp_path):
 
 def test_an_unusable_answer_with_hold_explains_itself(build, gl, tmp_path):
     mr = open_mr(gl, tmp_path, "feature/greet", {"greet.py": GREET})
-    service, *_, llm = reviewer(build, CLEAN, decisions__approve={"when_unavailable": "hold"},
+    service, *_, llm = reviewer(build, CLEAN, decisions__approve={**GATE, "when_unavailable": "hold"},
                                 decisions__fallback="none", **ON)
     llm.decide = lambda req: (500, {"error": "down"})
     (o,) = service.run_once()
     assert o.status == "held", o.detail
     note = mr["notes"][-1]["body"]
     assert "and it couldn't give a usable answer this time." in note and "agent-review::needs-human" in mr["labels"]
+
+
+def test_advisory_by_default_a_low_score_still_approves_and_says_so(build, gl, tmp_path):
+    mr = open_mr(gl, tmp_path, "feature/greet", {"greet.py": GREET})
+    service, *_, llm = reviewer(build, CLEAN, **ON)
+    llm.decide = answers(safe_to_approve=0.41)
+    (o,) = service.run_once()
+    assert o.status == "approved", o.detail
+    assert mr["approved_by"] == [REVIEWER["id"]] and "agent-review::approved" in mr["labels"]
+    assert "agent-review::needs-human" not in mr["labels"]
+    note = mr["notes"][-1]["body"]
+    assert "no concerns, approved" in note and "**Second opinion (advisory):**" in note
+    assert "rated the change 41% likely to be safe to approve as it is, below the 80% it would need" in note
+    assert "doesn't block approval here" in note and "advisory only" in note
+    assert o.review["held"] is False and o.review["advisory_doubt"] is True
+
+
+def test_advisory_with_a_high_score_adds_only_the_small_print(build, gl, tmp_path):
+    mr = open_mr(gl, tmp_path, "feature/greet", {"greet.py": GREET})
+    service, *_, llm = reviewer(build, CLEAN, **ON)
+    llm.decide = answers(safe_to_approve=0.93)
+    (o,) = service.run_once()
+    note = mr["notes"][-1]["body"]
+    assert o.status == "approved" and "Second opinion" not in note and "approval check: 93%" in note
+
+
+def test_advisory_ignores_hold_when_nothing_can_answer(build, gl, tmp_path):
+    mr = open_mr(gl, tmp_path, "feature/greet", {"greet.py": GREET})
+    service, *_ = reviewer(build, CLEAN, decisions__fallback="none",
+                           decisions__approve={"when_unavailable": "hold"}, **ON)
+    (o,) = service.run_once()
+    assert o.status == "approved" and mr["approved_by"] == [REVIEWER["id"]]
+    note = mr["notes"][-1]["body"]
+    assert "and it couldn't give a usable answer this time." in note and "Second opinion (advisory)" in note
+
+
+def test_advisory_mode_is_the_default():
+    from gitlab_agent.config import ApproveGate
+    assert ApproveGate().mode == "advisory"
