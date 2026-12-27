@@ -64,6 +64,17 @@ grouping:                          # the manager can give closely related issues
 learning:
   enabled: false                   # the manager has no feedback loop yet
 
+decisions:                         # optional checks via the decision model (README "Decision checks")
+  enabled: false
+  model: null                      # decision model alias on the gateway; null = the chat model answers instead
+  endpoint: systemone
+  fallback: chat
+  new_issues:                      # does a new issue move the goal forward, without duplicating one?
+    enabled: true
+    mode: advisory                 # advisory: note a low score on the issue | gate: refuse one draft, then flag it
+    threshold: 0.75
+  flag_label: needs-human-check
+
 llm:
   base_url: ${LLM_BASE_URL:-http://litellm:4000/v1}
   api_key: ${LLM_API_KEY:-sk-no-key}

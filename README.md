@@ -646,6 +646,33 @@ model can call or talk its way around. Off by default (`decisions.enabled: false
 | `decisions.approve` | reviewer | Is this MR safe to approve as is? (asked only when the review found nothing) | `mode: advisory` (default): approved as before; the summary adds a "Second opinion (advisory)" paragraph with the score. `mode: gate`: no approval; the summary says it needs a human to approve, why, and what to do (nothing from the author); label `agent-review::needs-human` (`review.labels.held`); `review.request_reviewers_on_approve` / `mention_on_approve` are used; status `held` |
 | `decisions.resolved` | reviewer | For each thread the review calls fixed: do the changes since the last review fix it? (fixed / partly / not fixed) | The thread stays open with "🤔 Not confirmed fixed" and the score; it counts as an open item, so no approval |
 | `decisions.split` | developer | Should this issue be several smaller merge requests? | One merge request, as before |
+| `decisions.review_check` | reviewer | Does this review actually cover the changes? | See "Checking each step" below |
+| `decisions.plan` | developer | Will the planning model's plan fully resolve the issue? | See below |
+| `decisions.result` | developer | Do the committed changes do what the issue asks? | See below |
+| `decisions.new_issues` | manager | Does a new issue move the goal forward, without duplicating one? | See below |
+
+**The approval check is independent.** `decisions.approve` is shown the merge request's title, description and
+diff, never the review: otherwise it mostly echoes how confidently the review was worded. Whether the review
+itself did its job is a separate question, `decisions.review_check`.
+
+**Checking each step.** Each role's own work gets a check that judges it from the task and the work itself, not
+from what the role says about its work:
+
+| Check | Asked | Judged from | `mode: gate`, below the threshold |
+|---|---|---|---|
+| `review_check` | at the final `submit_review` | the review's summary, comments and the files it opened, against the diff | the reviewer is sent back once to cover what it missed; still low: the review is posted, a clean one isn't approved (`agent-review::needs-human`) |
+| `plan` | after planning (not for the parts of a split issue) | the issue and the plan | the planning model plans once more with the doubt as feedback |
+| `result` | after the changes are committed, before the MR is opened or extended (a split issue: once, on all its parts; stacked parts: not checked) | the issue and the diff, not the developer's summary | one more session on the branch with the doubt as feedback; its commit is kept only if it finishes |
+| `new_issues` | before each issue is created | the goal, the existing issues and the proposed issue | the draft is refused once with the doubt as feedback; the next draft is created either way |
+
+With `mode: advisory` (the default) nothing is redone or held: a low score adds a "(advisory)" note where people
+read it (the review summary, the MR description and issue comment, the new issue), and a good one a line of
+small print. With `mode: gate`, a step that still scores low after its second try carries on, but is flagged:
+the note says so and the merge request or issue gets `decisions.flag_label` (`needs-human-check`). The
+reviewer never removes that label, since the developer may have set it. A check without a usable answer never
+blocks or flags anything. Each check has its own `enabled`, `threshold` (default 0.75), `instructions` and
+`criteria` (see "Tuning the wording"), and every answer is in `decisions.jsonl`. Start with `advisory`, compare
+the scores with what reviewers found, and switch a check to `gate` once its scores have proved useful.
 
 **Where the answers come from.** With `decisions.model` set, questions go to the gateway's
 `POST /v1/systemone` (System One format, `decisions.endpoint: systemone`, the default) or `POST /v1/decisions`

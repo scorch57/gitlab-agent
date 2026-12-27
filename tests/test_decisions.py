@@ -9,7 +9,9 @@ from gitlab_agent.decisions import Decider, choice, parse_answers, predicate
 from .test_review import CLEAN, GREET, REVIEWER, gl, open_mr, push_branch, reviewer  # noqa: F401  (gl is a fixture)
 from .test_review_complete import FIXED, first_review_then_push, submit
 
-ON = {"decisions__enabled": True, "decisions__model": "decider"}
+# The checks of each role's own work are tested on their own (test_checks.py); here they stay out of the way.
+OFF_CHECKS = {f"decisions__{k}": {"enabled": False} for k in ("review_check", "plan", "result", "new_issues")}
+ON = {"decisions__enabled": True, "decisions__model": "decider", **OFF_CHECKS}
 GATE = {"mode": "gate"}
 
 
@@ -54,7 +56,8 @@ def test_confident_check_approves_and_says_so(build, gl, tmp_path):
     q = req["questions"]["safe_to_approve"]
     assert q["type"] == "noul" and q["instructions"] == "Can this merge request be approved as it is?"
     assert q["criteria"]["true"].startswith("the change is correct") and q["criteria"]["false"].startswith("anything")
-    assert "+def greet(name):" in req["state"] and "Small, correct helper." in req["state"]
+    assert "+def greet(name):" in req["state"]
+    assert "Small, correct helper." not in req["state"]           # independent: it never sees the review
     assert "approval check: 93% (decisions:decider)" in mr["notes"][-1]["body"]
     log = [json.loads(l) for l in (tmp_path / "state" / "decisions.jsonl").read_text().splitlines()]
     assert log[0]["purpose"] == "review.approve" and log[0]["ref"] == "group/demo!1"

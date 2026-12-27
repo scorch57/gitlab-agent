@@ -45,6 +45,8 @@ def cmd_process(cfg: Config, args: argparse.Namespace) -> int:
            "workspace": str(outcome.workspace) if outcome.workspace else None, "detail": outcome.detail[-2000:]}
     if getattr(outcome, "review", None):
         out["review"] = outcome.review
+    if getattr(outcome, "checks", None):
+        out["checks"] = outcome.checks
     print(json.dumps(out, indent=2))
     return 0 if outcome.status not in ("failed",) else 1
 
@@ -145,7 +147,7 @@ def cmd_decisions_eval(cfg: Config, args: argparse.Namespace) -> int:
                 print(f"  {mr.ref}: no diff ({exc})", file=sys.stderr)
                 continue
             human = [n for n in forge.load_mr_notes(mr) if n.author_username != me]
-            r = decider.ask(approval_input(mr, "", diff), [customized(APPROVE_QUESTION, cfg.decisions.approve)],
+            r = decider.ask(approval_input(mr, diff), [customized(APPROVE_QUESTION, cfg.decisions.approve)],
                             purpose="eval.approve", ref=mr.ref)
             a = r.get("safe_to_approve") if r else None
             p = a.probability if a else None

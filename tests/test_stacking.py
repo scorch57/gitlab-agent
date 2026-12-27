@@ -8,7 +8,8 @@ from pathlib import Path
 from .fakes import git
 from .test_review import push_branch
 
-ON = {"decisions__enabled": True, "decisions__model": "decider"}
+OFF_CHECKS = {f"decisions__{k}": {"enabled": False} for k in ("review_check", "plan", "result", "new_issues")}
+ON = {"decisions__enabled": True, "decisions__model": "decider", **OFF_CHECKS}
 BIG = ("Build the greeting toolkit.\n\n" + "1. A `greet(name)` helper in greet.py returning 'hi <name>', with tests.\n"
        "2. A `farewell(name)` helper in farewell.py returning 'bye <name>', with tests.\n"
        + "Both are needed by the CLI team; keep them small and documented. " * 6)

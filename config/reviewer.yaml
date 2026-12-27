@@ -89,6 +89,11 @@ decisions:                  # optional typed checks with probabilities (via the 
   resolved:                 # second check before resolving a thread the review calls fixed
     enabled: true
     threshold: 0.8
+  review_check:             # does the review cover the changes? (README "Checking each step")
+    enabled: true
+    mode: advisory          # advisory: note a low score in the summary | gate: send it back once, then no approval
+    threshold: 0.75
+  flag_label: needs-human-check   # gate mode: added to a merge request whose review is still in doubt
 
 tasking:
   read_repo_instructions: true

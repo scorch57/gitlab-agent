@@ -19,6 +19,7 @@ from .forge.base import ChangeRequestSpec, Forge, Issue
 from .git_ops import GitError, GitIdentity, GitWorkspace, branch_name_for
 from .progress import ProgressKeeper, wip_branch
 from .decisions import Decider
+from .checks import CHANGES_RESOLVE, PLAN_RESOLVES, CheckResult, run_check
 from .stacking import SplitPlan, SplitStore, decide_split, part_branch, part_context
 from .agent.test_guard import POLICY_NOTE_ADDITIVE, PROTECTED_TESTS_REFUSAL, RESTORED_NOTICE
 from .grouping import LINKED_ISSUE_RX, Home, IssueGrouper
@@ -40,6 +41,20 @@ FAILED = "failed"
 DRY_RUN = "dry_run"
 
 
+PLAN_CLAIM = "to fully resolve the issue"
+PLAN_ADVICE = ("Read the issue again and write a better plan: cover every requirement it states, with concrete steps "
+               "naming the files and functions to change and the tests to add or update.")
+RESULT_CLAIM = "to do what the issue asks"
+RESULT_ADVICE = ("Read the issue again and compare it with what is on this branch now (`git diff` against the target "
+                 "branch). Do anything that is missing or only partly done, and fix anything that doesn't match what "
+                 "the issue asks; keep what is already right. If you're sure it's all done, call `finish` without "
+                 "changes and say why in the summary.")
+
+
+def issue_text(issue: Issue) -> str:
+    return f"# Issue {issue.ref}: {issue.title}\n\n{(issue.description or '(no description)')[:8000]}"
+
+
 @dataclass
 class Outcome:
     status: str
@@ -48,6 +63,7 @@ class Outcome:
     detail: str = ""
     workspace: Path | None = None
     agent: AgentResult | None = field(default=None, repr=False)
+    checks: dict[str, str] = field(default_factory=dict)    # decisions checks of the work: name -> score
 
 
 class IssueWorker:
@@ -621,6 +637,7 @@ class IssueWorker:
         tasking = self._prepare(issue, gw)
 
         test_permission = self._grant(gw, issue)
+        checks: dict[str, CheckResult | None] = {}
 
         def run(context: str | None) -> AgentResult:
             return self.runner.run(
@@ -635,6 +652,7 @@ class IssueWorker:
                 planning=cfg.planning,
                 checklist=(IssueChecklist(self.forge, issue)
                            if cfg.runner.update_issue_checklist and not dry_run else None),
+                plan_check=None if plan else self._plan_checker(issue, checks),
             )
 
         if in_commits:
@@ -661,10 +679,14 @@ class IssueWorker:
         reverted, stop = self._commit(issue, gw, result, dry_run)
         if stop:
             return stop, gw, result
+        if not part:
+            stop = self._result_check(issue, gw, result, run, dry_run, checks)
+            if stop:
+                return stop, gw, result
 
         stat = gw.git("diff", "--stat", f"{gw.base_sha}..HEAD")
         if dry_run:
-            return Outcome(DRY_RUN, issue.ref, detail=stat, agent=result), gw, result
+            return Outcome(DRY_RUN, issue.ref, detail=stat, agent=result, checks=self._check_scores(checks)), gw, result
 
         assert push_target is not None
         # A branch that existed when we started only gets fast-forwarded (never rewrites anyone's commits).
@@ -689,6 +711,7 @@ class IssueWorker:
             description += ("\n> **Note:** changes to these protected paths were discarded by policy: "
                             + ", ".join(f"`{p}`" for p in reverted) + "\n")
         description += self._permitted_note(gw, getattr(gw, "tests_base", None))
+        description += self._check_notes(checks)
         description += f"\n---\n{self._footer(result)}\n"
         me = self.forge.whoami()
         reviewers = [issue.author_id] if sub.request_review_from_issue_author and issue.author_id not in (0, me.id) else []
@@ -700,7 +723,7 @@ class IssueWorker:
             description=self._redact(description),
             source_branch=branch,
             target_branch=mr_target,
-            labels=list(sub.extra_labels),
+            labels=list(sub.extra_labels) + self._flag_labels(checks),
             reviewer_ids=reviewers,
             draft=sub.draft,
             remove_source_branch=sub.remove_source_branch,
@@ -719,8 +742,9 @@ class IssueWorker:
         self._labels(issue, add=[L.review], remove=[L.in_progress], dry_run=False)
         what = (f"the last part ({part} of {n}) as {mr.web_url}; all {n} parts are now up for review, in order"
                 if part else f"{mr.web_url} for review")
-        self._comment(issue, f"✅ I've opened {what}.\n\n{result.summary[:2000]}\n\n{self._footer(result)}", False)
-        return Outcome(MR_OPENED, issue.ref, mr_url=mr.web_url, agent=result), gw, result
+        self._comment(issue, f"✅ I've opened {what}.\n\n{result.summary[:2000]}{self._check_notes(checks, brief=True)}"
+                             f"\n\n{self._footer(result)}", False)
+        return Outcome(MR_OPENED, issue.ref, mr_url=mr.web_url, agent=result, checks=self._check_scores(checks)), gw, result
 
     # ------------------------------------------------------------------ related issue -> existing branch
     def _extend(
@@ -757,6 +781,7 @@ class IssueWorker:
             "existing files before you start."
         )
         test_permission = self._grant(gw, issue)
+        checks: dict[str, CheckResult | None] = {}
 
         def run(extra: str | None) -> AgentResult:
             return self.runner.run(
@@ -769,6 +794,7 @@ class IssueWorker:
                 test_permission=test_permission,
                 finish_check=self._tests_check(gw, tests_base, mr.target_branch, issue),
                 planning=cfg.planning,
+                plan_check=None if plan else self._plan_checker(issue, checks),
             )
 
         if plan:
@@ -791,20 +817,29 @@ class IssueWorker:
         reverted, stop = self._commit(issue, gw, result, dry_run)
         if stop:
             return stop, gw, result
+        stop = self._result_check(issue, gw, result, run, dry_run, checks, mr=mr)
+        if stop:
+            return stop, gw, result
 
         stat = gw.git("diff", "--stat", f"{gw.base_sha}..HEAD")
         if dry_run:
             return Outcome(DRY_RUN, issue.ref, mr_url=mr.web_url, detail=f"would add to {mr.ref}\n{stat}",
-                           agent=result), gw, result
+                           agent=result, checks=self._check_scores(checks)), gw, result
 
         # fast-forward only: never rewrite the MR's existing commits; if someone pushed meanwhile, replay on top
         gw.push(src.clone_url, force=False, rebase_on_reject=cfg.runner.rebase_on_push_rejection)
         self._pushed(issue, gw)
         self.forge.update_mr_description(mr, self._redact(self._extended_description(
-            mr, issue, result, stat, reverted, self._permitted_note(gw, tests_base))))
+            mr, issue, result, stat, reverted, self._permitted_note(gw, tests_base) + self._check_notes(checks))))
         self.forge.comment_mr(mr, self._redact(
             f"### 🤖 Added {issue.ref}: {issue.title}\n\nThis merge request now also implements {issue.ref}, because "
-            f"{home.reason}.\n\n{result.summary[:2000]}\n\n```\n{stat}\n```\n\n---\n{self._footer(result)}"))
+            f"{home.reason}.\n\n{result.summary[:2000]}\n\n```\n{stat}\n```{self._check_notes(checks, brief=True)}"
+            f"\n\n---\n{self._footer(result)}"))
+        if self._flag_labels(checks):
+            try:
+                self.forge.update_mr_labels(mr, add=self._flag_labels(checks), remove=[])
+            except Exception:
+                log.exception("Could not flag %s", mr.ref)
         self.state.clear_handoff(issue.ref)
         self.progress.clear(gw, key=issue.ref, url=src.clone_url, branch=holder["save"][2])
         if plan:
@@ -817,8 +852,79 @@ class IssueWorker:
         self._labels(issue, add=[L.review], remove=[L.in_progress], dry_run=False)
         self._comment(issue, f"✅ I've added this to {mr.web_url}, together with {others}, because {home.reason}."
                              f"\n\n{result.summary[:2000]}\n\n{self._footer(result)}", False)
-        return Outcome(MR_EXTENDED, issue.ref, mr_url=mr.web_url, agent=result,
+        return Outcome(MR_EXTENDED, issue.ref, mr_url=mr.web_url, agent=result, checks=self._check_scores(checks),
                        detail=f"added to {mr.ref} ({home.how}): {home.reason}"), gw, result
+
+    # ------------------------------------------------------------------ checks of the work (checks.py)
+    def _plan_checker(self, issue: Issue, checks: dict[str, CheckResult | None]):
+        """The runner's plan_check hook: ask decisions.plan; in gate mode a low score asks for one more plan."""
+        def check(plan_text: str, retried: bool) -> str | None:
+            rc = run_check(self.decider, self.cfg, "plan", "the plan", PLAN_RESOLVES,
+                           f"{issue_text(issue)}\n\n# The plan\n\n{plan_text}",
+                           purpose="developer.plan", ref=issue.ref, retried=retried)
+            checks["plan"] = rc
+            if rc and rc.low:
+                log.info("%s: %s", issue.ref, rc.score())
+            return rc.feedback(PLAN_CLAIM, PLAN_ADVICE) if rc and rc.retry else None
+        return check
+
+    def _result_check(self, issue: Issue, gw: GitWorkspace, result: AgentResult, run: Any, dry_run: bool,
+                      checks: dict[str, CheckResult | None], mr: Any = None) -> Outcome | None:
+        """Ask decisions.result about the committed changes (from the issue and the diff, not the summary). In
+        gate mode a low score gets one more session on the branch with the doubt as feedback, then a second look."""
+        def ask(retried: bool) -> CheckResult | None:
+            diff = gw.git("diff", "--no-color", f"{gw.base_sha}..HEAD")
+            return run_check(self.decider, self.cfg, "result", "the changes", CHANGES_RESOLVE,
+                             f"{issue_text(issue)}\n\n# The changes\n\n```diff\n{diff}\n```",
+                             purpose="developer.result", ref=issue.ref, retried=retried)
+
+        rc = checks["result"] = ask(False)
+        if not (rc and rc.retry):
+            return None
+        log.info("%s: %s; one more pass", issue.ref, rc.score())
+        again = run(rc.feedback(RESULT_CLAIM, RESULT_ADVICE))
+        if self._taken_over(issue, mr):
+            return Outcome(STOPPED, issue.ref, detail="human override set during the run", agent=result)
+        result.iterations += again.iterations
+        result.usage = {k: result.usage.get(k, 0) + again.usage.get(k, 0) for k in {*result.usage, *again.usage}}
+        if again.status == COMPLETED and gw.changed_files():
+            if again.summary:
+                result.summary = f"{result.summary}\n\n**After a check of the changes:** {again.summary}".strip()
+            self._commit(issue, gw, replace(again, commit_message=again.commit_message
+                                            or f"Complete {issue.ref} after a check of the changes"), dry_run)
+        elif gw.changed_files():
+            gw.git("reset", "-q", "--hard", "HEAD")          # an unfinished second pass isn't kept
+            gw.git("clean", "-q", "-fd")
+        checks["result"] = ask(True)
+        return None
+
+    def _check_scores(self, checks: dict[str, CheckResult | None]) -> dict[str, str]:
+        return {k: v.score() for k, v in checks.items() if v}
+
+    def _flag_labels(self, checks: dict[str, CheckResult | None]) -> list[str]:
+        label = self.cfg.decisions.flag_label
+        return [label] if label and any(v and v.flagged for v in checks.values()) else []
+
+    @staticmethod
+    def _check_notes(checks: dict[str, CheckResult | None], brief: bool = False) -> str:
+        """Plain notes for people: a paragraph per check that scored low, small print for the rest."""
+        claims = {"plan": PLAN_CLAIM, "result": RESULT_CLAIM}
+        heads = {"plan": "Plan check", "result": "Check of the changes"}
+        out, small = [], []
+        for name in ("plan", "result"):
+            rc = checks.get(name)
+            if not rc:
+                continue
+            if rc.low:
+                head = heads[name] + ("" if rc.flagged else " (advisory)")
+                out.append(f"> ⚠️ **{head}:** {rc.doubt(claims[name])}. It gives a number, not reasons; a reviewer "
+                           "may want to compare the changes with the issue closely.")
+            elif not brief:
+                small.append(rc.score())
+        text = "".join(f"\n\n{x}" for x in out)
+        if small:
+            text += "\n\n<sub>" + " · ".join(small) + "</sub>"
+        return text + ("\n" if text and not brief else "")
 
     def _resume_parts(self, issue: Issue, gw: GitWorkspace, plan: SplitPlan, url: str, mr_branch: str,
                       work: str) -> None:

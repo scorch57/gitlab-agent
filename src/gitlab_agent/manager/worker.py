@@ -15,7 +15,9 @@ from ..agent import DONE, TEXT_ONLY, AgentRunner, Control, Transcript, merge_too
 from ..agent.loop import TOOL_CALLING_PROBLEM
 from ..agent.test_guard import permission_section
 from ..agent.tools import Tool, ToolError, readonly_tools
+from ..checks import ISSUE_ADVANCES, run_check
 from ..config import Config
+from ..decisions import Decider
 from ..forge.base import Issue
 from ..git_ops import GitIdentity, GitWorkspace
 from ..learning import LearningStore
@@ -84,6 +86,24 @@ CREATE_ISSUE_SCHEMA = {"type": "object", "properties": {
 }, "required": ["title", "description"]}
 
 
+ISSUE_CLAIM = "to move the goal forward without duplicating open or finished work"
+ISSUE_ADVICE = ("Look at the goal and the existing issues again (`list_issues`), then either rework it into a specific, "
+                "needed step that no open or closed issue already covers and call `create_issue` again, or leave it "
+                "out if it isn't needed.")
+
+
+def new_issue_input(goal: Goal, title: str, description: str, issues: list[Issue]) -> str:
+    """What the goal check judges: the goal, the issues that exist, and the proposed issue."""
+    lines = [f"# Goal: {goal.title}", "", (goal.text or "")[:6000]]
+    if goal.project_goal:
+        lines += ["", "## The overall project goal", "", goal.project_goal[:3000]]
+    existing = [i for i in issues if goal.owns(i) and not goal.is_status_issue(i)]
+    lines += ["", "# Existing issues for this goal"]
+    lines += [f"- #{i.iid} ({i.state}): {i.title}" for i in sorted(existing, key=lambda i: i.iid)[-200:]] or ["(none)"]
+    lines += ["", f"# The proposed new issue: {title}", "", description]
+    return "\n".join(lines)
+
+
 @dataclass
 class ManagerOutcome:
     status: str
@@ -103,6 +123,7 @@ class ManagerWorker:
         self.state = state
         self.store = ManagerState(config.agent.state_dir / "manager.json")
         self.source = source
+        self.decider = Decider(config, getattr(runner, "llm", None))
 
     def _redact(self, text: str) -> str:
         for secret in (self.cfg.gitlab.token.get_secret_value(), self.cfg.llm.api_key.get_secret_value()):
@@ -179,6 +200,7 @@ class ManagerWorker:
 
         created: list[Issue] = []
         dropped_labels: set[str] = set()
+        goal_check = {"retry_pending": False}      # gate mode: the draft after a refused one is created either way
 
         def open_created() -> int:
             return sum(1 for i in issues if i.state == "opened" and goal.created_by_me(i))
@@ -255,17 +277,33 @@ class ManagerWorker:
                     dropped_labels.add(label)
                     continue
                 kept.append(label)
+            rc = run_check(self.decider, cfg, "new_issues", "this issue", ISSUE_ADVANCES,
+                           new_issue_input(goal, title, description, issues),
+                           purpose="manager.new_issue", ref=goal.ref, retried=goal_check["retry_pending"])
+            if rc and rc.retry:
+                goal_check["retry_pending"] = True
+                transcript.write("steer", {"kind": "new_issue_check", "title": title, "score": rc.score()})
+                raise ToolError("Not created. " + rc.feedback(ISSUE_CLAIM, ISSUE_ADVICE))
+            goal_check["retry_pending"] = False
+            flag = [cfg.decisions.flag_label] if rc and rc.flagged and cfg.decisions.flag_label else []
             final_labels = list(dict.fromkeys([*m.labels, *kept, m.created_label]
                                               + ([m.blocked_label] if blocked else [])
-                                              + ([cfg.labels.awaiting_test_permission] if test_entries else [])))
+                                              + ([cfg.labels.awaiting_test_permission] if test_entries else [])
+                                              + flag))
             assignees = [] if blocked else self._assignee_ids()
             reviewers: list[str] = []
             if test_entries and not blocked:
                 reviewer_ids, reviewers = permission_reviewers(cfg, self.forge, goal.project_id)
                 assignees = list(assignees) + [i for i in reviewer_ids if i not in assignees]
             dep_text = (" · starts after " + ", ".join(f"#{d}" for d in deps)) if deps else ""
-            body = (f"{description}\n\n---\n<sub>Created by 🤖 {cfg.agent.name} (project manager) for the goal "
-                    f"“{goal.title}”{dep_text}</sub>\n{created_marker(goal, deps)}")
+            check_text = ""
+            if rc and rc.low:
+                head = "Goal check" if rc.flagged else "Goal check (advisory)"
+                check_text = (f"\n\n> ⚠️ **{head}:** {rc.doubt(ISSUE_CLAIM)}. It gives a number, not reasons; a "
+                              "human may want to look at this issue before it's worked on.")
+            score = f" · {rc.score()}" if rc else ""
+            body = (f"{description}{check_text}\n\n---\n<sub>Created by 🤖 {cfg.agent.name} (project manager) for "
+                    f"the goal “{goal.title}”{dep_text}{score}</sub>\n{created_marker(goal, deps)}")
             if dry_run:
                 issue = Issue(project_id=goal.project_id, project_path=goal.project_path, iid=-(len(created) + 1),
                               title=title, description=body, labels=final_labels, web_url="", author_id=me.id, author_username=me.username,
@@ -300,6 +338,8 @@ class ManagerWorker:
                          "won't start until it's approved.")
             if dropped_labels:
                 note += ". Labels you may not set were dropped: " + ", ".join(sorted(dropped_labels))
+            if rc and rc.low:
+                note += (f" — flagged for a human ({rc.score()})" if rc.flagged else f" — note: {rc.score()}")
             return note
 
         # ---------------------------------------------------------- changing issues the manager created

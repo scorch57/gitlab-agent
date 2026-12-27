@@ -555,6 +555,7 @@ class AgentRunner:
         planning: Any = None,
         checklist: Any = None,
         test_permission: Any = None,
+        plan_check: Callable[[str, bool], str | None] | None = None,
     ) -> AgentResult:
         transcript = Transcript(transcript_path)
         base = builtin_tools(self.cfg.allow_shell, self.cfg.denied_command_patterns)
@@ -575,6 +576,20 @@ class AgentRunner:
         if planning is not None and planning.for_issues:
             plan = self.plan(task=task, workspace=workspace, item=issue, tasking=tasking, planning=planning,
                              transcript=transcript, metadata={"issue": issue.ref})
+            if plan and plan_check:
+                # plan_check(plan, retried) -> feedback to plan again once, or None to go ahead
+                feedback = plan_check(plan.text, False)
+                if feedback:
+                    transcript.write("steer", {"kind": "plan_check", "feedback": feedback[:2000]})
+                    again = self.plan(task=task + "\n\n" + feedback, workspace=workspace, item=issue,
+                                      tasking=tasking, planning=planning, transcript=transcript,
+                                      metadata={"issue": issue.ref})
+                    if again:
+                        again.iterations += plan.iterations
+                        again.usage = {k: again.usage.get(k, 0) + plan.usage.get(k, 0)
+                                       for k in {*again.usage, *plan.usage}}
+                        plan = again
+                    plan_check(plan.text, True)
             if plan:
                 task += "\n\n" + plan.task_section()
         if previous_handoff:

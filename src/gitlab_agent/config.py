@@ -489,6 +489,14 @@ class YesNoGate(DecisionGate):
         return v
 
 
+class CheckGate(YesNoGate):
+    """A check of a step's own work. advisory: carry on and note the score where people will see it.
+    gate: below the threshold, redo the step once with the doubt as feedback; if it still scores low,
+    carry on but flag it for a human (decisions.flag_label and a note)."""
+    mode: Literal["advisory", "gate"] = "advisory"
+    threshold: float = Field(default=0.75, ge=0.0, le=1.0)
+
+
 class ApproveGate(YesNoGate):
     # advisory: approve a clean review as before and show the score in the summary.
     # gate: below the threshold, leave approval to a human (status held, label review.labels.held).
@@ -538,6 +546,12 @@ class DecisionsSection(BaseModel):
     approve: ApproveGate = Field(default_factory=ApproveGate)       # reviewer: second check before approving
     resolved: DecisionGate = Field(default_factory=DecisionGate)    # reviewer: confirm "fixed" before resolving
     split: SplitGate = Field(default_factory=SplitGate)             # developer: split a big issue into stacked MRs
+    review_check: CheckGate = Field(default_factory=CheckGate)      # reviewer: does the review cover the changes?
+    plan: CheckGate = Field(default_factory=CheckGate)              # developer: will the plan resolve the issue?
+    result: CheckGate = Field(default_factory=CheckGate)            # developer: do the changes do what it asks?
+    new_issues: CheckGate = Field(default_factory=CheckGate)        # manager: does a new issue advance the goal?
+    # gate mode: what a step that still scores low after its second try is marked with (empty = no label)
+    flag_label: str = "needs-human-check"
 
 
 class LoggingSection(BaseModel):

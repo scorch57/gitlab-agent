@@ -163,6 +163,15 @@ decisions:                  # optional typed checks with probabilities (via the 
     # criteria:             # override what yes/no mean (README "Tuning the wording"); unset keeps the built-in text
     #   true: "..."
     #   false: "..."
+  plan:                     # developer: will the planning model's plan resolve the issue? (README "Checking each step")
+    enabled: true
+    mode: advisory          # advisory: note a low score in the MR | gate: plan once more, then go ahead and flag it
+    threshold: 0.75
+  result:                   # developer: do the committed changes do what the issue asks? (judged from the diff)
+    enabled: true
+    mode: advisory          # advisory: note a low score in the MR | gate: one more session, then open it and flag it
+    threshold: 0.75
+  flag_label: needs-human-check   # gate mode: what a step that is still in doubt after its second try is marked with
 
 tasking:
   read_repo_instructions: true

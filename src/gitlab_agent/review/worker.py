@@ -17,6 +17,7 @@ from ..agent.loop import TOOL_CALLING_PROBLEM
 from ..agent.tools import readonly_tools
 from ..config import Config
 from ..decisions import Decider, choice, customized, predicate
+from ..checks import REVIEW_COVERS, run_check
 from ..forge.base import Forge, MergeRequest
 from ..git_ops import GitError, GitIdentity, GitWorkspace
 from ..learning import LearningStore
@@ -67,11 +68,35 @@ APPROVE_QUESTION = predicate(
         "more closely before approving"))
 
 
-def approval_input(mr: MergeRequest, summary: str, diff_text: str) -> str:
-    text = f"# Merge request {mr.ref}: {mr.title}\n\n{(mr.description or '')[:4000]}\n\n"
-    if summary:
-        text += f"# Automated review summary\n\n{summary}\n\n"
-    return text + f"# Diff\n\n```diff\n{diff_text}\n```"
+def approval_input(mr: MergeRequest, diff_text: str) -> str:
+    """What the approval check judges: the merge request and its diff only. It is deliberately not shown the
+    review, so it stays an independent opinion (the review itself is checked by decisions.review_check)."""
+    return (f"# Merge request {mr.ref}: {mr.title}\n\n{(mr.description or '')[:4000]}\n\n"
+            f"# Diff\n\n```diff\n{diff_text}\n```")
+
+
+REVIEW_CLAIM = "to cover the changes in this merge request"
+REVIEW_ADVICE = ("Go back over the diff: make sure your review covers every changed file and every significant "
+                 "change, that your summary says what the changes actually do, and that each comment points at real "
+                 "code in the diff. Then call `submit_review` again with anything you add (earlier items are kept).")
+
+
+def review_check_input(mr: MergeRequest, acc: dict[str, Any], opened: list[str], not_opened: list[str],
+                       diff_text: str) -> str:
+    """What the review check judges: the review (first, so a long diff is cut rather than the review) and the diff."""
+    lines = [f"# Merge request {mr.ref}: {mr.title}", "", (mr.description or "")[:3000], "",
+             "# The automated review", "", "## Summary", "", acc.get("summary") or "(no summary)"]
+    if acc.get("comments"):
+        lines += ["", "## Line comments"] + [f"- `{c.path}:{c.line}` ({c.severity}): {c.body}" for c in acc["comments"]]
+    if acc.get("concerns"):
+        lines += ["", "## General concerns"] + [f"- {x}" for x in acc["concerns"]]
+    if acc.get("previous"):
+        lines += ["", "## Earlier findings re-checked"] + [f"- {k}: {st}" + (f" ({n})" if n else "")
+                                                           for k, (st, n) in acc["previous"].items()]
+    lines += ["", "## Changed files the reviewer opened", ", ".join(f"`{p}`" for p in opened) or "(none)"]
+    if not_opened:
+        lines += ["", "## Changed files it didn't open", ", ".join(f"`{p}`" for p in not_opened)]
+    return "\n".join(lines) + f"\n\n# Diff\n\n```diff\n{diff_text}\n```"
 
 
 class ReviewIncomplete(Exception):
@@ -159,7 +184,7 @@ class ReviewWorker:
         if not gate.enabled or not self.cfg.decisions.enabled:
             return True, "", "", ""
         advisory = gate.mode == "advisory"
-        result = self.decider.ask(approval_input(mr, review.get("summary") or "", diff_text),
+        result = self.decider.ask(approval_input(mr, diff_text),
                                   [customized(APPROVE_QUESTION, gate)],
                                   purpose="review.approve", ref=mr.ref)
         a = result.get("safe_to_approve") if result else None
@@ -303,7 +328,7 @@ class ReviewWorker:
         acc: dict[str, Any] = {"summary": "", "comments": [], "concerns": [], "previous": {}, "calls": 0}
         keys: set[tuple[str, ...]] = set()
         checks = {"coverage_left": 2 if (complete and rv.require_full_coverage) else 0,
-                  "final_done": not (complete and rv.final_check)}
+                  "final_done": not (complete and rv.final_check), "review_retried": False}
         submitted: dict[str, Any] = {}
 
         def absorb(args: dict[str, Any]) -> None:
@@ -362,6 +387,15 @@ class ReviewWorker:
                 checks["final_done"] = True
                 transcript.write("steer", {"kind": "review_final_check"})
                 return Control(FINAL_CHECK.format(n=len(acc["comments"]) + len(acc["concerns"])), False)
+            opened = [f.path for f in parsed.files if f.path in viewed]
+            rc = run_check(self.decider, cfg, "review_check", "the review", REVIEW_COVERS,
+                           review_check_input(mr, acc, opened, [p for p in unviewed()], diff_text),
+                           purpose="review.review_check", ref=mr.ref, retried=checks["review_retried"])
+            if rc and rc.retry:
+                checks["review_retried"] = True
+                transcript.write("steer", {"kind": "review_check", "score": rc.score()})
+                return Control(rc.feedback(REVIEW_CLAIM, REVIEW_ADVICE), False)
+            submitted["review_check"] = rc
             finalize()
             return Control("Review submitted.", True)
 
@@ -545,7 +579,11 @@ class ReviewWorker:
         approve = not has_concerns and rv.approve_when_clean
         check_note = held_reason = advisory_note = ""
         held = False
-        if approve:
+        rc = review.get("review_check")
+        review_flagged = bool(rc and rc.flagged)
+        if approve and review_flagged:
+            approve, held = False, True            # the review itself is in doubt: no approval on its word
+        elif approve:
             approve, check_note, held_reason, advisory_note = self._approval_check(mr, review, diff_text)
             held = not approve
 
@@ -559,6 +597,7 @@ class ReviewWorker:
                   "comments": [c.__dict__ for c in comments + overflow], "approve": approve,
                   "previous": {k: list(v) for k, v in statuses.items()}, "not_reviewed": not_reviewed,
                   "approval_check": check_note, "held": held, "advisory_doubt": bool(advisory_note),
+                  "review_check": rc.score() if rc else "", "review_flagged": review_flagged,
                   "not_confirmed_fixed": sorted(doubts)}
         if dry_run:
             return ReviewOutcome(DRY_RUN, mr.ref, mr.sha, review=record,
@@ -666,7 +705,18 @@ class ReviewWorker:
             parts += ["", "I withdrew my earlier approval because this commit raises the concerns above."]
         if approval.startswith("failed"):
             parts += ["", f"I found no concerns but couldn't approve: `{approval[8:]}`"]
-        if held:
+        if rc and rc.low:
+            what_now = ("so it isn't approved; a human should review this merge request" if review_flagged and not
+                        has_concerns else "so a human should check that it didn't miss anything" if review_flagged
+                        else "so a human may want to check that it didn't miss anything")
+            parts += ["", f"**{'Review check' if review_flagged else 'Review check (advisory)'}:** besides the "
+                      f"review itself, {rc.doubt(REVIEW_CLAIM)}, {what_now}. That check gives a number, not reasons.",
+                      "", f"<sub>{rc.score()}</sub>"]
+        if held and review_flagged:
+            parts += ["", "**What to do:** someone who can approve reviews the change and approves it, or comments "
+                      "on anything they find. Nothing is needed from the author. A new commit gets a fresh "
+                      "automated review."]
+        elif held:
             parts += ["", "**Why it isn't approved:** the review found nothing for the author to change. Before "
                       "approving by itself, the reviewer asks a second model whether the change is safe to approve "
                       f"as it is, and {held_reason}. That check gives a number, not reasons, so no problems are "
@@ -682,6 +732,8 @@ class ReviewWorker:
                       "", f"<sub>{check_note}</sub>"]
         elif approval == "approved" and check_note:
             parts += ["", f"<sub>{check_note}</sub>"]
+        if rc and not rc.low:
+            parts += ["", f"<sub>{rc.score()}</sub>"]
         if approval in ("approved", "held") and rv.mention_on_approve:
             parts += ["", f"{' '.join(rv.mention_on_approve)}: ready for human review."]
         if handed_to:
@@ -691,6 +743,11 @@ class ReviewWorker:
         L = rv.labels
         self._set_labels(mr, L.concerns if has_concerns else L.approved if approval == "approved"
                          else L.held if approval == "held" else "")
+        if review_flagged and self.cfg.decisions.flag_label:
+            try:
+                self.forge.update_mr_labels(mr, add=[self.cfg.decisions.flag_label], remove=[])
+            except Exception:
+                log.exception("Could not add %s to %s", self.cfg.decisions.flag_label, mr.ref)
         # The marker note is written last: once it exists, the review of this commit is complete.
         self.forge.comment_mr(mr, self._redact("\n".join(parts)))
         self.state.set_reviewed(mr.ref, mr.sha)
