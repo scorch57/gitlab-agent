@@ -19,6 +19,7 @@ from .forge.base import ChangeRequestSpec, Forge, Issue
 from .git_ops import GitError, GitIdentity, GitWorkspace, branch_name_for
 from .progress import ProgressKeeper, wip_branch
 from .decisions import Decider
+from .model_select import apply_selection
 from .checks import CHANGES_RESOLVE, PLAN_RESOLVES, CheckResult, run_check
 from .stacking import SplitPlan, SplitStore, decide_split, part_branch, part_context
 from .agent.test_guard import POLICY_NOTE_ADDITIVE, PROTECTED_TESTS_REFUSAL, RESTORED_NOTICE
@@ -189,6 +190,7 @@ class IssueWorker:
             cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None,
         )
         log.info("%s: tasking layers: %s", issue.ref, tasking.describe())
+        apply_selection(cfg, tasking, "developer.plan", "developer.execute")
         tasking.learned = LearningStore(cfg).prompt_section("developer", issue.project_path)
         files = gw.git("ls-files").splitlines()[:20000]
         text = "\n".join([issue.title, issue.description] + [n.body for n in (issue.notes or [])])

@@ -173,6 +173,13 @@ decisions:                  # optional typed checks with probabilities (via the 
     threshold: 0.75
   flag_label: needs-human-check   # gate mode: what a step that is still in doubt after its second try is marked with
 
+model_selection:            # optional: choose the model per step from the gateway's models (README "Choosing models automatically")
+  enabled: false
+  rules_file: models.yaml   # in the tasking folder; see tasking/models.example.yaml
+  refresh_minutes: 30       # how long the catalog and probe results are kept
+  probe: true               # try a tool call with a candidate before using it
+  use_gateway_info: true    # also read LiteLLM's /model_group/info and /model/info
+
 tasking:
   read_repo_instructions: true
   repo_instruction_files: ["AGENTS.md", ".gitlab-agent/instructions.md"]

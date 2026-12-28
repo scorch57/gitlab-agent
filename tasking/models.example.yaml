@@ -1,0 +1,30 @@
+# Rules for choosing a model per step (README "Choosing models automatically").
+# Copy to models.yaml in the tasking folder and set model_selection.enabled: true in the agent's config.
+# `gitlab-agent models` shows what the gateway offers and what each step would get.
+
+models:                         # facts the gateway doesn't give; names may use * and ?
+  vllm-gemma-4-12b:
+    tags: [large, local]
+    context_tokens: 100000      # the window the server really runs (vLLM --max-model-len, Ollama num_ctx)
+    tools: true
+  gemma4:e4b:
+    tags: [small, local]
+  "*-decisions":
+    tags: [decisions]
+  coding-agent:
+    exclude: true               # an alias you don't want picked automatically
+
+steps:
+  default:                      # any step not named below (never the decision model)
+    prefer: [large]
+  developer.plan:               # naming this step turns planning on, even with planning.model: null
+    prefer: [large]
+  developer.execute:
+    prefer: [large]
+    # min_context: 60000        # default: the role's runner.max_context_tokens
+  reviewer.review:
+    require: [large]            # never review with a small model
+  manager.plan:
+    models: [vllm-gemma-4-12b]  # an explicit order: the first usable one wins
+  decisions:
+    require: [decisions]

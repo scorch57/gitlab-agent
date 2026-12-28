@@ -520,10 +520,24 @@ class FakeLLM(_Server):
         self.decision_requests: list[dict[str, Any]] = []
         # callable(request_json) -> prompt_tokens to report; default a fixed 100
         self.prompt_tokens: Any = None
+        # Model catalog (GET /models, /model_group/info, /model/info). None = 404 for the info endpoints.
+        self.model_ids: list[str] = ["fake-model"]
+        self.group_info: list[dict[str, Any]] | None = None
+        self.model_info: list[dict[str, Any]] | None = None
+        self.catalog_gets: list[str] = []
+        # The tool-calling probe (a request offering only `report_check`): callable(model) -> a script step,
+        # answered without touching the script. None: probes are served from the script like any request.
+        self.probe: Any = None
+        self.probed: list[str] = []
         super().__init__(_LLMHandler)
 
     def next_response(self, req: dict[str, Any]) -> dict[str, Any]:
-        step: Any = self.script.pop(0) if self.script else "I'm done."
+        names = [t.get("function", {}).get("name") for t in req.get("tools") or []]
+        if self.probe is not None and names == ["report_check"]:
+            self.probed.append(req.get("model"))
+            step: Any = self.probe(req.get("model"))
+        else:
+            step = self.script.pop(0) if self.script else "I'm done."
         if callable(step):
             step = step(req)
         if isinstance(step, dict):  # {"content": ..., "finish_reason": ...} for raw responses (e.g. cut off)
@@ -556,9 +570,15 @@ class FakeLLM(_Server):
 
 class _LLMHandler(_JSONHandler):
     def do_GET(self) -> None:
+        app: FakeLLM = self.server.app  # type: ignore[attr-defined]
+        app.catalog_gets.append(self.path)
         if self.path.endswith("/models"):
-            return self._send(200, {"object": "list", "data": [{"id": "fake-model", "object": "model"}]})
-        return self._send(404, {"error": "not found"})
+            return self._send(200, {"object": "list", "data": [{"id": m, "object": "model"} for m in app.model_ids]})
+        if self.path == "/model_group/info" and app.group_info is not None:
+            return self._send(200, {"data": app.group_info})
+        if self.path == "/model/info" and app.model_info is not None:
+            return self._send(200, {"data": app.model_info})
+        return self._send(404 if not self.path.endswith("/info") else 403, {"error": "not found"})
 
     def do_POST(self) -> None:
         app: FakeLLM = self.server.app  # type: ignore[attr-defined]

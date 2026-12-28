@@ -559,6 +559,15 @@ class LoggingSection(BaseModel):
     format: Literal["text", "json"] = "text"
 
 
+class ModelSelectionSection(BaseModel):
+    """Choose the model per step from what the gateway offers (README "Choosing models automatically")."""
+    enabled: bool = False
+    rules_file: str = "models.yaml"      # in agent.tasking_dir unless absolute
+    refresh_minutes: int = Field(default=30, ge=1)   # how long the catalog and probe results are kept
+    probe: bool = True                   # try a tool call with a candidate before using it
+    use_gateway_info: bool = True        # also read LiteLLM's /model_group/info and /model/info
+
+
 class Config(BaseModel):
     agent: AgentSection = Field(default_factory=AgentSection)
     gitlab: GitLabSection
@@ -578,6 +587,7 @@ class Config(BaseModel):
     planning: PlanningSection = Field(default_factory=PlanningSection)
     manager: ManagerSection = Field(default_factory=ManagerSection)
     decisions: DecisionsSection = Field(default_factory=DecisionsSection)
+    model_selection: ModelSelectionSection = Field(default_factory=ModelSelectionSection)
     logging: LoggingSection = Field(default_factory=LoggingSection)
 
     @model_validator(mode="after")

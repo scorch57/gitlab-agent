@@ -34,6 +34,7 @@ from ..git_ops import GitIdentity, GitWorkspace
 from ..progress import ProgressKeeper, wip_branch
 from ..llm import ToolCall
 from ..state import StateStore
+from ..model_select import apply_selection
 from ..tasking import project_dir_name, resolve_tasking
 from ..agent.claims import check_evidence, missing_mentions
 from ..test_permission import current_permission
@@ -682,6 +683,7 @@ class FollowUpWorker:
         context_item: Any = issue or mr
         tasking = resolve_tasking(cfg.agent.tasking_dir, context_item, gw.path,
                                   cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None)
+        apply_selection(cfg, tasking, "developer.plan", "developer.followup")
         tasking.learned = LearningStore(cfg).prompt_section("developer", mr.project_path)
         attach_skills(cfg, tasking, "developer", gw.git("ls-files").splitlines()[:20000],
                       "\n".join([mr.title, mr.description]

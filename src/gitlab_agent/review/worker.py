@@ -24,6 +24,7 @@ from ..learning import LearningStore
 from ..skills import attach_skills
 from ..llm import ToolCall
 from ..state import StateStore
+from ..model_select import apply_selection
 from ..tasking import project_dir_name, resolve_tasking
 from .diff import ParsedDiff, parse_diff
 from .prompts import (MARKER_RX, Finding, PreviousReview, build_review_system_prompt,
@@ -305,6 +306,7 @@ class ReviewWorker:
             cfg.agent.tasking_dir, mr, gw.path,
             cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None,
         )
+        apply_selection(cfg, tasking, "reviewer.review")
         tasking.learned = LearningStore(cfg).prompt_section("reviewer", mr.project_path)
         attach_skills(cfg, tasking, "reviewer", [f.path for f in parsed.files], f"{mr.title}\n{mr.description}")
         max_comments = tasking.max_comments or rv.max_comments

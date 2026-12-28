@@ -57,3 +57,9 @@ as "Repository guidance", ranked below operator instructions. Scripts in the rep
 ```bash
 gitlab-agent show-tasking --project example-group/example-project --iid 1 --labels documentation --prompt
 ```
+
+## `models.yaml`
+
+Rules for choosing a model per step when `model_selection.enabled` is on: see `models.example.yaml` and the
+README section "Choosing models automatically". A `model:` or `planner_model:` in a `config.yaml` here still wins
+for the projects, labels or items it covers.

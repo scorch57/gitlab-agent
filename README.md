@@ -762,6 +762,48 @@ merged and closed-without-merging merge requests with the approval check, prints
 approved at thresholds from 0.5 to 0.95, and writes a CSV. It's read-only. Merged MRs are the accepted final
 versions, so use it as a rough guide. `gitlab-agent check` also reports which model answers decisions.
 
+## Choosing models automatically (`model_selection`)
+
+Opt-in. With `model_selection.enabled: true`, each role asks the gateway which models it may use and picks one
+per step from a rules file you write. Without it, or for any step the rules don't cover, the configured models
+are used exactly as before; a model set in tasking (`model:` / `planner_model:` in a tasking `config.yaml`)
+always wins.
+
+| Step | Used for |
+|---|---|
+| `developer.execute` | working an issue (`llm.model`) |
+| `developer.plan` | the planning model for issues and follow-ups (`planning.model`); a rule for it turns planning on |
+| `developer.followup` | follow-up rounds on a merge request (falls back to the `developer.execute` rule) |
+| `reviewer.review` | reviews |
+| `manager.plan` | the manager's planning runs |
+| `decisions` | the decision model; only an explicit `decisions` rule changes it |
+
+**What the gateway is asked.** `GET /v1/models` for the names; LiteLLM's `/model_group/info` for each model's
+`max_input_tokens`, `supports_function_calling` and `mode`; and `/model/info` for an `agent_tags` field in a
+model's `model_info` (often admin-only; a refusal is fine). Results are kept for `refresh_minutes` (30).
+
+**The rules file** is `models.yaml` in the tasking folder (`model_selection.rules_file`); see
+`tasking/models.example.yaml`. Under `models:`, give facts the gateway doesn't: `tags`, `context_tokens`,
+`tools`, `exclude` (names may use `*`). Under `steps:`, per step (or `default`):
+
+| Key | Meaning |
+|---|---|
+| `models` | an explicit order; the first usable one wins (patterns allowed) |
+| `require` / `avoid` | tags a model must have / must not have |
+| `prefer` | tags to rank by, the first counting most |
+| `min_context` | the smallest window allowed, in tokens (default: the role's `runner.max_context_tokens`) |
+| `tools` | needs tool calling (default true; false for `decisions`) |
+| `probe` | try a tool call before using a model (default `model_selection.probe`) |
+
+A model is passed over if it is excluded, isn't a chat model, lacks a required tag or has an avoided one, can't
+call tools, or has a smaller window than the step needs. The rest are ranked by the explicit list, then preferred
+tags, then the configured model, then the larger window. Each in turn is probed with a tool call (cached), and the
+first that passes is used. If none does, the configured model is used and the log says why.
+
+`gitlab-agent models` lists the catalog and shows what each of the role's steps would get and why, even with
+selection off (`--all-steps` for every role, `--no-probe` to skip the probes); `check` reports the choices when
+selection is on. Each choice is logged when it changes, and the merge request footer names the models used.
+
 ## Reviewer role
 
 A second deployment of the same image with `agent.role: reviewer`. Use `config/reviewer.yaml`

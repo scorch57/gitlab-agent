@@ -91,6 +91,20 @@ def cmd_check(cfg: Config, args: argparse.Namespace) -> int:
         except Exception as exc:
             ok = False
             print(f"Model gateway FAILED: {type(exc).__name__}: {exc}")
+        if cfg.model_selection.enabled and not getattr(args, "skip_llm", False):
+            from .model_select import ROLE_STEPS, selector_for
+
+            selector = selector_for(cfg)
+            print(f"Model selection: on (rules {selector.rules_path}"
+                  + ("" if selector.rules_path.is_file() else ", not found") + ")")
+            for step in ROLE_STEPS.get(cfg.agent.role, ()):
+                if step == "developer.plan" and not cfg.planning.model and step not in selector.rules().steps:
+                    continue
+                if step == "decisions" and not cfg.decisions.enabled:
+                    continue
+                print("  " + selector.select(step).summary())
+            for note in selector.notes:
+                print(f"  note: {note}")
         if not getattr(args, "skip_tool_check", False):
             from .toolcheck import check_model, default_context_tokens
 
@@ -109,16 +123,49 @@ def cmd_check(cfg: Config, args: argparse.Namespace) -> int:
             from .decisions import Decider
 
             try:
-                status = Decider(cfg, LLMClient(cfg.llm)).ping()
+                decider = Decider(cfg, LLMClient(cfg.llm))
+                status = decider.ping()
+                dmodel = decider.model
             except Exception as exc:
-                status = f"FAILED: {type(exc).__name__}: {exc}"
-            target = cfg.decisions.model or f"no decision model; fallback {cfg.decisions.fallback}"
+                status, dmodel = f"FAILED: {type(exc).__name__}: {exc}", cfg.decisions.model
+            target = dmodel or f"no decision model; fallback {cfg.decisions.fallback}"
             print(f"Decisions ({target}): {status}")
             if status.startswith("FAILED"):
                 ok = False
-            elif cfg.decisions.model and "(emulated)" in status:
+            elif dmodel and "(emulated)" in status:
                 print("  note: the decision model didn't answer, so the chat model stood in (see the log above)")
     return 0 if ok else 1
+
+
+def cmd_models(cfg: Config, args: argparse.Namespace) -> int:
+    """What the gateway offers, what the rules add, and which model each of this role's steps would use."""
+    from .llm import LLMClient
+    from .model_select import ROLE_STEPS, STEPS, ModelSelector
+
+    selector = ModelSelector(cfg.model_copy(update={"model_selection": cfg.model_selection.model_copy(
+        update={"enabled": True})}), LLMClient(cfg.llm))
+    cat = selector.catalog(refresh=True)
+    print(f"Gateway: {cfg.llm.base_url}")
+    for note in selector.notes:
+        print(f"  not available: {note}")
+    rules = selector.rules()
+    print(f"Rules: {selector.rules_path}" + ("" if selector.rules_path.is_file() else " (not found; no rules)"))
+    print(f"\n{len(cat)} model(s):")
+    width = max([len(n) for n in cat] + [10])
+    for name in sorted(cat):
+        m = cat[name]
+        print(f"  {name:<{width}}  {m.describe()}  [{', '.join(m.sources)}]")
+    steps = STEPS if args.all_steps else ROLE_STEPS.get(cfg.agent.role, STEPS)
+    state = "on" if cfg.model_selection.enabled else "off (model_selection.enabled: false); showing what it would pick"
+    print(f"\nSelection {state}:")
+    for step in steps:
+        sel = selector.select(step, probe=not args.no_probe)
+        configured = selector.configured(step)
+        print(f"  {sel.summary()}" + (f"  [configured: {configured}]" if configured and configured != sel.model else ""))
+    if not rules.steps:
+        print("\nNo `steps:` in the rules, so every step keeps its configured model. See README "
+              "\"Choosing models automatically\".")
+    return 0
 
 
 def cmd_decisions_eval(cfg: Config, args: argparse.Namespace) -> int:
@@ -323,6 +370,9 @@ def main(argv: list[str] | None = None) -> int:
                                               "decisions.approve.threshold (read-only)")
     p.add_argument("--project", help="Only this project (path or id)")
     p.add_argument("--limit", type=int, default=30, help="Newest N merged and N closed merge requests (default 30)")
+    p = sub.add_parser("models", help="List the gateway's models and show which model each step would use")
+    p.add_argument("--no-probe", action="store_true", help="Don't try a tool call with each candidate")
+    p.add_argument("--all-steps", action="store_true", help="Every role's steps, not only this role's")
     p = sub.add_parser("healthcheck", help="Exit non-zero if the loop's heartbeat is stale (for Docker HEALTHCHECK)")
     p.add_argument("--max-age", type=int)
 
@@ -336,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
     handlers = {
         "run": cmd_run, "once": cmd_once, "process": cmd_process, "check": cmd_check,
         "show-tasking": cmd_show_tasking, "healthcheck": cmd_healthcheck, "learn-history": cmd_learn_history,
-        "decisions-eval": cmd_decisions_eval,
+        "decisions-eval": cmd_decisions_eval, "models": cmd_models,
     }
     return handlers[args.command](cfg, args)
 

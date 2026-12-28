@@ -261,8 +261,15 @@ class Decider:
         self._lock = threading.Lock()
 
     @property
+    def model(self) -> str | None:
+        """The decision model: decisions.model, or the one model selection picks for `decisions`."""
+        from .model_select import selector_for
+        sel = selector_for(self.cfg) if getattr(self.cfg, "model_selection", None) else None
+        return sel.decision_model() if sel else self.d.model
+
+    @property
     def enabled(self) -> bool:
-        return bool(self.d.enabled and (self.d.model or (self.d.fallback == "chat" and self.llm is not None)))
+        return bool(self.d.enabled and (self.model or (self.d.fallback == "chat" and self.llm is not None)))
 
     # ------------------------------------------------------------------ public
     def ask(self, text: str, questions: list[Question], *, purpose: str, ref: str = "") -> DecisionResult | None:
@@ -273,12 +280,13 @@ class Decider:
             keep = self.d.max_input_chars
             text = text[: keep * 3 // 4] + "\n\n[… cut …]\n\n" + text[-keep // 4:]
         result, error = None, ""
-        if self.d.model:
+        model = self.model
+        if model:
             try:
                 result = self._api(text, questions)
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"[:500]
-                log.warning("Decision model %s failed for %s (%s): %s", self.d.model, purpose, ref, error)
+                log.warning("Decision model %s failed for %s (%s): %s", model, purpose, ref, error)
         if result is None and self.d.fallback == "chat" and self.llm is not None:
             try:
                 result = self._chat(text, questions)
@@ -321,9 +329,9 @@ class Decider:
     def request(self, text: str, questions: list[Question]) -> tuple[str, dict[str, Any]]:
         """(path, body) for the configured endpoint."""
         if self.d.endpoint == "systemone":
-            return "/systemone", {"model": self.d.model, "state": text,
+            return "/systemone", {"model": self.model, "state": text,
                                   "questions": {q.name: q.to_systemone() for q in questions}}
-        return "/decisions", {"model": self.d.model, "input": text, "questions": [q.to_api() for q in questions]}
+        return "/decisions", {"model": self.model, "input": text, "questions": [q.to_api() for q in questions]}
 
     def _api(self, text: str, questions: list[Question]) -> DecisionResult:
         path, body = self.request(text, questions)
@@ -334,7 +342,7 @@ class Decider:
         answers = parse_answers(data)
         if not answers:
             raise RuntimeError(f"no answers in the response: {str(data)[:300]}")
-        return DecisionResult(answers, f"decisions:{data.get('model') or self.d.model}", False,
+        return DecisionResult(answers, f"decisions:{data.get('model') or self.model}", False,
                               usage=data.get("usage") or {})
 
     def _chat(self, text: str, questions: list[Question]) -> DecisionResult:

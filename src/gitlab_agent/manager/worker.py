@@ -23,6 +23,7 @@ from ..git_ops import GitIdentity, GitWorkspace
 from ..learning import LearningStore
 from ..llm import ToolCall
 from ..state import StateStore
+from ..model_select import apply_selection
 from ..tasking import project_dir_name, resolve_tasking
 from .goals import CREATED_RX, Goal, ManagerState, created_marker, depends_on as issue_deps, fingerprint, norm_title, now, status_marker
 from .prompts import approval_request, build_manager_system_prompt, build_manager_task, issue_line
@@ -196,6 +197,7 @@ class ManagerWorker:
 
         tasking = resolve_tasking(cfg.agent.tasking_dir, goal, gw.path,
                                   cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None)
+        apply_selection(cfg, tasking, "manager.plan")
         tasking.learned = LearningStore(cfg).prompt_section("manager", goal.project_path)
 
         created: list[Issue] = []
