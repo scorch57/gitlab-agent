@@ -61,7 +61,7 @@ def build_app(cfg: Config) -> App:
     forge = GitLabForge(cfg)
     llm = LLMClient(cfg.llm)
     runner = AgentRunner(llm, cfg.runner, cfg.agent.name, cfg.agent.instance_id,
-                         permission_label=cfg.labels.allow_test_changes)
+                         permission_label=cfg.labels.allow_test_changes, references=cfg.references)
     if cfg.agent.role == "manager":
         from .manager import ManagerSource, ManagerWorker
 

@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 from ..agent import DONE, EXHAUSTED, STUCK, TEXT_ONLY, AgentRunner, Control, Transcript, merge_tools
 from ..agent.loop import TOOL_CALLING_PROBLEM
 from ..agent.prompts import build_system_prompt
+from ..agent.references import REQUEST, needs_reference
 from ..agent.tools import FINISH, GIVE_UP, builtin_tools, make_run_checks
 from ..agent.tools.base import Tool, truncate
 from ..config import Config
@@ -730,6 +731,10 @@ class FollowUpWorker:
                           if fu.threads or fu.comments else None)
         task = build_followup_task(mr, issue, failed_jobs, fu.threads, fu.comments, list(tools), tasking.verify,
                                    errors=tracker, branch_changes=branch_changes, other_issues=linked[1:])
+        people = [t for i in linked for t in (i.description, *(n.body for n in i.notes))]
+        people += [n.body for d in fu.threads for n in d.notes] + [c.body for c in fu.comments]
+        task += self.runner.add_references(
+            ctx, tools, tasking, [t for t in people if t and "🤖" not in t], task)
         previous = self.state.load_handoff(fu.ref)
         if previous:
             task += f"\n\n## Notes from the previous attempt (it ran out of budget)\n{previous}"
@@ -842,6 +847,13 @@ class FollowUpWorker:
                           questions=[str(q) for q in call.arguments.get("questions") or []])
             return Control("Acknowledged.", True)
 
+        def on_request(call: ToolCall) -> Control:
+            problem, reason, questions = ctx.state["references"].request(call.arguments)
+            if problem:
+                return Control(problem, False)
+            result.update(kind="give_up", reason=reason, questions=questions)
+            return Control("Acknowledged.", True)
+
         transcript = Transcript(self.state.transcript_path(fu.mr))
         transcript_ref.append(transcript)
         transcript.write("start", {"role": "developer-followup", "item": fu.ref, "sha": mr.sha,
@@ -855,7 +867,9 @@ class FollowUpWorker:
                 task += "\n\n" + plan.task_section()
         loop = self.runner.run_loop(
             messages=[{"role": "system", "content": system}, {"role": "user", "content": task}],
-            tools=tools, controls={FINISH: on_finish, GIVE_UP: on_give_up}, ctx=ctx, transcript=transcript,
+            tools=tools, controls={FINISH: on_finish, GIVE_UP: on_give_up,
+                                   **({REQUEST: on_request} if REQUEST in tools else {})},
+            ctx=ctx, transcript=transcript,
             max_iterations=tasking.max_iterations or cfg.runner.max_iterations,
             model=tasking.model, temperature=tasking.temperature,
             metadata={"agent": cfg.agent.name, "role": "developer-followup", "instance": cfg.agent.instance_id,
@@ -864,6 +878,10 @@ class FollowUpWorker:
             nudge="Continue working with the tools, then call `finish` (or `give_up`).",
         )
         loop.plan = plan
+        if loop.status == STUCK and loop.missing_references:      # only people can move this on: ask on the MR
+            reason, questions = needs_reference(", ".join(loop.missing_references))
+            result.update(kind="give_up", reason=reason, questions=questions)
+            loop.status = DONE
         if self._taken_over(mr):
             log.info("%s: a human took over during the round; not pushing or posting anything", fu.ref)
             return FollowUpOutcome(STOPPED, fu.ref, mr.sha, detail="human override set during the round")

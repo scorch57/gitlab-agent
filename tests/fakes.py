@@ -542,6 +542,11 @@ class FakeLLM(_Server):
             step = step(req)
         if isinstance(step, dict):  # {"content": ..., "finish_reason": ...} for raw responses (e.g. cut off)
             message = {"role": "assistant", "content": step.get("content")}
+            if step.get("tool_calls"):
+                message["tool_calls"] = [
+                    {"id": f"call_{next(self._calls)}", "type": "function",
+                     "function": {"name": name, "arguments": args if isinstance(args, str) else json.dumps(args)}}
+                    for name, args in step["tool_calls"]]
             finish = step.get("finish_reason", "stop")
         elif isinstance(step, str):
             message = {"role": "assistant", "content": step}

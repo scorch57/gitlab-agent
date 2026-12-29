@@ -21,6 +21,8 @@ from ..forge.base import Issue
 from ..llm import LLMClient, ToolCall
 from ..tasking import TaskingContext
 from .claims import missing_mentions
+from .references import REQUEST, ReferenceBook, literals, needs_reference
+from .repetition import find_repetition
 from .prompts import build_permission_section, build_system_prompt, build_task_message
 from .tools import (FINISH, GIVE_UP, Tool, ToolContext, ToolError, builtin_tools, make_checklist_tool, make_run_checks,
                     readonly_tools,
@@ -48,6 +50,57 @@ TRUNCATED_NUDGE = (
     "one call: create it in small parts (write a short skeleton, then add to it with edit_file), and keep each "
     "tool call's arguments short."
 )
+_CUT_OFF_KEEP = 300  # characters of each argument of a cut-off call to keep in the conversation
+
+
+def cut_off_output(call: ToolCall) -> str:
+    """The tool result for a call that hit the output limit: say so, instead of blaming the arguments."""
+    size = len(call.raw_arguments)
+    return (f"Error: this `{call.name}` call was not run. Your reply hit the output limit after about {size} characters "
+            "of arguments, so the rest of the call, including any arguments that come after the long text, was lost. "
+            "The tool works and the format of your arguments is fine; the call was too long. The same call will be "
+            f"cut off again, so split the work: write the first part of the file (under {max(500, size // 3)} "
+            "characters), then add each further part with its own short edit_file call.")
+
+
+def longest_text(call: ToolCall) -> str:
+    return max((v for v in call.arguments.values() if isinstance(v, str)), key=len, default="") or call.raw_arguments
+
+
+def loop_text(unit: str, what: str, advice: str = "") -> str:
+    """Tell the model it was looping, which needs different advice from a reply that was only too long."""
+    shown = " ".join(unit.split())[:80]
+    return (f"{what} got stuck repeating the same text (`{shown}`) until it hit the output limit, so it was stopped and "
+            "nothing in it was run. Trying the same thing again will loop again. "
+            + (advice or "Take a different approach: decide on one small next step and make one short tool call. If you "
+                         "were writing out a long value or table from memory, stop: get it from a source or compute it "
+                         "with a script."))
+
+
+def shorten_cut_off(call: ToolCall) -> None:
+    """Keep only the start of a cut-off call's arguments. Nothing ran, and resending thousands of lost characters on
+    every turn fills the context. No marker is added, because models copy those into their next call."""
+    call.arguments = {k: v[:_CUT_OFF_KEEP] if isinstance(v, str) else v
+                      for k, v in call.arguments.items() if isinstance(v, (str, int, float, bool))}
+    call.raw_arguments = json.dumps(call.arguments)
+
+
+CUT_OFF = ("length", "repetition")   # finish reasons: output limit, or the server stopped a repeating reply
+LOOPING_DETAIL = ("Stuck: {n} replies got caught repeating the same text until the output-token limit. A higher limit "
+                  "would only make them longer; the task may need smaller steps, more information or a stronger model")
+
+
+def missing_arguments(t: Tool, args: dict[str, Any]) -> str:
+    """Explain which required arguments didn't arrive, and what did. Empty if they all did."""
+    missing = [name for name in t.parameters.get("required") or [] if name not in args]
+    if not missing:
+        return ""
+    got = ", ".join(f"`{str(k)[:40]}` ({len(str(v))} characters)" for k, v in list(args.items())[:6]) or "nothing"
+    return (f"Error: invalid arguments for {t.name}: {', '.join(f'`{m}`' for m in missing)} did not arrive. "
+            f"What arrived: {got}. Part of the call was lost or garbled before it got here. Send the call again with "
+            "all required arguments; if a text argument is long, split the work into several shorter calls.")
+
+
 TOOL_CALLING_PROBLEM = (
     "The model kept writing tool calls as plain text instead of using tool calling, so none of them ran and no "
     "work was done. This is a model/gateway setup problem, not a problem with the issue. Check that the model "
@@ -142,6 +195,7 @@ class LoopResult:
     text_tool_call_failures: int = 0  # turns where the model wrote an unusable tool call as text
     model: str = ""          # model requested for this run (tasking override or the configured default)
     served_model: str = ""   # model the gateway reported serving (e.g. the provider model behind an alias)
+    missing_references: list[str] = field(default_factory=list)  # stuck on published values it has no source for
     messages: list[dict[str, Any]] = field(default_factory=list, repr=False)  # the conversation, for hand-off
 
     @property
@@ -179,6 +233,8 @@ following the plan you write. It is less capable than you, so make the plan conc
 Explore the repository with the read-only tools, then call `submit_plan` with:
 - what to change, file by file (with function or section names), in the order to do it;
 - the tests to add or update, and the commands to run to check the work (build, lint, tests);
+- reference data the work needs (published primes, tables, test vectors) and where to get it (repository, issue, \
+RFC number); never write such values into the plan from memory;
 - pitfalls: conventions to keep, edge cases, things that must not change (for example existing tests).
 
 Keep code to short snippets where an exact signature, constant or pattern matters; don't write the whole \
@@ -248,7 +304,8 @@ def merge_tools(base: list[Tool], tasking: TaskingContext, control_names: set[st
 
 class AgentRunner:
     def __init__(self, llm: LLMClient, runner: RunnerSection, agent_name: str, instance_id: str = "",
-                 permission_label: str = "agent::allow-test-api-changes"):
+                 permission_label: str = "agent::allow-test-api-changes", references: Any = None):
+        self.references = references      # config.ReferencesSection, or None
         self.permission_label = permission_label
         self.llm = llm
         self.cfg = runner
@@ -264,6 +321,17 @@ class AgentRunner:
             command_timeout=self.cfg.command_timeout_seconds,
             max_output_chars=self.cfg.max_tool_output_chars,
         )
+
+    def add_references(self, ctx: ToolContext, tools: dict[str, Tool], tasking: TaskingContext, sources: list[str],
+                       task: str) -> str:
+        """Set up reference data handling (see references.py) for a developer run. Returns text for the task message."""
+        if not self.references or not self.references.enabled:
+            return ""
+        book = ctx.state["references"] = ReferenceBook(self.references, ctx.workspace, sources)
+        for t in book.tools():
+            if t.name not in tasking.disabled_tools:
+                tools[t.name] = t
+        return "\n\n".join(["", "## Reference data rules\n" + book.rules(), book.task_section(task)]).rstrip()
 
     @staticmethod
     def _chars(m: dict[str, Any]) -> int:
@@ -314,7 +382,7 @@ class AgentRunner:
         except ToolError as exc:
             return f"Error: {exc}"
         except TypeError as exc:
-            return f"Error: invalid arguments for {t.name}: {exc}"
+            return missing_arguments(t, args) or f"Error: invalid arguments for {t.name}: {exc}"
         except Exception as exc:  # tool bugs shouldn't kill the run
             log.exception("Tool %s raised", t.name)
             return f"Error: {type(exc).__name__}: {exc}"
@@ -399,6 +467,9 @@ class AgentRunner:
         seen: dict[tuple[str, str, str], int] = {}  # (tool, args, output) -> times seen
         warned_repeats: set[tuple[str, str, str]] = set()
         error_streak = 0
+        cut_offs: dict[str, int] = {}   # tool (or "reply") -> cut off at the output limit since it last worked
+        loops: dict[str, int] = {}      # the same, for those that were repeating themselves
+        book: ReferenceBook | None = ctx.state.get("references")
         last_prompt_tokens = 0
 
         def steer(text: str, kind: str) -> None:
@@ -440,8 +511,17 @@ class AgentRunner:
 
             if not turn.tool_calls:
                 text = (turn.content or "").strip()
-                if turn.finish_reason == "length":
-                    steer(TRUNCATED_NUDGE, "truncated")   # not the model's choice to stop; don't count it
+                if turn.finish_reason in CUT_OFF:         # not the model's choice to stop; not a nudge
+                    unit = find_repetition(text)
+                    if unit:
+                        loops["reply"] = loops.get("reply", 0) + 1
+                        messages[-1]["content"] = text[:1000]   # the rest would invite more of the same
+                        steer(loop_text(unit, "Your last response"), "looping")
+                        if loops["reply"] >= self.cfg.loop_stop_threshold:
+                            result.status, result.detail = STUCK, LOOPING_DETAIL.format(n=loops["reply"])
+                            break
+                    else:
+                        steer(TRUNCATED_NUDGE, "truncated")
                     continue
                 nudges += 1
                 result.last_text = text
@@ -455,11 +535,33 @@ class AgentRunner:
                 continue
             nudges = 0
 
+            # A reply that hit the output limit ends in the middle of its last call. Some servers close the JSON
+            # anyway, so it looks complete but has lost arguments or the end of a value: never run it.
+            cut_off = turn.tool_calls[-1] if turn.finish_reason in CUT_OFF else None
+            cut_off_text = ""
+            if cut_off:
+                cut_off_text = cut_off_output(cut_off)
+                written = longest_text(cut_off)
+                unit = find_repetition(written)
+                if unit:
+                    loops[cut_off.name] = loops.get(cut_off.name, 0) + 1
+                    values = literals(written, 160)
+                    if book and values:
+                        book.missing.append(book.name_of(written, values[-1]))
+                    cut_off_text = "Error: " + loop_text(unit, f"This `{cut_off.name}` call",
+                                                         book.looping_advice() if book and values else "")
+                    transcript.write("looping", {"tool": cut_off.name, "unit": unit[:300]})
+                shorten_cut_off(cut_off)
+                messages[-1] = turn.as_message()
+
             done = False
             repeat_hits: list[tuple[str, int]] = []
             for call in turn.tool_calls:
                 if done:
                     output = "Skipped: the run is already complete."
+                elif call is cut_off:
+                    output = cut_off_text
+                    cut_offs[call.name] = cut_offs.get(call.name, 0) + 1
                 elif call.parse_error:
                     output = f"Error: {call.parse_error}. Raw arguments: {call.raw_arguments[:500]}"
                 elif call.name in controls:
@@ -472,11 +574,18 @@ class AgentRunner:
                 elif call.name not in tools:
                     output = f"Error: unknown tool {call.name!r}. Available: {', '.join(tools)}"
                 else:
-                    output = self._invoke(tools[call.name], ctx, call.arguments)
+                    problem, args = book.prepare(call.name, call.arguments) if book else (None, call.arguments)
+                    output = problem or self._invoke(tools[call.name], ctx, args)
+                    if book and not problem:
+                        output += book.observe(call.name, output)
                 tool_msg = {"role": "tool", "tool_call_id": call.id, "content": output}
                 messages.append(tool_msg)
                 transcript.write("message", {**tool_msg, "name": call.name})
-                if call.name not in controls:
+                if call is not cut_off and not output.startswith("Error"):
+                    cut_offs.pop(call.name, None)
+                    loops.pop(call.name, None)
+                    loops.pop("reply", None)
+                if call.name not in controls and call is not cut_off:   # cut-off calls are counted separately
                     key = (call.name, call.raw_arguments.strip(), output[:2000])
                     seen[key] = seen.get(key, 0) + 1
                     if seen[key] >= self.cfg.repeat_warning_threshold:
@@ -487,6 +596,20 @@ class AgentRunner:
                 break
 
             # ---- guard rails between turns
+            if book and len(book.missing) >= self.cfg.loop_stop_threshold:
+                result.status, result.missing_references = STUCK, list(dict.fromkeys(book.missing))
+                result.detail = ("Stuck: the model kept trying to write published values from memory: "
+                                 + ", ".join(result.missing_references))
+                break
+            if max(loops.values(), default=0) >= self.cfg.loop_stop_threshold:
+                result.status, result.detail = STUCK, LOOPING_DETAIL.format(n=max(loops.values()))
+                break
+            if sum(cut_offs.values()) >= self.cfg.repeat_stop_threshold:
+                result.status = STUCK
+                result.detail = (f"Stuck: {sum(cut_offs.values())} tool calls ({', '.join(cut_offs)}) were cut off at "
+                                 "the output-token limit (llm.max_tokens, or the gateway's own limit). The model keeps "
+                                 "writing too much in one call; split the task into smaller parts or raise the limit")
+                break
             worst = max(repeat_hits, key=lambda h: h[1], default=None)
             if worst and worst[1] >= self.cfg.repeat_stop_threshold:
                 result.status = STUCK
@@ -568,6 +691,9 @@ class AgentRunner:
         if checklist is not None:
             ctx.state["checklist"] = checklist
         task = build_task_message(issue, tasking, list(tools))
+        # Only what people wrote counts as a source for exact values, not the agents' own comments or plans.
+        reference_text = self.add_references(
+            ctx, tools, tasking, [issue.description, *(n.body for n in issue.notes if "🤖" not in n.body)], task)
         if test_permission is not None:
             task += "\n\n" + build_permission_section(test_permission, self.permission_label)
         if branch_context:
@@ -592,6 +718,7 @@ class AgentRunner:
                     plan_check(plan.text, True)
             if plan:
                 task += "\n\n" + plan.task_section()
+        task += reference_text
         if previous_handoff:
             task += ("\n\n## Notes from the previous attempt (it ran out of budget)\n"
                      f"{previous_handoff}\n\nThe repository is fresh; earlier changes were not kept.")
@@ -614,6 +741,13 @@ class AgentRunner:
             result.status = GAVE_UP
             result.detail = str(call.arguments.get("reason", "")).strip()
             result.questions = [str(q) for q in call.arguments.get("questions") or []]
+            return Control("Acknowledged.", True)
+
+        def on_request(call: ToolCall) -> Control:
+            problem, reason, questions = ctx.state["references"].request(call.arguments)
+            if problem:
+                return Control(problem, False)
+            result.status, result.detail, result.questions = GAVE_UP, reason, questions
             return Control("Acknowledged.", True)
 
         claims_left = [2 if self.cfg.check_claims else 0]
@@ -656,7 +790,8 @@ class AgentRunner:
             return Control("Verification failed and no attempts remain.", True)
 
         loop = self.run_loop(
-            messages=messages, tools=tools, controls={FINISH: on_finish, GIVE_UP: on_give_up}, ctx=ctx,
+            messages=messages, tools=tools, controls={FINISH: on_finish, GIVE_UP: on_give_up,
+                                                      **({REQUEST: on_request} if REQUEST in tools else {})}, ctx=ctx,
             transcript=transcript, max_iterations=tasking.max_iterations or self.cfg.max_iterations,
             model=tasking.model, temperature=tasking.temperature,
             metadata={"agent": self.agent_name, "role": "developer", "instance": self.instance_id,
@@ -668,7 +803,10 @@ class AgentRunner:
         result.iterations, result.usage = loop.iterations, loop.usage
         result.model, result.served_model = loop.model, loop.served_model
         metadata = {"agent": self.agent_name, "role": "developer", "instance": self.instance_id, "issue": issue.ref}
-        if loop.status in (EXHAUSTED, STUCK):
+        if loop.status == STUCK and loop.missing_references:      # only people can move this on
+            result.status = GAVE_UP
+            result.detail, result.questions = needs_reference(", ".join(loop.missing_references))
+        elif loop.status in (EXHAUSTED, STUCK):
             result.status, result.detail = EXHAUSTED, loop.detail
             result.handoff = self.handoff_note(loop, model=tasking.model, metadata=metadata, tools=tools)
         elif loop.status == ERROR:

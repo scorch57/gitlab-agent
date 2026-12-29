@@ -219,6 +219,27 @@ anything is written. The developer then pushes nothing and posts nothing, and on
 `agent::in-progress` and leaves a short "stopped" comment. The reviewer doesn't post the review, and it
 reviews that commit normally once the label is removed.
 
+## Reference data (`references`)
+
+Some tasks need published values that must be exact: Diffie-Hellman primes, standard tables, test vectors. Models
+can't recall these; they write something that looks right, or loop. For issues and follow-ups the developer:
+
+1. **Recognises them.** If the task mentions such data (`references.keywords`), the task message says so and links the
+   RFCs involved.
+2. **Never writes them from memory.** A `write_file`, `edit_file` or `run_command` containing a long number
+   (`min_digits`, 160) that isn't in the repository, the issue, a fetched document or a command's output is refused.
+3. **Fetches them safely.** `fetch_reference` reads text over HTTPS from `allowed_hosts` only. It sends no credentials
+   or project details, refuses query strings, private addresses and redirects to other hosts, and limits size and count.
+4. **Inserts them exactly.** Each value found gets an id. The model writes `{{ref:rfc7919-1}}` and the agent puts in
+   the digits, so nothing is copied by hand.
+5. **Asks people otherwise.** `request_reference`, or three failed attempts to make a value up, ends the run with a
+   comment naming what's needed and the `agent::needs-info` label (on a merge request: a comment). Paste the value in
+   a comment and remove the label; it's then available as `{{ref:issue-1}}`.
+
+Set `fetch: false` to always ask people. Limits: values shorter than `min_digits` aren't checked, and neither is what a
+script writes to a file itself. The allowlist covers `fetch_reference` only: with `runner.allow_shell`, commands can
+reach whatever the container can, so restrict its network if that matters to you.
+
 ## Related issues share a branch (`grouping`)
 
 Before starting an issue, the developer looks at its own open merge requests **in the same project**. If
@@ -418,11 +439,13 @@ Weaker or misconfigured models fail in recognisable ways, so the loop watches fo
 | `runner.consecutive_error_warning` (6) tool errors in a row | The model is told to stop and re-read the errors |
 | Budget running low (75% and 90% of `max_iterations` by default) | The model is told how many steps are left and to finish with what works, or explain what's blocking it |
 | A response cut off at the output-token limit | The model is told what happened and to write large files in smaller pieces |
+| A **tool call** cut off at that limit (often seen as a missing `path`, because the arguments after the long text are lost) | It's never run, even if it looks complete. The model is told the call was too long and to split it. After `runner.repeat_stop_threshold` (5) of these without the tool working in between, the round ends as **stuck** and names the output limit |
 | A **complete** tool call written as plain text (bare JSON, a ```` ```json ```` block, or `<tool_call>` tags) naming a real tool | It's run as a normal tool call, with the same checks (`runner.parse_text_tool_calls`) |
 | A partial or garbled text tool call, or one naming an unknown tool | The model is told to use the tool-calling interface. If the run ends this way with no changes, the issue is labelled `agent::failed` with a note that the **model's tool-calling setup** needs checking, not `agent::needs-info` |
 | `edit_file` can't find its text | The error says if the change is already in the file, or shows the closest matching lines to copy from |
 | The model stops without calling `finish` | Its changes **must still pass** the tasking `verify` commands, or no merge request is opened |
 | In a follow-up, the model tries to `give_up` because of build/lint/test errors in its own code | The first `give_up` is refused with step-by-step "fix your errors" guidance; a second one (ideally quoting a genuinely unclear requirement) is accepted (`followup.challenge_first_give_up`) |
+| A reply that repeats the same text until the output limit | It's reported to the model as a loop, not as "too long", and dropped from the conversation. After `runner.loop_stop_threshold` (3) the round ends as **stuck**, or asks people when it was looping on a published value (see [Reference data](#reference-data-references)) |
 
 With `verify` commands configured, the agent also gets a **`run_checks`** tool that runs them and returns a
 short pass/fail report with the first errors, with build noise removed.

@@ -94,6 +94,77 @@ def test_cut_off_and_text_tool_calls_are_explained_to_the_model(build, gitlab, t
     assert any("wrote a tool call as plain text" in m for m in user_msgs)
 
 
+LONG = "\n".join(f"x{i} = {i * 37}" for i in range(1500))     # long, but not repeating itself
+
+
+def cut(*calls):
+    """A reply that hit the output limit inside its last tool call, with the JSON closed by the server."""
+    return {"tool_calls": list(calls), "finish_reason": "length"}
+
+
+def tool_outputs(request) -> list[str]:
+    return [m["content"] for m in request["messages"] if m["role"] == "tool"]
+
+
+def test_cut_off_tool_call_is_explained_and_not_blamed_on_the_path(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Add calc")
+    big = LONG
+    service, *_, llm = build([
+        cut(("write_file", {"content": big})),            # vLLM + Gemma: `path` comes last, so it's what gets lost
+        [("write_file", {"path": "calc.py", "content": "x = 1\n"})],
+        [("finish", {"summary": "done", "commit_message": "feat: calc"})],
+    ])
+    (outcome,) = service.run_once()
+    assert outcome.status == "mr_opened"
+    out = tool_outputs(llm.requests[1])[-1]
+    assert "output limit" in out and "was not run" in out and "positional argument" not in out
+    call = [m for m in llm.requests[1]["messages"] if m["role"] == "assistant"][-1]["tool_calls"][0]
+    assert len(call["function"]["arguments"]) < 1000      # the lost text isn't sent back every turn
+
+
+def test_cut_off_tool_call_is_never_run_even_if_it_looks_complete(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Add calc")
+    service, *_, llm = build([
+        cut(("write_file", {"path": "calc.py", "content": "x = 1\n"}),       # complete: only the last one is cut
+            ("write_file", {"path": "calc.p", "content": "half a fi"})),
+        cut(("write_file", '{"path": "other.py", "content": "hal')),          # left unparsable by the server
+        [("finish", {"summary": "done", "commit_message": "feat: calc"})],
+    ])
+    (outcome,) = service.run_once()
+    assert outcome.status == "mr_opened"
+    files = git("ls-tree", "-r", "--name-only", gitlab.mrs[-1]["source_branch"],
+                cwd=gitlab.projects[1]["http_url_to_repo"]).split()
+    assert "calc.py" in files and "calc.p" not in files and "other.py" not in files
+    first = tool_outputs(llm.requests[1])
+    assert first[0].startswith(("Created", "Overwrote")) and "was not run" in first[1]
+    assert "was not run" in tool_outputs(llm.requests[2])[-1]
+
+
+def test_repeated_cut_off_calls_stop_the_run_with_the_real_reason(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Add calc")
+    look = [("read_file", {"path": "README.md"})]         # looking around in between doesn't reset the count
+    script = [cut(("write_file", {"content": LONG})), look, cut(("edit_file", {"new_string": LONG})),
+              cut(("write_file", {"content": LONG})), look, cut(("write_file", {"content": LONG})),
+              cut(("write_file", {"content": LONG})), HANDOFF]
+    service, *_, llm = build(script)
+    (outcome,) = service.run_once()
+    assert outcome.status == "failed" and "output-token limit" in outcome.detail
+    assert len(llm.requests) == 8                         # 7 turns + the hand-off note
+    assert "agent::needs-info" not in gitlab.issues[(1, 1)]["labels"]
+
+
+def test_missing_arguments_say_what_arrived(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Add calc")
+    service, *_, llm = build([
+        [("edit_file", {"new_string": "x = 1\n"})],       # garbled by the server, not cut off
+        [("write_file", {"path": "calc.py", "content": "x = 1\n"})],
+        [("finish", {"summary": "done", "commit_message": "feat: calc"})],
+    ])
+    service.run_once()
+    out = tool_outputs(llm.requests[1])[-1]
+    assert "`path`, `old_string` did not arrive" in out and "`new_string` (6 characters)" in out
+
+
 def test_well_formed_text_tool_calls_are_run(build, gitlab, tmp_path):
     gitlab.add_issue(1, 1, "Add calc")
     service, *_, llm = build([

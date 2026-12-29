@@ -120,6 +120,7 @@ runner:
   budget_warning_fractions: [0.75, 0.9] # tell the model how much budget is left
   repeat_warning_threshold: 3           # identical tool call + result this often: warn
   repeat_stop_threshold: 5              # ...this often: end the round as stuck (with a hand-off note)
+  loop_stop_threshold: 3                # replies that repeat themselves until the output limit: end the round after this many
   consecutive_error_warning: 6
   handoff_on_exhaustion: true           # out of budget/stuck: write a hand-off note for humans and the next try
   check_claims: true                    # refuse a finish naming files (in backticks) that don't exist
@@ -139,6 +140,14 @@ runner:
   command_env: {}
   passthrough_env: []
   keep_workspaces: false
+
+references:                 # published values that must be exact: primes, tables, test vectors (README "Reference data")
+  enabled: true
+  guard: true               # refuse writes with long numbers that aren't in the repo, issue, a fetched document or command output
+  min_digits: 160
+  fetch: true               # offer fetch_reference: HTTPS text from these hosts only; false = always ask people
+  allowed_hosts: ["www.rfc-editor.org", "datatracker.ietf.org", "www.ietf.org", "www.iana.org"]
+  max_fetches: 10           # per run
 
 planning:                   # optional: a separate planning model (read-only exploration, then a written plan)
   model: null               # e.g. planner-large; null = no planning step. Per project: `planner_model:` in config.yaml

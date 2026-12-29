@@ -187,6 +187,8 @@ class RunnerSection(BaseModel):
     # threshold the round ends as "stuck" (with a hand-off note) instead of burning the budget.
     repeat_warning_threshold: int = 3
     repeat_stop_threshold: int = 5
+    # Replies that hit the output limit while repeating themselves: after this many the round ends as "stuck".
+    loop_stop_threshold: int = Field(default=3, ge=1)
     # Warn when this many tool calls in a row returned errors.
     consecutive_error_warning: int = 6
     # When a round runs out of budget or gets stuck, ask the model for a short hand-off note
@@ -260,6 +262,23 @@ class PlanningSection(BaseModel):
     max_iterations: int = Field(default=15, ge=1)   # read-only exploration turns for the planner
     max_plan_chars: int = 8000
     temperature: float | None = None
+
+
+class ReferencesSection(BaseModel):
+    """Developer: published values that must be exact, such as primes and test vectors (see agent/references.py)."""
+    enabled: bool = True
+    guard: bool = True                   # refuse writes with long numbers that don't come from any source
+    min_digits: int = Field(default=160, ge=64)   # numbers from this length on are checked and get an id
+    fetch: bool = True                   # offer `fetch_reference`: HTTPS GET of text from the hosts below only
+    allowed_hosts: list[str] = Field(default_factory=lambda: [
+        "www.rfc-editor.org", "datatracker.ietf.org", "www.ietf.org", "www.iana.org"])
+    max_fetches: int = Field(default=10, ge=0)    # per run
+    max_bytes: int = 2_000_000
+    timeout_seconds: int = 20
+    # Words in the task that mean it probably needs such data; the task message then says where to look.
+    keywords: list[str] = Field(default_factory=lambda: [
+        "ffdhe", "modp", "safe prime", "prime value", "primes", "modulus", "s-box", "sbox", "round constant",
+        "curve parameter", "domain parameter", "test vector", "known-answer", "known answer test"])
 
 
 class SkillsSection(BaseModel):
@@ -584,6 +603,7 @@ class Config(BaseModel):
     learning: LearningSection = Field(default_factory=LearningSection)
     auto_retry: AutoRetrySection = Field(default_factory=AutoRetrySection)
     skills: SkillsSection = Field(default_factory=SkillsSection)
+    references: ReferencesSection = Field(default_factory=ReferencesSection)
     planning: PlanningSection = Field(default_factory=PlanningSection)
     manager: ManagerSection = Field(default_factory=ManagerSection)
     decisions: DecisionsSection = Field(default_factory=DecisionsSection)
