@@ -801,9 +801,14 @@ always wins.
 | `manager.plan` | the manager's planning runs |
 | `decisions` | the decision model; only an explicit `decisions` rule changes it |
 
-**What the gateway is asked.** `GET /v1/models` for the names; LiteLLM's `/model_group/info` for each model's
-`max_input_tokens`, `supports_function_calling` and `mode`; and `/model/info` for an `agent_tags` field in a
-model's `model_info` (often admin-only; a refusal is fine). Results are kept for `refresh_minutes` (30).
+**What the gateway is asked.** `GET /v1/models` for the names this key may call; LiteLLM's `/model_group/info`
+for each model's `max_input_tokens`, `supports_function_calling` and `mode`; and `/model/info` for an
+`agent_tags` field in a model's `model_info` (often admin-only; a refusal is fine). Results are kept for
+`refresh_minutes` (30). A model the info endpoints know but `/v1/models` doesn't list is shown but never picked.
+LiteLLM reports `supports_function_calling: false` for every model it has no data on (most self-hosted ones), so
+only `true` is believed; otherwise the probe decides, or `tools: false` in the rules rules a model out. A model
+whose server is down fails its probe within `probe_timeout_seconds` (60) and is passed over; with several models
+sharing one GPU host, only the one being served passes.
 
 **The rules file** is `models.yaml` in the tasking folder (`model_selection.rules_file`); see
 `tasking/models.example.yaml`. Under `models:`, give facts the gateway doesn't: `tags`, `context_tokens`,
@@ -818,8 +823,9 @@ model's `model_info` (often admin-only; a refusal is fine). Results are kept for
 | `tools` | needs tool calling (default true; false for `decisions`) |
 | `probe` | try a tool call before using a model (default `model_selection.probe`) |
 
-A model is passed over if it is excluded, isn't a chat model, lacks a required tag or has an avoided one, can't
-call tools, or has a smaller window than the step needs. The rest are ranked by the explicit list, then preferred
+A model is passed over if it is excluded, isn't offered to this key, isn't a chat model (a `decisions`-mode
+model is accepted only for the `decisions` step), lacks a required tag or has an avoided one, can't call tools,
+or has a smaller window than the step needs. The rest are ranked by the explicit list, then preferred
 tags, then the configured model, then the larger window. Each in turn is probed with a tool call (cached), and the
 first that passes is used. If none does, the configured model is used and the log says why.
 

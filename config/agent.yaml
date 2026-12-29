@@ -187,6 +187,7 @@ model_selection:            # optional: choose the model per step from the gatew
   rules_file: models.yaml   # in the tasking folder; see tasking/models.example.yaml
   refresh_minutes: 30       # how long the catalog and probe results are kept
   probe: true               # try a tool call with a candidate before using it
+  probe_timeout_seconds: 60 # a candidate slower than this to answer the probe counts as down
   use_gateway_info: true    # also read LiteLLM's /model_group/info and /model/info
 
 tasking:

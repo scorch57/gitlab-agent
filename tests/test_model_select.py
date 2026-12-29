@@ -33,7 +33,9 @@ def rules(cfg, data) -> Path:
 
 def gateway(llm, ids=("big", "small", "embed", "notools", "coding-agent"), groups=GROUPS, info=INFO):
     llm.model_ids, llm.group_info, llm.model_info = list(ids), groups, info
-    llm.probe = lambda model: [("report_check", {"code": "amber-7319"})]
+    # `notools` can't call tools: it answers the probe in text
+    llm.probe = lambda model: ("I can't call tools." if model == "notools"
+                               else [("report_check", {"code": "amber-7319"})])
 
 
 def selector(cfg):
@@ -54,7 +56,8 @@ def test_catalog_merges_gateway_info_custom_tags_and_rules(build):
     cat = selector(cfg).catalog()
     assert cat["big"].context == 120000 and cat["big"].tools is True and cat["big"].tags == {"large", "local"}
     assert cat["small"].context == 16000 and cat["small"].tags == {"small", "local", "cheap"}   # rules win on facts
-    assert cat["embed"].mode == "embedding" and cat["notools"].tools is False
+    assert cat["embed"].mode == "embedding"
+    assert cat["notools"].tools is None              # LiteLLM's false only means "no data": the probe decides
     assert cat["notools"].tags == {"pattern"} and "pattern" not in cat["big"].tags
     assert cat["coding-agent"].exclude and cat["alias-only"].tags == {"large"}
     assert cat["big"].sources == ["models", "model_group/info", "model/info"]
@@ -96,7 +99,8 @@ def test_filters_and_preferences(build):
     assert sel.model == "big" and "preferred tags large" in sel.reason and "window 120,000" in sel.reason
     why = dict(sel.rejected)
     assert why["small"] == "window 32,768 < 60,000" and why["embed"] == "a embedding model"
-    assert why["notools"] == "no tool calling" and why["coding-agent"] == "excluded in the rules"
+    assert "notools" not in why                        # ranked below big, so never probed
+    assert why["coding-agent"] == "excluded in the rules"
     assert s.select("reviewer.review").model == "big"
     m = s.select("manager.plan")
     assert m.model is None and "configured model" in m.reason and dict(m.rejected)["big"] == "has tag local"
@@ -109,7 +113,7 @@ def test_an_explicit_model_list_is_tried_in_order(build):
     rules(cfg, {"steps": {"developer.execute": {"models": ["missing", "notools", "sm*", "big"], "min_context": 0}}})
     sel = selector(cfg).select("developer.execute")
     assert sel.model == "small" and sel.reason == "#3 in the step's model list"
-    assert dict(sel.rejected) == {"notools": "no tool calling"}
+    assert list(dict(sel.rejected)) == ["notools"]
 
 
 def test_the_configured_model_wins_a_tie(build):
@@ -276,3 +280,63 @@ def test_the_manager_plans_with_the_chosen_model(build, gitlab, tmp_path):
     rules(cfg, {"steps": {"manager.plan": {"models": ["big"]}}})
     (o,) = service.run_once()
     assert o.created == ["#1"] and set(chat_models(llm)) == {"big"}
+
+
+
+def test_tools_false_in_the_rules_is_a_hard_no(build):
+    *_, cfg, llm = build([], **ON)
+    gateway(llm)
+    rules(cfg, {"models": {"big": {"tools": False}}, "steps": {"default": {"prefer": ["large"], "min_context": 0}}})
+    sel = selector(cfg).select("developer.execute")
+    assert sel.model != "big" and dict(sel.rejected)["big"] == "no tool calling" and "big" not in llm.probed
+
+
+def test_gateway_true_is_taken(build):
+    *_, cfg, llm = build([], **ON)
+    gateway(llm)
+    assert selector(cfg).catalog()["big"].tools is True
+
+
+def test_models_not_listed_for_this_key_are_never_picked(build, capsys):
+    *_, cfg, llm = build([], **ON)
+    gateway(llm, ids=("small",))                       # big is in the info endpoints only
+    rules(cfg, {"steps": {"default": {"prefer": ["large"], "min_context": 0}}})
+    sel = selector(cfg).select("developer.execute")
+    assert sel.model == "small" and dict(sel.rejected)["big"] == "not in /v1/models for this key"
+    assert "big" not in llm.probed
+    cmd_models(cfg, argparse.Namespace(no_probe=True, all_steps=False))
+    assert "tags large, local; not in /v1/models" in capsys.readouterr().out
+
+
+def test_a_decision_mode_model_is_only_for_the_decisions_step(build):
+    *_, cfg, llm = build([], **ON)
+    gateway(llm, ids=("big", "judge"), groups=GROUPS[:1] + [{"model_group": "judge", "mode": "decisions"}])
+    rules(cfg, {"models": {"judge": {"tags": ["decisions", "large"]}},
+                "steps": {"default": {"prefer": ["large"], "min_context": 0}, "decisions": {"require": ["decisions"]}}})
+    s = selector(cfg)
+    assert s.select("decisions").model == "judge"
+    sel = s.select("developer.execute")
+    assert sel.model == "big" and dict(sel.rejected)["judge"] == "a decisions model"
+
+
+def test_probes_use_a_short_timeout_without_retries(build):
+    *_, cfg, llm = build([], model_selection__probe_timeout_seconds=7, llm__max_retries=3, **ON)
+    gateway(llm)
+    rules(cfg, {"steps": {"default": {"prefer": ["large"], "min_context": 0}}})
+    s = selector(cfg)
+    assert s.probe_llm.client.timeout == 7 and s.probe_llm.client.max_retries == 0
+    assert s.llm.client.timeout == cfg.llm.timeout_seconds and s.llm.client.max_retries == 3   # the work keeps its own
+    used = []
+    real = s.probe_llm.chat
+    s.probe_llm.chat = lambda *a, **k: used.append(k.get("model")) or real(*a, **k)
+    s.llm.chat = lambda *a, **k: (_ for _ in ()).throw(AssertionError("probe used the normal client"))
+    assert s.select("developer.execute").model == "big" and used == ["big"]
+
+
+def test_a_model_whose_server_is_down_fails_its_probe(build):
+    *_, cfg, llm = build([], **ON)
+    gateway(llm)
+    llm.probe = lambda model: (500, {"error": "backend down"}) if model == "big" else [("report_check", {"code": "amber-7319"})]
+    rules(cfg, {"steps": {"default": {"prefer": ["large", "small"], "min_context": 0}}})
+    sel = selector(cfg).select("developer.execute")
+    assert sel.model == "small" and dict(sel.rejected)["big"].startswith("probe failed: InternalServerError")

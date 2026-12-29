@@ -540,6 +540,8 @@ class FakeLLM(_Server):
             step = self.script.pop(0) if self.script else "I'm done."
         if callable(step):
             step = step(req)
+        if isinstance(step, tuple) and len(step) == 2 and isinstance(step[0], int):
+            return step             # (status, body): an HTTP error from the gateway
         if isinstance(step, dict):  # {"content": ..., "finish_reason": ...} for raw responses (e.g. cut off)
             message = {"role": "assistant", "content": step.get("content")}
             if step.get("tool_calls"):
@@ -601,4 +603,5 @@ class _LLMHandler(_JSONHandler):
         req = self._body()
         app.requests.append(req)
         app.headers.append(dict(self.headers))
-        self._send(200, app.next_response(req))
+        out = app.next_response(req)
+        self._send(*out) if isinstance(out, tuple) else self._send(200, out)

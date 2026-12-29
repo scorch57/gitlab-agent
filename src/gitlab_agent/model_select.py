@@ -18,9 +18,11 @@ don't cover, or with no usable candidate, keeps the configured model.
 What the gateway is asked (each is optional; a gateway that doesn't answer one is simply not asked again until
 the next refresh):
 
-* `GET <base_url>/models`: the names (OpenAI API).
+* `GET <base_url>/models`: the names this key may call (OpenAI API). A model the info endpoints list but this
+  doesn't (another key's, or not active) is shown but never picked.
 * `GET <root>/model_group/info`: LiteLLM's capabilities per model (max_input_tokens, supports_function_calling,
-  mode). `<root>` is base_url without a trailing /v1.
+  mode). `<root>` is base_url without a trailing /v1. LiteLLM reports `supports_function_calling: false` for any
+  model it has no data on, so only `true` is taken from it; the probe (or `tools:` in the rules) decides the rest.
 * `GET <root>/model/info`: LiteLLM's per-deployment `model_info`, where `agent_tags` (a list or a comma-separated
   string) labels a model for these rules. Often admin-only; a refusal is fine.
 
@@ -68,6 +70,8 @@ ROLE_STEPS = {
     "manager": ("manager.plan", "decisions"),
 }
 STEP_FALLBACK = {"developer.followup": "developer.execute"}
+CHAT_MODES = ("chat", "completion", "responses")
+DECISION_MODES = CHAT_MODES + ("decisions", "systemone")
 
 
 @dataclass
@@ -81,6 +85,11 @@ class ModelInfo:
     exclude: bool = False
     sources: list[str] = field(default_factory=list)
 
+    @property
+    def offered(self) -> bool:
+        """Listed by /v1/models (callable with this key), or named only in the rules (an alias the list omits)."""
+        return "models" in self.sources or self.sources == ["rules"]
+
     def describe(self) -> str:
         bits = [f"context {self.context:,}" if self.context else "context ?",
                 "tools" if self.tools else "no tools" if self.tools is False else "tools ?"]
@@ -90,6 +99,8 @@ class ModelInfo:
             bits.append("tags " + ", ".join(sorted(self.tags)))
         if self.exclude:
             bits.append("excluded")
+        if not self.offered:
+            bits.append("not in /v1/models")
         return "; ".join(bits)
 
 
@@ -237,8 +248,8 @@ def fetch_catalog(gw: Gateway, use_info: bool = True) -> tuple[dict[str, ModelIn
         e.sources.append("model_group/info")
         e.context = _int(g.get("max_input_tokens")) or e.context
         e.max_output = _int(g.get("max_output_tokens")) or e.max_output
-        if g.get("supports_function_calling") is not None:
-            e.tools = bool(g["supports_function_calling"])
+        if g.get("supports_function_calling"):
+            e.tools = True                     # LiteLLM says false for any model it has no data on: not a "no"
         e.mode = g.get("mode") or e.mode
         e.tags |= set(_as_list(g.get("agent_tags")))
 
@@ -254,8 +265,8 @@ def fetch_catalog(gw: Gateway, use_info: bool = True) -> tuple[dict[str, ModelIn
             e.sources.append("model/info")
         e.tags |= set(_as_list(info.get("agent_tags")))
         e.context = e.context or _int(info.get("max_input_tokens"))
-        if e.tools is None and info.get("supports_function_calling") is not None:
-            e.tools = bool(info["supports_function_calling"])
+        if info.get("supports_function_calling"):
+            e.tools = True
         e.mode = e.mode or info.get("mode")
     return cat, notes
 
@@ -297,6 +308,20 @@ class ModelSelector:
         self._rules_mtime: float | None = None
         self._probes: dict[str, tuple[float, bool, str]] = {}
         self._last: dict[str, str] = {}
+        self._probe_llm: Any = None
+
+    @property
+    def probe_llm(self) -> Any:
+        """The chat client with a short timeout and no retries, so a model whose server is down fails fast."""
+        if self._probe_llm is None:
+            client = getattr(self.llm, "client", None)
+            if client is not None and hasattr(client, "with_options"):
+                from .llm import LLMClient
+                self._probe_llm = LLMClient(self.llm.cfg, client.with_options(
+                    timeout=self.ms.probe_timeout_seconds, max_retries=0))
+            else:
+                self._probe_llm = self.llm
+        return self._probe_llm
 
     @property
     def rules_path(self) -> Path:
@@ -331,7 +356,7 @@ class ModelSelector:
         if self.llm is None:
             return True, "not probed"
         from .toolcheck import probe_tool_call
-        p = probe_tool_call(self.llm, name, self.cfg.runner.parse_text_tool_calls)
+        p = probe_tool_call(self.probe_llm, name, self.cfg.runner.parse_text_tool_calls)
         ok = p.works
         why = "tool call works" if p.status == "ok" else ("tool calls only as text" if ok else
                                                            f"probe failed: {p.detail[:160]}")
@@ -383,7 +408,9 @@ class ModelSelector:
             why = ""
             if m.exclude:
                 why = "excluded in the rules"
-            elif m.mode and m.mode not in ("chat", "completion", "responses"):
+            elif not m.offered:
+                why = "not in /v1/models for this key"
+            elif m.mode and m.mode not in (DECISION_MODES if step == "decisions" else CHAT_MODES):
                 why = f"a {m.mode} model"
             elif missing := [t for t in rule.require if t not in m.tags]:
                 why = "lacks tag " + ", ".join(missing)

@@ -584,6 +584,7 @@ class ModelSelectionSection(BaseModel):
     rules_file: str = "models.yaml"      # in agent.tasking_dir unless absolute
     refresh_minutes: int = Field(default=30, ge=1)   # how long the catalog and probe results are kept
     probe: bool = True                   # try a tool call with a candidate before using it
+    probe_timeout_seconds: int = Field(default=60, ge=5)   # a probe slower than this counts as down
     use_gateway_info: bool = True        # also read LiteLLM's /model_group/info and /model/info
 
 
