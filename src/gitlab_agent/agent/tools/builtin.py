@@ -56,9 +56,26 @@ def read_file(ctx: ToolContext, path: str, start_line: int = 1, end_line: int | 
     end = min(end_line or len(lines), len(lines))
     body = "\n".join(f"{i:>6}\t{lines[i - 1]}" for i in range(start, end + 1))
     header = f"{path} (lines {start}-{end} of {len(lines)})\n"
+    limit = ctx.max_output_chars
+    if len(body) > limit and end > start:
+        # Name the lines left out: "lines 1-320 of 320" over a silent gap makes a model think code is missing.
+        rows, head, used = body.split("\n"), 0, 0
+        while head < len(rows) - 1 and used + len(rows[head]) + 1 <= limit * 0.6:
+            used += len(rows[head]) + 1
+            head += 1
+        tail = len(rows)
+        while tail > head + 1 and used + len(rows[tail - 1]) + 1 <= limit:
+            used += len(rows[tail - 1]) + 1
+            tail -= 1
+        if head and tail > head:
+            first, last = start + head, start + tail - 1
+            gap = (f"... [lines {first}-{last} truncated: they are in the file but too long to show here; read them with "
+                   f"start_line={first}, end_line={last}] ...")
+            return (f"{path} (lines {start}-{end} of {len(lines)}, without {first}-{last})\n"
+                    + "\n".join([*rows[:head], "", gap, "", *rows[tail:]]))
     from .base import truncate
 
-    return header + truncate(body, ctx.max_output_chars)
+    return header + truncate(body, limit)
 
 
 def write_file(ctx: ToolContext, path: str, content: str) -> str:

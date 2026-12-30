@@ -471,6 +471,8 @@ class AgentRunner:
         loops: dict[str, int] = {}      # the same, for those that were repeating themselves
         book: ReferenceBook | None = ctx.state.get("references")
         last_prompt_tokens = 0
+        if book and (note := book.correct_files()):      # restored work of an earlier attempt can be wrong
+            messages[-1] = {**messages[-1], "content": f"{messages[-1]['content']}\n\n{note}"}
 
         def steer(text: str, kind: str) -> None:
             msg = {"role": "user", "content": text}
@@ -546,8 +548,8 @@ class AgentRunner:
                 if unit:
                     loops[cut_off.name] = loops.get(cut_off.name, 0) + 1
                     values = literals(written, 160)
-                    if book and values:
-                        book.missing.append(book.name_of(written, values[-1]))
+                    if book and values and not book.find(name := book.name_of(written, values[-1])):
+                        book.missing.append(name)
                     cut_off_text = "Error: " + loop_text(unit, f"This `{cut_off.name}` call",
                                                          book.looping_advice() if book and values else "")
                     transcript.write("looping", {"tool": cut_off.name, "unit": unit[:300]})
@@ -578,6 +580,8 @@ class AgentRunner:
                     output = problem or self._invoke(tools[call.name], ctx, args)
                     if book and not problem:
                         output += book.observe(call.name, output)
+                        if call.name in ("write_file", "edit_file", "run_command") and (note := book.correct_files()):
+                            output += "\n\n" + note
                 tool_msg = {"role": "tool", "tool_call_id": call.id, "content": output}
                 messages.append(tool_msg)
                 transcript.write("message", {**tool_msg, "name": call.name})
@@ -600,6 +604,10 @@ class AgentRunner:
                 result.status, result.missing_references = STUCK, list(dict.fromkeys(book.missing))
                 result.detail = ("Stuck: the model kept trying to write published values from memory: "
                                  + ", ".join(result.missing_references))
+                break
+            if book and book.needless_requests >= self.cfg.repeat_stop_threshold:
+                result.status = STUCK
+                result.detail = "Stuck: the model kept asking for reference data it already has"
                 break
             if max(loops.values(), default=0) >= self.cfg.loop_stop_threshold:
                 result.status, result.detail = STUCK, LOOPING_DETAIL.format(n=max(loops.values()))
@@ -738,6 +746,10 @@ class AgentRunner:
         verify_left = [tasking.max_verify_attempts]
 
         def on_give_up(call: ToolCall) -> Control:
+            book = ctx.state.get("references")
+            questions = " ".join(str(q) for q in call.arguments.get("questions") or [])
+            if book and not book.needless_requests and (problem := book.needless(questions)):
+                return Control(problem, False)
             result.status = GAVE_UP
             result.detail = str(call.arguments.get("reason", "")).strip()
             result.questions = [str(q) for q in call.arguments.get("questions") or []]

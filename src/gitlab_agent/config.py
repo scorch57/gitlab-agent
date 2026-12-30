@@ -441,6 +441,16 @@ class ReviewSection(BaseModel):
     labels: ReviewLabels = Field(default_factory=ReviewLabels)
 
 
+class AnswersSection(BaseModel):
+    """Manager: answer the developer agent's questions (needs-info issues, "I need help" on its merge requests)."""
+    # references = only published values, looked up in the official document (no model);
+    # facts = also questions whose answer is written in the repository, goal, issue or an allowed site (quotes are
+    # checked before posting); off = never. Everything else waits for a person.
+    mode: Literal["off", "references", "facts"] = "facts"
+    max_per_item: int = Field(default=2, ge=1)       # answers per issue or merge request, then people take over
+    max_iterations: int = Field(default=15, ge=1)
+
+
 class ManagerSection(BaseModel):
     """Settings for ``agent.role: manager`` (the project manager; see manager/).
 
@@ -462,6 +472,13 @@ class ManagerSection(BaseModel):
     max_open_created_issues: int = Field(default=6, ge=0)   # per goal; no new issues while this many are open
     min_interval_minutes: int = Field(default=30, ge=0)     # never run a goal more often than this
     recheck_hours: float = Field(default=24, ge=0)          # run even with no changes after this long (0 = never)
+    # Before creating an issue, ask in a separate model call whether an existing one already covers the work.
+    duplicate_check: bool = True
+    # Open issues that an older one already covers, whoever wrote them. Each issue is judged once:
+    #   close = label it, name the original in a comment and close it (only labelled and commented on when work on it
+    #   has started, another issue depends on it, or the original is closed); flag = never close; off = don't look.
+    duplicate_issues: Literal["close", "flag", "off"] = "close"
+    duplicate_label: str = "agent-pm::duplicate"
     max_issue_list: int = 150          # issues listed in the task message
     max_iterations: int = Field(default=30, ge=1)
     model: str | None = None           # default: llm.model (tasking config.yaml `model:` wins)
@@ -478,6 +495,7 @@ class ManagerSection(BaseModel):
     obsolete_issues: Literal["close", "flag", "off"] = "close"
     obsolete_label: str = "agent-pm::obsolete"
     max_issue_changes_per_cycle: int = Field(default=5, ge=0)
+    answers: AnswersSection = Field(default_factory=AnswersSection)
 
 
 class DecisionGate(BaseModel):

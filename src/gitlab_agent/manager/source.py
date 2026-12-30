@@ -8,6 +8,8 @@ from typing import Any
 from ..config import Config
 from ..forge.base import Issue
 from ..state import StateStore
+from .answers import Question, find_questions
+from .duplicates import DuplicateReview, find_reviews
 from .prompts import approval_request
 from .goals import Goal, ManagerState, depends_on, fingerprint, load_goals, now
 
@@ -93,8 +95,12 @@ class ManagerSource:
         issues = self.forge.list_project_issues(goals[0].project_id, state="all")
         return goals, issues
 
-    def find_work(self, active: set[str], limit: int) -> list[Goal]:
+    def find_work(self, active: set[str], limit: int) -> list[Goal | Question | DuplicateReview]:
+        """Goals due for a planning cycle; before those the developer's open questions, because it is waiting for them,
+        and possible duplicates, so that planning sees a clean list."""
         ready: list[Goal] = []
+        questions: list[Question] = []
+        reviews: list[DuplicateReview] = []
         t = now()
         for project in self.cfg.manager.projects:
             try:
@@ -107,6 +113,13 @@ class ManagerSource:
                          self.cfg.manager.goal_file)
                 continue
             self.release_unblocked(issues)
+            try:
+                questions += [q for q in find_questions(self.cfg, self.forge, self.store, goals, issues)
+                              if q.ref not in active]
+            except Exception:
+                log.exception("Could not look for questions in %s", project)
+            asked = {q.ref for q in questions}
+            reviews += [r for r in find_reviews(self.cfg, self.store, goals, issues) if r.ref not in active | asked]
             for goal in goals:
                 if goal.ref in active:
                     continue
@@ -119,7 +132,7 @@ class ManagerSource:
                 if why:
                     log.info("%s: planning cycle due (%s)", goal.ref, why)
                     ready.append(goal)
-        return ready[:limit]
+        return [*questions, *reviews, *ready][:limit]
 
     def goal(self, project: str | int, iid: int) -> Goal | None:
         """For ``gitlab-agent process <project> <iid>``: 0 = the project goal, otherwise a milestone iid."""

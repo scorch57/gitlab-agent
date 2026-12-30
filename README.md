@@ -224,16 +224,19 @@ reviews that commit normally once the label is removed.
 Some tasks need published values that must be exact: Diffie-Hellman primes, standard tables, test vectors. Models
 can't recall these; they write something that looks right, or loop. For issues and follow-ups the developer:
 
-1. **Recognises them.** If the task mentions such data (`references.keywords`), the task message says so and links the
-   RFCs involved.
+1. **Recognises them.** If the task mentions such data (`references.keywords`), the RFCs involved are fetched before the run
+   starts, and the task message lists each value under the name the task uses (`MODP_16`: write `{{ref:issue-2}}`).
 2. **Never writes them from memory.** A `write_file`, `edit_file` or `run_command` containing a long number
-   (`min_digits`, 160) that isn't in the repository, the issue, a fetched document or a command's output is refused.
+   (`min_digits`, 160) that isn't in the last commit, the issue, a fetched document or a command's output is refused.
+   If the constant's name matches exactly one published or pasted value, the write goes through and the digits are
+   replaced with the exact ones; this also repairs unfinished work from an earlier attempt. Wrong values that are
+   already committed are reported, not changed, and so are committed values that a rewrite dropped.
 3. **Fetches them safely.** `fetch_reference` reads text over HTTPS from `allowed_hosts` only. It sends no credentials
    or project details, refuses query strings, private addresses and redirects to other hosts, and limits size and count.
 4. **Inserts them exactly.** Each value found gets an id. The model writes `{{ref:rfc7919-1}}` and the agent puts in
-   the digits, so nothing is copied by hand.
+   the digits, so nothing is copied by hand. A name works too: `{{ref:MODP_16}}`.
 5. **Asks people otherwise.** `request_reference`, or three failed attempts to make a value up, ends the run with a
-   comment naming what's needed and the `agent::needs-info` label (on a merge request: a comment). Paste the value in
+   comment naming what's needed (never a value it already has) and the `agent::needs-info` label (on a merge request: a comment). Paste the value in
    a comment and remove the label; it's then available as `{{ref:issue-1}}`.
 
 Set `fetch: false` to always ask people. Limits: values shorter than `min_digits` aren't checked, and neither is what a
@@ -605,7 +608,11 @@ Write a goal as the outcome plus acceptance criteria (see `tasking-manager/`).
 
 * at most `max_new_issues_per_cycle` per cycle, and no new ones while `max_open_created_issues` of its
   own issues for the goal are open, so it plans a few steps ahead instead of dumping a backlog;
-* no duplicates: a title that matches an existing issue, open or closed, is refused;
+* no duplicates (`duplicate_check`): titles that say the same thing are refused, and otherwise a separate, short
+  model call sees the proposal next to the project's issues and says whether one already covers it. An open issue
+  always blocks the new one, also when it is stuck or waiting for information; the manager then raises it under
+  the status issue's questions instead. For a closed one it has to name it (`follow_up_of`) and say what is
+  `still_missing`. If the check can't be answered, nothing is created that cycle;
 * descriptions must be substantial; `agent::*` and `agent-pm::*` labels are dropped (and with
   `allowed_labels` set, anything not in it, except group labels);
 * every created issue gets `agent-pm::created` plus `manager.labels`, and a hidden marker naming its goal.
@@ -657,6 +664,39 @@ When it wants to change something it can't, it says so under `questions` in the 
 `manager.obsolete_issues` chooses the behaviour: `close` (default; reopen if it was wrong), `flag` (it only adds
 `agent-pm::obsolete` and a comment for a maintainer to confirm and close) or `off` (no tools). Each cycle the task
 message also lists open issues with very similar titles as candidates for one being obsolete.
+
+### Closing duplicate issues (`manager.duplicate_issues`)
+
+Before planning, the manager looks at every open issue it hasn't judged yet, whoever wrote it, and asks whether an older
+issue in the project already covers it. Two short model calls have to agree: one picks the original from the list, the
+other compares just the two issues and looks for anything the newer one adds. If it is a duplicate, the manager
+
+* comments "This issue is already covered by #12 … and is therefore being flagged as a duplicate and marked as closed.",
+  with the reason;
+* adds `agent-pm::duplicate` (`duplicate_label`) and closes it.
+
+It only comments and labels, and leaves the issue open, when work on it has started (`agent::in-progress`, `agent::review`
+or a merge request), a maintainer is judging its test edits, another issue depends on it, or the original is closed: a new
+report about finished work may be a regression. Issues with `agent::human_override` are left alone. Each issue is judged
+once, so if you reopen it, it stays open. `duplicate_issues: flag` never closes; `off` doesn't look.
+
+### Answering the developer's questions (`manager.answers`)
+
+When the developer (`manager.assign_to`) stops with a question, the manager looks at it on its next poll, before
+planning: issues with `agent::needs-info`, and merge requests where the developer's last comment is "I need help".
+
+1. **Published values** (`mode: references` or `facts`). If the question names only values that an official document has,
+   such as `MODP_16`, the manager fetches it and posts the exact digits. No model is involved.
+2. **Written-down facts** (`mode: facts`, the default). A model with read-only tools looks for the answer in the
+   repository, the goal, the issue or a `references.allowed_hosts` site. It has to quote its sources, and the answer is
+   posted only if every quote is really there. The quotes are in the comment, so you can judge them. A real quote
+   doesn't prove the conclusion drawn from it is right.
+3. **Everything else waits for you:** choices, broken tools, and anything mentioning permissions, approvals, credentials,
+   deletion or production. The manager's log says why.
+
+After answering an issue it removes the label, so the developer tries again; on a merge request the comment starts the
+next round. It stays out if anyone commented after the question or `agent::human_override` is set, answers at most
+`max_per_item` times (2), and doesn't give the same value twice.
 
 ## Decision checks (`decisions`)
 

@@ -36,8 +36,10 @@ what a test expects or drop coverage.
 - Order work with `depends_on` (issue numbers). An issue with open dependencies is held back and handed to the \
 developers automatically once they close, so foundation work goes first.
 {grouping_rule}{maintenance_rule}- Don't create issues for things a human must decide; put those in `questions` in your status.
-- Never duplicate an existing issue, open or closed. If closed work turned out incomplete, create a follow-up \
-issue that says what is still missing and links the closed one.
+- Before creating an issue, ask yourself whether something is already allocated for this work, whatever its title. \
+An open issue covers its work even when it is stuck, failed or waiting for information: never create a second \
+one, say under `questions` what blocks it. If closed work turned out incomplete, create a follow-up with \
+`follow_up_of` and `still_missing`. Every new issue is checked against the existing ones.
 - You can create at most {per_cycle} issues this cycle, and at most {max_open} of your issues may be open \
 for this goal at once.
 

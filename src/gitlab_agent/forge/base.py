@@ -44,6 +44,7 @@ class Issue:
     state: str = "opened"
     assignees: list[str] = field(default_factory=list)     # usernames
     milestone: str = ""                                    # milestone title, if any
+    confidential: bool = False
 
     @property
     def ref(self) -> str:

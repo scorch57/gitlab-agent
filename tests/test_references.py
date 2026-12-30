@@ -25,6 +25,7 @@ def digits(seed: str, n: int = 256) -> str:
     return out[:n]
 
 
+REAL_FETCH = references.fetch_text      # conftest.py switches it off
 PRIME, INVENTED = digits("prime"), digits("invented")
 
 
@@ -52,6 +53,11 @@ def rfc(monkeypatch):
     monkeypatch.setattr(references, "fetch_text", lambda url, cfg: urls.append(check_url(url, cfg.allowed_hosts))
                         or clean_document(RFC))
     return urls
+
+
+def commit(path) -> None:
+    git("add", "-A", cwd=path)
+    git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x", cwd=path)
 
 
 def book(tmp_path, *sources, **cfg) -> ReferenceBook:
@@ -105,8 +111,10 @@ def test_literals_join_split_values_and_skip_ordinary_text():
 
 
 def test_guard_accepts_sourced_values_and_filler(tmp_path):
-    (tmp_path / "old.txt").write_text("\n".join(ROWS))
     b = book(tmp_path)
+    (tmp_path / "old.txt").write_text("\n".join(ROWS))
+    assert b.prepare("write_file", {"path": "x", "content": f'P = "{PRIME}"'})[0]     # uncommitted: could be made up
+    commit(tmp_path)
     def problem(text, tool="write_file", key="content"):
         return b.prepare(tool, {"path": "x", key: text})[0]
     assert problem(f'P = "{PRIME}"') is None                                            # in the repository
@@ -137,13 +145,14 @@ def test_guard_points_at_the_wrong_digit(tmp_path):
 # ----------------------------------------------------------------------------- whole runs
 def test_task_points_at_the_source_and_fetched_value_is_written_exactly(build, gitlab, tmp_path, rfc):
     gitlab.add_issue(1, 1, "Add the FFDHE group from RFC 9999", "Use the published prime.")
-    service, *_, llm = build([[FETCH], write("{{ref:rfc9999-1}}"), DONE])
+    service, *_, llm = build([[FETCH], write("{{ref:group2048}}"), DONE])
     (outcome,) = service.run_once()
-    assert outcome.status == "mr_opened" and rfc == [FETCH[1]["url"]]
+    assert outcome.status == "mr_opened"
+    assert sorted(rfc) == ["https://www.rfc-editor.org/rfc/rfc7919.txt", FETCH[1]["url"]]     # each once, ahead of the run
     task = llm.requests[0]["messages"][1]["content"]
     assert "never type them from memory" in task and "https://www.rfc-editor.org/rfc/rfc9999.txt" in task
     fetched = tool_outputs(llm.requests[1])[-1]
-    assert "{{ref:rfc9999-1}}" in fetched and "1024 bits" in fetched and "A.1. group2048" in fetched
+    assert "{{ref:rfc7919-1}}" in fetched and "1024 bits" in fetched and "A.1. group2048" in fetched
     assert PRIME in git("show", f"{gitlab.mrs[-1]['source_branch']}:primes.py",
                         cwd=gitlab.projects[1]["http_url_to_repo"])
 
@@ -226,7 +235,7 @@ def test_private_addresses_and_foreign_redirects_are_refused(monkeypatch):
         monkeypatch.setattr(references.socket, "getaddrinfo", lambda *a, **k: [(2, 1, 6, "", (address, 443))])
     resolve("10.0.0.5")
     with pytest.raises(ToolError, match="public address"):
-        references.fetch_text("https://www.rfc-editor.org/rfc/rfc1.txt", ReferencesSection())
+        REAL_FETCH("https://www.rfc-editor.org/rfc/rfc1.txt", ReferencesSection())
     resolve("8.8.8.8")
     with pytest.raises(ToolError, match="allowlist"):
         references._Redirects(HOSTS).redirect_request(None, None, 302, "", {}, "https://evil.example/x")
@@ -234,6 +243,119 @@ def test_private_addresses_and_foreign_redirects_are_refused(monkeypatch):
 
 def test_fetches_are_limited(tmp_path, rfc):
     b = book(tmp_path, max_fetches=1)
-    b.fetch(SimpleNamespace(), FETCH[1]["url"])
+    for _ in range(3):                                    # the same document again costs nothing
+        assert "group2048" in b.fetch(SimpleNamespace(), FETCH[1]["url"])
+    assert len(rfc) == 1
     with pytest.raises(ToolError, match="limit of 1"):
-        b.fetch(SimpleNamespace(), FETCH[1]["url"])
+        b.fetch(SimpleNamespace(), "https://www.rfc-editor.org/rfc/rfc1.txt")
+
+
+# ----------------------------------------------------------------------------- values by name
+def pasted(bits: int, group: int, value: str) -> str:
+    """A comment as people paste it from an RFC."""
+    return "\n".join([f"{bits}-bit MODP Group", "", f"   This group is assigned id {group}.", "",
+                      f"   This prime is: 2^{bits} - 2^{bits - 64} - 1 + 2^64 * {{ [2^{bits - 130} pi] + 240904 }}", "",
+                      "   Its hexadecimal value is:", "", *grouped(value), "", "   The generator is: 2."])
+
+
+A, B = digits("a", 768), digits("b", 1024)
+FFDHE = "\n".join(["ffdhe2048", "", "   The hexadecimal representation of p is:", "", *grouped(PRIME), "",
+                   "The generator is: g = 2", "", "   The hexadecimal representation of q is:", "", *grouped(INVENTED)])
+
+
+def concat(name: str, value: str) -> str:
+    rows = ",\n".join(f'    "{value[i:i + 48]}"' for i in range(0, len(value), 48))
+    return f"pub const {name}: &str = concat!(\n{rows},\n);\n"
+
+
+def test_pasted_values_are_found_by_name(tmp_path):
+    b = book(tmp_path, pasted(3072, 15, A), pasted(4096, 16, B), FFDHE)
+    found = {n: getattr(b.find(n), "digits", None) for n in (
+        "MODP_15", "modp-16", "MODP_4096_PRIME", "GROUP_16", "FFDHE2048", "Ffdhe2048", "FFDHE_2048_Q",
+        "MODP_14", "MODP_64", "MODP_3", "PRIME_4096", "is 2", "p-1", "MODP_16_GENERATOR", "MODP", "")}
+    assert [n for n, d in found.items() if d is None] == [
+        "MODP_14", "MODP_64", "MODP_3", "PRIME_4096", "is 2", "p-1", "MODP_16_GENERATOR", "MODP", ""]
+    assert (found["MODP_15"], found["GROUP_16"], found["FFDHE2048"], found["FFDHE_2048_Q"]) == (A, B, PRIME, INVENTED)
+    section = b.task_section("Add the primes MODP_15 and MODP_16")
+    assert "`MODP_16`: write `{{ref:issue-2}}`" in section
+    assert b.prepare("write_file", {"content": "{{ref:MODP_16}}"})[1]["content"] == B
+
+
+def test_conflicting_values_are_not_guessed_and_the_official_one_wins(tmp_path):
+    b = book(tmp_path, pasted(3072, 15, A), pasted(3072, 15, digits("typo", 768)))
+    assert b.find("MODP_15") is None
+    b.add_source("rfc", pasted(3072, 15, A), rank=2)
+    assert b.find("MODP_15").digits == A
+    b.observe("run_command", pasted(4096, 16, B))          # output can echo made-up digits, so it has no say
+    assert b.find("MODP_16") is None
+
+
+def test_wrong_digits_under_a_known_name_are_replaced(tmp_path):
+    b = book(tmp_path, pasted(3072, 15, A))
+    path = tmp_path / "p.rs"
+    path.write_bytes(b"// head\r\n")
+    commit(tmp_path)
+    text = "// head\r\n" + concat("OTHER", PRIME[:96]) + concat("MODP_15", A[:500] + "FF") + "// tail\n"
+    assert b.prepare("write_file", {"path": "p.rs", "content": text})[0] is None and not b.missing
+    path.write_bytes(text.encode())
+    assert "`MODP_15` in p.rs had wrong digits (502)" in b.correct_files()
+    assert path.read_bytes().decode() == text.replace(concat("MODP_15", A[:500] + "FF"), concat("MODP_15", A))
+    assert b.correct_files() == ""                          # nothing left to do
+    array = "MODP_15 = [" + ", ".join(f"0x{INVENTED[i:i + 2]}" for i in range(0, 256, 2)) + "]"
+    assert b.prepare("write_file", {"path": "x", "content": array})[0]      # a layout we don't rewrite: refused
+
+
+def test_another_groups_committed_digits_are_still_wrong(tmp_path):
+    b = book(tmp_path, pasted(3072, 15, A))
+    (tmp_path / "p.rs").write_text(concat("MODP_2", INVENTED))
+    commit(tmp_path)
+    (tmp_path / "p.rs").write_text(concat("MODP_2", INVENTED) + concat("MODP_15", INVENTED))
+    assert "Corrected automatically: `MODP_15`" in b.correct_files()
+    assert (tmp_path / "p.rs").read_text() == concat("MODP_2", INVENTED) + concat("MODP_15", A)
+
+
+def test_committed_values_are_reported_not_changed(tmp_path):
+    b = book(tmp_path, pasted(3072, 15, A))
+    old = concat("MODP_15", INVENTED)
+    (tmp_path / "p.rs").write_text(old)
+    commit(tmp_path)
+    (tmp_path / "p.rs").write_text(old + "// more\n")
+    assert "committed with digits that differ" in b.correct_files() and b.correct_files() == ""
+    assert (tmp_path / "p.rs").read_text() == old + "// more\n"
+
+
+def test_committed_values_lost_in_a_rewrite_are_pointed_out(tmp_path):
+    b = book(tmp_path, pasted(3072, 15, A))
+    (tmp_path / "p.rs").write_text(concat("MODP_15", A) + concat("MODP_16", B))
+    commit(tmp_path)
+    (tmp_path / "p.rs").write_text(concat("MODP_15", A))
+    note = b.correct_files()
+    assert "p.rs in the last commit has `MODP_16`" in note and "git restore p.rs" in note
+    assert b.correct_files() == ""
+
+
+def test_nobody_is_asked_for_values_at_hand(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Add the prime MODP_16")
+    gitlab.notes[(1, 1)] = [gitlab.note(gitlab.alice, pasted(4096, 16, B))]
+    ask = [("request_reference", {"what": "MODP_16 (4096-bit)", "format": "hexadecimal"})]
+    give_up = [("give_up", {"reason": "no data", "questions": ["Please provide MODP_16"]})]
+    made_up = [("write_file", {"path": "p.rs", "content": concat("MODP_16", B[:700])})]
+    service, *_, llm = build([ask, ask, made_up, DONE])
+    (outcome,) = service.run_once()
+    assert outcome.status == "mr_opened"
+    assert "you already have this. `MODP_16`: write `{{ref:issue-1}}`" in tool_outputs(llm.requests[1])[-1]
+    assert "Corrected automatically: `MODP_16`" in tool_outputs(llm.requests[3])[-1]
+    assert git("show", f"{gitlab.mrs[-1]['source_branch']}:p.rs",
+               cwd=gitlab.projects[1]["http_url_to_repo"]).strip() == concat("MODP_16", B).strip()
+
+
+def test_give_up_and_endless_asking_for_values_at_hand(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Add the prime MODP_16")
+    gitlab.notes[(1, 1)] = [gitlab.note(gitlab.alice, pasted(4096, 16, B))]
+    ask = [("request_reference", {"what": "MODP_16"})]
+    give_up = [("give_up", {"reason": "no data", "questions": ["Please provide MODP_16"]})]
+    service, *_, llm = build([give_up, ask, ask, ask, ask, HANDOFF])
+    (outcome,) = service.run_once()
+    assert "you already have this" in tool_outputs(llm.requests[1])[-1]
+    assert outcome.status == "failed" and "already has" in outcome.detail
+    assert "Reference data needed" not in gitlab.comments(1, 1)[-1]

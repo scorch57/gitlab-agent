@@ -64,3 +64,13 @@ def build(make_config):
     yield _build
     for s in servers:
         s.close()
+
+
+@pytest.fixture(autouse=True)
+def _no_reference_downloads(monkeypatch):
+    """Tasks that mention an RFC fetch it before the run; tests must not reach the internet."""
+    from gitlab_agent.agent import references
+
+    def offline(url, cfg):
+        raise references.ToolError("no downloads in tests")
+    monkeypatch.setattr(references, "fetch_text", offline)

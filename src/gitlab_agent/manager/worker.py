@@ -11,21 +11,26 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from ..agent import DONE, TEXT_ONLY, AgentRunner, Control, Transcript, merge_tools
+from ..agent import DONE, ERROR, TEXT_ONLY, AgentRunner, Control, Transcript, merge_tools
 from ..agent.loop import TOOL_CALLING_PROBLEM
+from ..agent.references import FETCH, ReferenceBook
 from ..agent.test_guard import permission_section
 from ..agent.tools import Tool, ToolError, readonly_tools
 from ..checks import ISSUE_ADVANCES, run_check
 from ..config import Config
 from ..decisions import Decider
-from ..forge.base import Issue
+from ..forge.base import Issue, MergeRequest
 from ..git_ops import GitIdentity, GitWorkspace
 from ..learning import LearningStore
 from ..llm import ToolCall
 from ..state import StateStore
 from ..model_select import apply_selection
 from ..tasking import project_dir_name, resolve_tasking
-from .goals import CREATED_RX, Goal, ManagerState, created_marker, depends_on as issue_deps, fingerprint, norm_title, now, status_marker
+from . import answers
+from .answers import Question
+from .duplicates import (DuplicateCheck, DuplicateReview, NoAnswer, duplicate_comment, find_original, linked_mr,
+                         refusal)
+from .goals import CREATED_RX, STATUS_RX, Goal, ManagerState, created_marker, depends_on as issue_deps, fingerprint, norm_title, now, status_marker
 from .prompts import approval_request, build_manager_system_prompt, build_manager_task, issue_line
 from .source import permission_reviewers
 
@@ -36,6 +41,11 @@ REACHED = "reached"        # the goal is reached
 PAUSED = "stopped"         # a human paused the manager for this goal
 INCOMPLETE = "incomplete"  # the model never sent a status report
 FAILED = "failed"
+ANSWERED = "answered"      # answered a developer question
+LEFT = "left_to_people"    # a question that a person has to answer
+DUPLICATE = "duplicate"    # closed an issue that an older one covers
+FLAGGED = "flagged"        # labelled one as a duplicate, but left it open
+UNIQUE = "not_a_duplicate"
 
 SUBMIT_STATUS = "submit_status"
 SUBMIT_STATUS_TOOL = Tool(
@@ -78,6 +88,10 @@ CREATE_ISSUE_SCHEMA = {"type": "object", "properties": {
     "labels": {"type": "array", "items": {"type": "string"}},
     "depends_on": {"type": "array", "items": {"type": "integer"},
                    "description": "Issue numbers that must be closed before this one can start"},
+    "follow_up_of": {"type": "integer", "description": "Only when a closed issue covered this work but left "
+                     "something out: that issue's number"},
+    "still_missing": {"type": "string", "description": "With follow_up_of: exactly what is still missing on the "
+                      "default branch, and in which file"},
     "existing_test_changes": {"type": "array", "items": {"type": "string"},
                               "description": "Only if existing tests must be adapted to an API change this issue "
                                              "makes: one entry per test, `path::test_name — which call changes and "
@@ -149,7 +163,11 @@ class ManagerWorker:
         return "<sub>" + " · ".join(bits) + "</sub>"
 
     # ------------------------------------------------------------------ entry point
-    def process(self, goal: Goal, *, dry_run: bool = False) -> ManagerOutcome:
+    def process(self, goal: Goal | Question | DuplicateReview, *, dry_run: bool = False) -> ManagerOutcome:
+        if isinstance(goal, Question):
+            return self.answer(goal)
+        if isinstance(goal, DuplicateReview):
+            return self.review_duplicate(goal)
         log.info("Project manager cycle for %s: %s", goal.ref, goal.title)
         holder: dict[str, GitWorkspace] = {}
         try:
@@ -168,6 +186,171 @@ class ManagerWorker:
                  len(outcome.created))
         return outcome
 
+    def _checkout(self, goal: Goal, holder: dict[str, GitWorkspace], name: str = "") -> GitWorkspace:
+        """A read-only clone of the default branch."""
+        cfg, me = self.cfg, self.forge.whoami()
+        host = urlparse(cfg.gitlab.url).hostname or "gitlab.local"
+        gw = GitWorkspace(
+            cfg.agent.workspace_dir / f"pm-{project_dir_name(goal.project_path)}-{goal.iid}{name}-{int(time.time())}",
+            branch_prefix=cfg.submission.branch_prefix,
+            identity=GitIdentity(me.name or me.username, me.email or f"{me.username}@noreply.{host}"),
+            credentials=self.forge.git_credentials(),
+            helper_dir=cfg.agent.state_dir / "bin",
+            ssl_verify=cfg.gitlab.ssl_verify,
+            read_only=True,
+        )
+        holder["gw"] = gw
+        gw.clone(goal.clone_url, goal.default_branch)
+        return gw
+
+    # ------------------------------------------------------------------ the developer's questions
+    def answer(self, q: Question) -> ManagerOutcome:
+        """Answer a low-risk question of the developer agent, or leave it to people (see answers.py)."""
+        rec = self.store.get(q.state_key)
+        tries = (rec.get("tries", 0) if rec.get("asked_at") == q.asked_at else 0) + 1
+        self.store.update(q.state_key, asked_at=q.asked_at, tries=tries, result="")
+        holder: dict[str, GitWorkspace] = {}
+        try:
+            text, why = self._find_answer(q, holder)
+            if text and not self._still_open(q):
+                text, why = "", "someone reacted to it in the meantime"
+            if text:
+                self._post_answer(q, text)
+        except Exception as exc:
+            log.exception("Could not answer the question on %s", q.ref)
+            return ManagerOutcome(FAILED, q.ref, detail=self._redact(f"{type(exc).__name__}: {exc}"))
+        finally:
+            if (gw := holder.get("gw")) and not self.cfg.runner.keep_workspaces:
+                gw.cleanup()
+        self.store.update(q.state_key, result="answered" if text else "left", why=why[:500])
+        log.info("%s: %s", q.ref, "answered the developer's question" if text else f"question left to people ({why})")
+        return ManagerOutcome(ANSWERED if text else LEFT, q.ref, detail=why)
+
+    def _find_answer(self, q: Question, holder: dict[str, GitWorkspace]) -> tuple[str, str]:
+        """(comment text or '', why not)"""
+        cfg, a = self.cfg, self.cfg.manager.answers
+        if word := q.for_people:
+            return "", f"it mentions {word!r}"
+        book = ReferenceBook(cfg.references, cfg.agent.workspace_dir, [])
+        if cfg.references.enabled:
+            book.task_section(f"{q.item.title}\n{q.item.description}\n{q.body}")      # fetches the RFCs it points to
+            if text := answers.reference_answer(q, book):
+                return text, ""
+        if a.mode != "facts":
+            return "", "it asks for more than published values"
+
+        gw = self._checkout(q.goal, holder, f"-{'mr' if isinstance(q.item, MergeRequest) else 'issue'}{q.item.iid}")
+        book.workspace = gw.path
+        tasking = resolve_tasking(cfg.agent.tasking_dir, q.goal, gw.path,
+                                  cfg.tasking.repo_instruction_files if cfg.tasking.read_repo_instructions else None)
+        apply_selection(cfg, tasking, "manager.plan")
+        tools = {t.name: t for t in [*readonly_tools(False, cfg.runner.denied_command_patterns),
+                                     *(t for t in book.tools() if t.name == FETCH and cfg.references.enabled),
+                                     answers.ANSWER_TOOL, answers.LEAVE_TOOL]}
+        found = {"text": "", "why": ""}
+        refused = [0]
+
+        def on_answer(call: ToolCall) -> Control:
+            problem, text = answers.check_answer(call.arguments, q, book, gw.path)
+            if problem:
+                refused[0] += 1
+                found["why"] = f"no verifiable answer: {problem}"
+                return Control(f"Not posted: {problem}", refused[0] >= 3)
+            found.update(text=text, why="")
+            return Control("Answer accepted.", True)
+
+        def on_leave(call: ToolCall) -> Control:
+            found["why"] = str(call.arguments.get("reason") or "no reason given").strip()
+            return Control("Left to people.", True)
+
+        loop = self.runner.run_loop(
+            messages=[{"role": "system", "content": answers.SYSTEM},
+                      {"role": "user", "content": answers.build_task(q, book)}],
+            tools=tools, controls={answers.ANSWER: on_answer, answers.LEAVE: on_leave},
+            ctx=self.runner.make_context(gw.path, q.goal, tasking), transcript=Transcript(self.state.transcript_path(q.item)),
+            max_iterations=a.max_iterations, model=tasking.model or cfg.manager.model, temperature=tasking.temperature,
+            metadata={"agent": cfg.agent.name, "role": "manager", "instance": cfg.agent.instance_id,
+                      "question": q.ref, "tags": [cfg.agent.name, "manager", q.goal.project_path]},
+            user=f"{cfg.agent.name}:{q.ref}",
+            nudge=f"Call `{answers.ANSWER}` with evidence, or `{answers.LEAVE}`.")
+        if loop.status == ERROR:
+            raise RuntimeError(loop.detail)      # tried once more at the next poll
+        return found["text"], found["why"] or loop.detail or "the model gave no answer"
+
+    def _still_open(self, q: Question) -> bool:
+        L, item = self.cfg.labels, q.item
+        if isinstance(item, MergeRequest):
+            fresh: Any = self.forge.get_merge_request(item.project_id, item.iid)
+            notes = self.forge.load_mr_notes(fresh)
+        else:
+            fresh = self.forge.get_issue(item.project_id, item.iid)
+            notes = self.forge.load_notes(fresh, 0)
+            if fresh.state != "opened" or L.needs_info not in fresh.labels:
+                return False
+        return L.human_override not in fresh.labels and bool(notes) and notes[-1].created_at == q.asked_at
+
+    def _post_answer(self, q: Question, text: str) -> None:
+        # No robot sign: the developer takes comments with one as another agent's status, not as input.
+        body = self._redact(f"{text}\n\n<sub>Answered automatically by {self.cfg.agent.name} (project manager). If this is wrong, "
+                            f"reply with a correction.</sub>\n{answers.ANSWER_MARKER}")
+        if isinstance(q.item, MergeRequest):
+            self.forge.comment_mr(q.item, body)      # a new comment starts the developer's next round
+            return
+        self.forge.comment(q.item, body)
+        self.forge.update_labels(q.item, add=[], remove=[self.cfg.labels.needs_info])
+
+    # ------------------------------------------------------------------ duplicates among existing issues
+    def review_duplicate(self, r: DuplicateReview) -> ManagerOutcome:
+        """Close (or flag) an open issue that an older one already covers (see duplicates.py)."""
+        cfg, m = self.cfg, self.cfg.manager
+        self.store.update(r.state_key, tries=self.store.get(r.state_key).get("tries", 0) + 1)
+        try:
+            tasking = resolve_tasking(cfg.agent.tasking_dir, r.goal)
+            apply_selection(cfg, tasking, "manager.plan")
+            check = DuplicateCheck(self.runner.llm, model=tasking.model or m.model,
+                                   metadata={"agent": cfg.agent.name, "role": "manager-duplicates", "issue": r.ref})
+            match = find_original(check, r.issue, r.older)
+            if match is None:
+                self.store.update(r.state_key, result=UNIQUE)
+                log.info("%s: not a duplicate", r.ref)
+                return ManagerOutcome(UNIQUE, r.ref)
+            # Both may have changed while the model was thinking.
+            issue = self.forge.get_issue(r.issue.project_id, r.issue.iid)
+            match.issue = self.forge.get_issue(match.issue.project_id, match.issue.iid)
+            if (issue.state != "opened" or cfg.labels.human_override in issue.labels
+                    or (issue.title, issue.description) != (r.issue.title, r.issue.description)):
+                return ManagerOutcome(LEFT, r.ref, detail="the issue changed in the meantime")
+            keep = "" if m.duplicate_issues == "close" else "I'm set up to only flag duplicates"
+            keep = keep or self._keep_open(issue, match.issue)
+            status = FLAGGED if keep else DUPLICATE
+            self.store.update(r.state_key, result=status, original=match.issue.iid)     # first: never comment twice
+            self.forge.comment(issue, self._redact(duplicate_comment(match, keep_open=keep, agent=cfg.agent.name,
+                                                                     label=m.duplicate_label)))
+            self.forge.update_labels(issue, add=[m.duplicate_label], remove=[])
+            if not keep:
+                self.forge.close_issue(issue)
+        except Exception as exc:
+            log.exception("Could not finish the duplicate check of %s", r.ref)
+            return ManagerOutcome(FAILED, r.ref, detail=self._redact(f"{type(exc).__name__}: {exc}"))
+        log.info("%s: duplicate of #%d; %s", r.ref, match.issue.iid, f"left open because {keep}" if keep else "closed")
+        return ManagerOutcome(status, r.ref, detail=f"duplicate of #{match.issue.iid}" + (f"; left open: {keep}" if keep else ""))
+
+    def _keep_open(self, issue: Issue, original: Issue) -> str:
+        """Why a duplicate should not be closed automatically, or ''."""
+        L = self.cfg.labels
+        if original.state != "opened":
+            return f"#{original.iid} is closed and this may be about something it left out"
+        if {L.in_progress, L.review} & set(issue.labels):
+            return "work on it has started"
+        if {L.allow_test_changes, L.awaiting_test_permission} & set(issue.labels):
+            return "a maintainer is judging its test edits"
+        mrs = [mr for mr in self.forge.list_open_merge_requests() if mr.project_id == issue.project_id]
+        if mr := linked_mr(issue.iid, mrs + self.forge.list_merged_merge_requests(issue.project_path, limit=200)):
+            return f"it already has a merge request (!{mr.iid})"
+        waiting = [i.iid for i in self.forge.list_project_issues(issue.project_id, state="opened")
+                   if issue.iid in issue_deps(i)]
+        return f"#{waiting[0]} is waiting for it" if waiting else ""
+
     # ------------------------------------------------------------------ the cycle
     def _cycle(self, goal: Goal, dry_run: bool, holder: dict[str, GitWorkspace]) -> ManagerOutcome:
         cfg, m = self.cfg, self.cfg.manager
@@ -181,18 +364,7 @@ class ManagerWorker:
             human_notes = [n for n in self.forge.load_notes(status_issue, 0)
                            if not n.system and n.author_username != me.username][-m.human_notes:] if m.human_notes else []
 
-        host = urlparse(cfg.gitlab.url).hostname or "gitlab.local"
-        gw = GitWorkspace(
-            cfg.agent.workspace_dir / f"pm-{project_dir_name(goal.project_path)}-{goal.iid}-{int(time.time())}",
-            branch_prefix=cfg.submission.branch_prefix,
-            identity=GitIdentity(me.name or me.username, me.email or f"{me.username}@noreply.{host}"),
-            credentials=self.forge.git_credentials(),
-            helper_dir=cfg.agent.state_dir / "bin",
-            ssl_verify=cfg.gitlab.ssl_verify,
-            read_only=True,
-        )
-        holder["gw"] = gw
-        gw.clone(goal.clone_url, goal.default_branch)
+        gw = self._checkout(goal, holder)
         head = gw.git("rev-parse", "HEAD").strip()
 
         tasking = resolve_tasking(cfg.agent.tasking_dir, goal, gw.path,
@@ -203,6 +375,9 @@ class ManagerWorker:
         created: list[Issue] = []
         dropped_labels: set[str] = set()
         goal_check = {"retry_pending": False}      # gate mode: the draft after a refused one is created either way
+
+        duplicates = DuplicateCheck(self.runner.llm, model=tasking.model or m.model,
+                                    metadata={"agent": cfg.agent.name, "role": "manager-duplicates", "goal": goal.ref})
 
         def open_created() -> int:
             return sum(1 for i in issues if i.state == "opened" and goal.created_by_me(i))
@@ -229,7 +404,8 @@ class ManagerWorker:
 
         def create_issue(ctx: Any, title: str, description: str, labels: list[str] | None = None,
                          depends_on: list[int] | None = None, existing_test_changes: list[str] | None = None,
-                         test_substitutions: list[str] | None = None) -> str:
+                         test_substitutions: list[str] | None = None, follow_up_of: int | None = None,
+                         still_missing: str = "") -> str:
             title, description = (title or "").strip(), (description or "").strip()
             if not title or len(title) > 200:
                 raise ToolError("Give a specific title of at most 200 characters.")
@@ -245,9 +421,20 @@ class ManagerWorker:
                                 f"`{SUBMIT_STATUS}`.")
             dup = next((i for i in issues if norm_title(i.title) == norm_title(title)), None)
             if dup:
-                raise ToolError(f"Issue #{dup.iid} ({dup.state}) already has this title: {dup.title}. Don't "
-                                "duplicate it; if closed work is incomplete, create a follow-up with a new title "
-                                "that says what is missing.")
+                raise ToolError(f"Issue #{dup.iid} ({dup.state}) already has this title: {dup.title}. " + (
+                    "It covers this work, so don't propose it again under another title. If it is stuck, say so under "
+                    "`questions` in your status." if dup.state == "opened" else
+                    f"If something is really still missing, pass `follow_up_of: {dup.iid}`, say what in "
+                    "`still_missing` and use a title that names it."))
+            before = None
+            if follow_up_of:
+                before = next((i for i in issues if i.iid == int(follow_up_of)), None)
+                if before is None or before.state == "opened":
+                    raise ToolError(f"#{follow_up_of} is " + ("still open, so it covers its own work; there is nothing to "
+                                    "follow up yet." if before else "not an issue of this project."))
+                if len((still_missing or "").strip()) < 40:
+                    raise ToolError("Say in `still_missing` exactly what is missing on the default branch and in which file.")
+                description = f"{description}\n\nFollow-up of #{before.iid}. Still missing: {still_missing.strip()}"
             deps = sorted({int(d) for d in (depends_on or [])})
             by_iid = {i.iid: i for i in issues}
             unknown = [d for d in deps if d not in by_iid]
@@ -267,6 +454,22 @@ class ManagerWorker:
                 if any("=>" not in x for x in subs):
                     raise ToolError("Write each test_substitutions entry as `old code => new code`.")
                 description = f"{description}\n\n{permission_section(test_entries, subs, cfg.labels.allow_test_changes)}"
+            if m.duplicate_check:
+                # A follow-up says what a closed issue left out, so only open issues can already cover it.
+                others = [i for i in issues if not STATUS_RX.search(i.description or "")
+                          and (before is None or i.state == "opened")]
+                try:
+                    match = duplicates.find(title, description, others)
+                except NoAnswer as exc:
+                    transcript.write("steer", {"kind": "duplicate_check", "title": title, "error": str(exc)})
+                    raise ToolError("Not created: I couldn't check whether an existing issue already covers this. Don't "
+                                    f"retry now; finish with `{SUBMIT_STATUS}` and list it under `remaining`.")
+                if match:
+                    log.info("%s: did not create %r: #%d (%s) %s it", goal.ref, title, match.issue.iid, match.issue.state,
+                             "covers" if match.relation == "covered" else "overlaps")
+                    transcript.write("steer", {"kind": "duplicate_check", "title": title, "issue": match.issue.iid,
+                                               "relation": match.relation, "reason": match.reason})
+                    raise ToolError(refusal(match))
             kept = []
             protected = ("agent::", "agent-pm::")
             for label in labels or []:
@@ -365,12 +568,8 @@ class ManagerWorker:
                 found = [mr for mr in self.forge.list_open_merge_requests() if mr.project_id == goal.project_id]
                 found += self.forge.list_merged_merge_requests(goal.project_path, limit=200)
                 work_cache["mrs"] = found
-            rx = re.compile(rf"(?:^|/)(?:wip/issue-)?{issue.iid}(?:-|$)")
-            ref = re.compile(rf"(?<![\w/])#{issue.iid}(?!\d)")
-            for mr in work_cache["mrs"]:
-                if rx.search(mr.source_branch or "") or ref.search(mr.description or ""):
-                    return f"it already has a merge request (!{mr.iid})"
-            return None
+            mr = linked_mr(issue.iid, work_cache["mrs"])
+            return f"it already has a merge request (!{mr.iid})" if mr else None
 
         def change_target(iid: Any, reason: str) -> Issue:
             issue = next((i for i in issues if i.iid == int(iid)), None)

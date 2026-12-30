@@ -321,6 +321,7 @@ class GitLabForge(_ReviewMixin):
             state=getattr(obj, "state", "opened") or "opened",
             assignees=[a.get("username", "") for a in (getattr(obj, "assignees", None) or []) if isinstance(a, dict)],
             milestone=((getattr(obj, "milestone", None) or {}).get("title", "") or ""),
+            confidential=bool(getattr(obj, "confidential", False)),
         )
 
     def list_assigned_issues(self) -> list[Issue]:

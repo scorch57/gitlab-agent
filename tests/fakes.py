@@ -529,6 +529,13 @@ class FakeLLM(_Server):
         # answered without touching the script. None: probes are served from the script like any request.
         self.probe: Any = None
         self.probed: list[str] = []
+        # The manager's duplicate check (a request offering only `report_overlap`): callable(request) -> a script
+        # step, answered without touching the script. Default: no existing issue covers the new one.
+        self.overlap: Any = lambda req: [("report_overlap", {"deliverable": "x", "issue": 0, "relation": "different",
+                                                             "reason": "nothing similar"})]
+        self.overlap_requests: list[dict[str, Any]] = []
+        self.confirm: Any = lambda req: [("judge_duplicate", {"only_in_b": "nothing", "duplicate": True, "reason": "Same work."})]
+        self.confirm_requests: list[dict[str, Any]] = []
         super().__init__(_LLMHandler)
 
     def next_response(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -536,6 +543,12 @@ class FakeLLM(_Server):
         if self.probe is not None and names == ["report_check"]:
             self.probed.append(req.get("model"))
             step: Any = self.probe(req.get("model"))
+        elif names == ["judge_duplicate"]:
+            self.confirm_requests.append(req)
+            step = self.confirm
+        elif names == ["report_overlap"]:
+            self.overlap_requests.append(req)
+            step = self.overlap
         else:
             step = self.script.pop(0) if self.script else "I'm done."
         if callable(step):
@@ -601,7 +614,8 @@ class _LLMHandler(_JSONHandler):
         if not self.path.endswith("/chat/completions"):
             return self._send(404, {"error": "not found"})
         req = self._body()
-        app.requests.append(req)
+        if [t.get("function", {}).get("name") for t in req.get("tools") or []] not in (["report_overlap"], ["judge_duplicate"]):
+            app.requests.append(req)
         app.headers.append(dict(self.headers))
         out = app.next_response(req)
         self._send(*out) if isinstance(out, tuple) else self._send(200, out)

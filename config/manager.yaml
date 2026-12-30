@@ -42,6 +42,12 @@ manager:
   blocked_label: agent-pm::blocked # issues with open dependencies wait unassigned, then are handed over
   max_new_issues_per_cycle: 3
   max_open_created_issues: 6       # per goal: no new issues while this many of its own are open
+  duplicate_check: true            # before creating an issue, ask separately whether one already covers the work
+  # Open issues that an older issue already covers, also ones people wrote (each is judged once; reopening sticks):
+  #   close = label, comment naming the original, close (left open if work has started or the original is closed)
+  #   flag = only label and comment;  off = don't look
+  duplicate_issues: close
+  duplicate_label: agent-pm::duplicate
   min_interval_minutes: 30         # never plan a goal more often than this
   recheck_hours: 24                # plan again after this long even if nothing changed (0 = only on changes)
   max_iterations: 30
@@ -56,6 +62,11 @@ manager:
   obsolete_issues: close
   obsolete_label: agent-pm::obsolete
   max_issue_changes_per_cycle: 5
+  answers:                         # the developer agent's questions (needs-info issues, "I need help" on its MRs)
+    mode: facts                    # references = only published values from an RFC or similar, no model involved
+                                   # facts = also what the repository, goal or issue states (quotes are checked)
+                                   # off = every question waits for a person
+    max_per_item: 2                # answers per issue or MR, then people take over
 
 grouping:                          # the manager can give closely related issues one group label
   mode: auto

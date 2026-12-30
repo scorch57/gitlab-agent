@@ -30,6 +30,7 @@ def manager(build, script, tmp_path, goal=GOAL, **overrides):
         d.mkdir(parents=True, exist_ok=True)
         (d / "goal.md").write_text(goal)
     overrides = {"agent__role": "manager", "manager__projects": ["group/demo"], "manager__assign_to": ["alice"],
+                 "manager__duplicate_issues": "off",         # covered in test_duplicates.py
                  **overrides}
     return build(script, **overrides)
 
