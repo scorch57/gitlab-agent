@@ -109,14 +109,14 @@ def cmd_check(cfg: Config, args: argparse.Namespace) -> int:
             from .toolcheck import check_model, default_context_tokens
 
             ctx_tokens = getattr(args, "context_tokens", None)
-            ctx_tokens = default_context_tokens(cfg) if ctx_tokens is None else ctx_tokens
             models = [cfg.llm.model]
             if cfg.agent.role == "developer" and cfg.planning.model and cfg.planning.model not in models:
                 models.append(cfg.planning.model)
             llm = LLMClient(cfg.llm)
             for model in models:
+                size = default_context_tokens(cfg, model) if ctx_tokens is None else ctx_tokens
                 fine, lines = check_model(llm, model, parse_text=cfg.runner.parse_text_tool_calls,
-                                          context_tokens=ctx_tokens)
+                                          context_tokens=size)
                 print("\n".join(lines))
                 ok = ok and fine
         if cfg.decisions.enabled:
@@ -135,6 +135,22 @@ def cmd_check(cfg: Config, args: argparse.Namespace) -> int:
             elif dmodel and "(emulated)" in status:
                 print("  note: the decision model didn't answer, so the chat model stood in (see the log above)")
     return 0 if ok else 1
+
+
+def context_line(cfg: Config, model: str, window: int | None) -> str:
+    """The context a run on `model` works within, next to what the gateway allows."""
+    from .context import context_budget, from_window
+
+    b = context_budget(cfg, model)
+    line = f"{model}: works within ~{b.size:,} tokens"
+    if b.source == "gateway":
+        return line + f" ({cfg.runner.context_fraction:.0%} of the gateway's {b.window:,})"
+    if not window:
+        return line + " (from the config; the gateway gives no limit)"
+    line += f" (from the config); the gateway allows {window:,}"
+    if b.size > window:
+        return line + ". TOO LARGE: lower runner.max_context_tokens or set runner.context_source: gateway"
+    return line + f", so runner.context_source: gateway would give {from_window(cfg, window).tokens:,}"
 
 
 def cmd_models(cfg: Config, args: argparse.Namespace) -> int:
@@ -158,10 +174,17 @@ def cmd_models(cfg: Config, args: argparse.Namespace) -> int:
     steps = STEPS if args.all_steps else ROLE_STEPS.get(cfg.agent.role, STEPS)
     state = "on" if cfg.model_selection.enabled else "off (model_selection.enabled: false); showing what it would pick"
     print(f"\nSelection {state}:")
+    used: list[str] = []
     for step in steps:
         sel = selector.select(step, probe=not args.no_probe)
         configured = selector.configured(step)
+        name = (sel.model if cfg.model_selection.enabled else None) or configured
+        if step != "decisions" and name and name not in used:
+            used.append(name)
         print(f"  {sel.summary()}" + (f"  [configured: {configured}]" if configured and configured != sel.model else ""))
+    print(f"\nContext limits (runner.context_source: {cfg.runner.context_source}) of the models in use now:")
+    for name in used:
+        print("  " + context_line(cfg, name, selector.window(name)))
     if not rules.steps:
         print("\nNo `steps:` in the rules, so every step keeps its configured model. See README "
               "\"Choosing models automatically\".")
@@ -348,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--skip-tool-check", action="store_true",
                    help="don't test that the model calls tools and gets a long prompt whole")
     p.add_argument("--context-tokens", type=int, default=None, metavar="N",
-                   help="size of the long-prompt test (default 8000, capped by runner.max_context_tokens; 0 = skip it)")
+                   help="size of the long-prompt test (default 8000, capped by the run's context budget; 0 = skip it)")
     p = sub.add_parser("show-tasking", help="Show which tasking layers, tools and prompt apply to an issue")
     p.add_argument("--project", required=True, help="Full project path, e.g. group/project")
     p.add_argument("--iid", type=int, default=1)

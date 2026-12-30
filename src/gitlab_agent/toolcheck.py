@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .agent.loop import parse_text_tool_calls
+from .context import context_budget
 
 CODE = "amber-7319"
 TOOL_NAME = "report_check"
@@ -155,7 +156,6 @@ def check_model(llm: Any, model: str, *, parse_text: bool, context_tokens: int) 
     return False, lines
 
 
-def default_context_tokens(cfg: Any) -> int:
+def default_context_tokens(cfg: Any, model: str | None = None) -> int:
     """8,000 tokens: enough to catch a server that keeps 2-4k, without a slow test. Capped by the run's budget."""
-    budget = cfg.runner.max_context_tokens or cfg.runner.max_context_chars // 3
-    return max(0, min(8000, int(budget * 0.8)))
+    return max(0, min(8000, int(context_budget(cfg, model).size * 0.8)))

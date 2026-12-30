@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import RunnerSection
+from ..context import ContextBudget
 from ..forge.base import Issue
 from ..llm import LLMClient, ToolCall
 from ..tasking import TaskingContext
@@ -304,8 +305,10 @@ def merge_tools(base: list[Tool], tasking: TaskingContext, control_names: set[st
 
 class AgentRunner:
     def __init__(self, llm: LLMClient, runner: RunnerSection, agent_name: str, instance_id: str = "",
-                 permission_label: str = "agent::allow-test-api-changes", references: Any = None):
+                 permission_label: str = "agent::allow-test-api-changes", references: Any = None,
+                 budget_for: Callable[[str], ContextBudget] | None = None):
         self.references = references      # config.ReferencesSection, or None
+        self.budget_for = budget_for      # model -> its context budget; None: the runner section's own limits
         self.permission_label = permission_label
         self.llm = llm
         self.cfg = runner
@@ -340,16 +343,17 @@ class AgentRunner:
             n += len(str((tc.get("function") or {}).get("arguments") or ""))
         return n
 
-    def _compact(self, messages: list[dict[str, Any]], last_prompt_tokens: int = 0) -> None:
+    def _compact(self, messages: list[dict[str, Any]], last_prompt_tokens: int = 0,
+                 budget: ContextBudget | None = None) -> None:
         """Keep the conversation inside the model's context window.
 
-        The budget is ``max_context_chars``; when the gateway reported the previous prompt as larger than
-        ``max_context_tokens`` the budget shrinks in proportion (using the chars-per-token ratio actually
+        ``budget`` is the model's (see context.py; default: the runner section's limits). The limit is its
+        characters; when the gateway reported the previous prompt as larger than its tokens, the limit shrinks in proportion (using the chars-per-token ratio actually
         observed), so a tokenizer that is denser than assumed cannot overflow the window.
         """
         total = sum(self._chars(m) for m in messages)
-        limit = self.cfg.max_context_chars
-        max_tokens = self.cfg.max_context_tokens
+        limit = budget.chars if budget else self.cfg.max_context_chars
+        max_tokens = budget.tokens if budget else self.cfg.max_context_tokens
         if max_tokens and last_prompt_tokens > max_tokens:
             observed_cpt = total / last_prompt_tokens
             limit = min(limit, int(max_tokens * 0.85 * observed_cpt))
@@ -460,6 +464,10 @@ class AgentRunner:
         for m in messages:
             transcript.write("message", m)
         result = LoopResult(status=EXHAUSTED, messages=messages, model=model or self.llm.cfg.model)
+        budget = self.budget_for(result.model) if self.budget_for else None
+        if budget and budget.source == "gateway":
+            log.info("Context budget for %s: %s tokens (the gateway allows %s)", result.model,
+                     f"{budget.tokens:,}", f"{budget.window:,}")
         deadline = time.monotonic() + self.cfg.max_runtime_minutes * 60
         nudges = 0
         warn_at = sorted({max(1, int(max_iterations * f)) for f in self.cfg.budget_warning_fractions
@@ -484,7 +492,7 @@ class AgentRunner:
             if time.monotonic() > deadline:
                 result.detail = f"Runtime limit of {self.cfg.max_runtime_minutes} minutes reached"
                 break
-            self._compact(messages, last_prompt_tokens)
+            self._compact(messages, last_prompt_tokens, budget)
             try:
                 turn = self.llm.chat(messages, schemas, model=model, temperature=temperature,
                                      metadata=metadata, user=user)

@@ -7,6 +7,7 @@ from typing import Any
 
 from .agent import AgentRunner
 from .config import Config
+from .context import context_budget
 from .forge.gitlab import GitLabForge
 from .llm import LLMClient
 from .service import AgentService
@@ -61,7 +62,8 @@ def build_app(cfg: Config) -> App:
     forge = GitLabForge(cfg)
     llm = LLMClient(cfg.llm)
     runner = AgentRunner(llm, cfg.runner, cfg.agent.name, cfg.agent.instance_id,
-                         permission_label=cfg.labels.allow_test_changes, references=cfg.references)
+                         permission_label=cfg.labels.allow_test_changes, references=cfg.references,
+                         budget_for=lambda model: context_budget(cfg, model))
     if cfg.agent.role == "manager":
         from .manager import ManagerSource, ManagerWorker
 

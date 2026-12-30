@@ -26,6 +26,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .context import context_budget
 from .decisions import Decider, customized, predicate
 
 log = logging.getLogger(__name__)
@@ -112,9 +113,9 @@ def issue_text(issue: Any) -> str:
     return f"# Issue {issue.ref}: {issue.title}\n\n{issue.description or ''}" + (f"\n\n## Comments\n{notes}" if notes else "")
 
 
-def context_tokens(cfg: Any, gate: Any) -> int:
+def context_tokens(cfg: Any, gate: Any, model: str | None = None) -> int:
     """How much the developer model can hold in one session (tokens)."""
-    return int(gate.context_tokens or cfg.runner.max_context_tokens or cfg.runner.max_context_chars // 3)
+    return int(gate.context_tokens or context_budget(cfg, model).size)
 
 
 def developer_note(tokens: int) -> str:
@@ -124,10 +125,10 @@ def developer_note(tokens: int) -> str:
 
 
 def decide_split(cfg: Any, decider: Decider, llm: Any, issue: Any, gate: Any = None,
-                 deliver: str = "stacked") -> SplitPlan:
-    """Ask whether to split, and if so, plan the parts. Always returns a plan (split=False when not splitting)."""
+                 deliver: str = "stacked", model: str | None = None) -> SplitPlan:
+    """Ask whether to split, and if so, plan the parts (sized for the developer `model`). Always returns a plan (split=False when not splitting)."""
     gate = gate or cfg.decisions.split
-    tokens = context_tokens(cfg, gate)
+    tokens = context_tokens(cfg, gate, model)
     text = issue_text(issue) + "\n\n" + developer_note(tokens)
     now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
     if len(f"{issue.title}\n{issue.description or ''}") < gate.min_issue_chars:

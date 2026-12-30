@@ -264,7 +264,8 @@ def fetch_catalog(gw: Gateway, use_info: bool = True) -> tuple[dict[str, ModelIn
         if "model/info" not in e.sources:
             e.sources.append("model/info")
         e.tags |= set(_as_list(info.get("agent_tags")))
-        e.context = e.context or _int(info.get("max_input_tokens"))
+        # One name can cover several deployments, and the group reports the largest; a request may reach any of them.
+        e.context = min((c for c in (e.context, _int(info.get("max_input_tokens"))) if c), default=None)
         if info.get("supports_function_calling"):
             e.tools = True
         e.mode = e.mode or info.get("mode")
@@ -304,6 +305,7 @@ class ModelSelector:
         self._fetched = 0.0
         self._raw: dict[str, ModelInfo] = {}
         self.notes: list[str] = []
+        self._windows: dict[str, int] = {}      # last known input limit per model (`window`)
         self._rules: Rules = Rules()
         self._rules_mtime: float | None = None
         self._probes: dict[str, tuple[float, bool, str]] = {}
@@ -344,6 +346,17 @@ class ModelSelector:
                 for n in self.notes:
                     log.info("Model catalog: %s", n)
             return apply_rules(self._raw, self.rules())
+
+    def window(self, name: str) -> int | None:
+        """`name`'s input limit in tokens, or None if neither the gateway nor the rules give one. Works with
+        selection off. A gateway that is down for a moment doesn't lose a limit already read."""
+        cat = self.catalog()
+        if not any(m.context for m in self._raw.values()) and time.time() - self._fetched > 60:
+            cat = self.catalog(refresh=True)         # the last read got nothing: don't wait for refresh_minutes
+        found = cat[name].context if name in cat else None
+        if found:
+            self._windows[name] = found
+        return found or self._windows.get(name)
 
     # ------------------------------------------------------------------ probes
     def probe(self, name: str) -> tuple[bool, str]:
@@ -498,6 +511,11 @@ def selector_for(cfg: Any, llm: Any = None) -> ModelSelector | None:
     """The process's selector for this config's gateway, or None when selection is off."""
     if not getattr(cfg, "model_selection", None) or not cfg.model_selection.enabled:
         return None
+    return catalog_for(cfg, llm)
+
+
+def catalog_for(cfg: Any, llm: Any = None) -> ModelSelector:
+    """The process's selector whether or not selection is on, for what the gateway says about its models."""
     key = (cfg.llm.base_url, str(cfg.agent.tasking_dir), cfg.model_selection.rules_file, id(cfg))
     with _selectors_lock:
         sel = _selectors.get(key)

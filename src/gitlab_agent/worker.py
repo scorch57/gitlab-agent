@@ -414,7 +414,8 @@ class IssueWorker:
             if gate is not None:
                 # A grouped issue shares its merge request's branch, so its parts are commits on that branch.
                 deliver = "commits" if home else self._deliver(gate)
-                plan = decide_split(cfg, self.decider, self.runner.llm, issue, gate=gate, deliver=deliver)
+                plan = decide_split(cfg, self.decider, self.runner.llm, issue, gate=gate, deliver=deliver,
+                                    model=self._developer_model(issue))
                 log.info("%s: split check: %s (%s)", issue.ref,
                          f"{len(plan.parts)} parts as {plan.deliver}" if plan.split else "no split", plan.source)
                 if not dry_run:
@@ -447,6 +448,19 @@ class IssueWorker:
             merged["criteria"] = {**gate.criteria, **(override.get("criteria") or {})}
             gate = SplitGate.model_validate(merged)
         return gate if gate.enabled else None
+
+    def _developer_model(self, issue: Issue) -> str | None:
+        """The model that will do the work, before the run is prepared: parts are sized to its context. Only the
+        gateway's limits differ per model, so it isn't looked up otherwise."""
+        if self.cfg.runner.context_source != "gateway":
+            return None
+        try:
+            tasking = resolve_tasking(self.cfg.agent.tasking_dir, issue)
+            apply_selection(self.cfg, tasking, "developer.execute")
+            return tasking.model
+        except Exception:
+            log.warning("%s: could not work out the developer model for sizing", issue.ref, exc_info=True)
+            return None
 
     def _deliver(self, gate: SplitGate) -> str:
         # A fork's merge request can't target another merge request's branch, so forks can't stack.

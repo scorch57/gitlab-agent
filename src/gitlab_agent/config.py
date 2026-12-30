@@ -179,6 +179,12 @@ class RunnerSection(BaseModel):
     # history is compacted further, calibrated to the real chars-per-token ratio seen. Set it to ~80% of the
     # model's max input tokens (e.g. 90000 for a 131072-token window).
     max_context_tokens: int = 0
+    # Where the two limits above come from (context.py). "config": the values above, for every model. "gateway":
+    # each model's own input limit as the gateway reports it, times context_fraction; the values above are then used
+    # only for a model the gateway gives no limit for. Use "config" to hold a deployment to a smaller size.
+    context_source: Literal["config", "gateway"] = "config"
+    # The share of the gateway's input limit to fill; the rest is room for tool schemas and one turn's tool output.
+    context_fraction: float = Field(default=0.8, gt=0.0, le=0.95)
     # The developer keeps the issue's `- [ ]` task list current (adds sub-items, ticks them as work completes).
     update_issue_checklist: bool = True
     # Tell the model how much budget is left when it has used these fractions of max_iterations.
@@ -552,7 +558,8 @@ class SplitGate(YesNoGate):
     # Issues grouped onto an existing merge request's branch, and fork mode, always use commits.
     deliver: Literal["stacked", "commits"] = "stacked"
     # The developer model's working context, told to the split check and the planner so parts fit in it.
-    # 0 = from runner.max_context_tokens, else runner.max_context_chars / 3.
+    # 0 = the run's context budget: runner.max_context_tokens, else runner.max_context_chars / 3, or the
+    # gateway's limit with runner.context_source: gateway.
     context_tokens: int = Field(default=0, ge=0)
 
 

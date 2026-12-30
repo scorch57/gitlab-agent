@@ -760,7 +760,8 @@ small context. With a frontier model it's often unnecessary; leave it off for th
 `split: false` for a project in its tasking `config.yaml`.
 
 **Sized to the developer's context.** The split check and the planner are told how much the developer model
-can hold at once: `split.context_tokens`, else `runner.max_context_tokens`, else `runner.max_context_chars / 3`.
+can hold at once: `split.context_tokens`, else `runner.max_context_tokens`, else `runner.max_context_chars / 3`
+(or the model's limit from the gateway, see [Context limits](#context-limits-from-the-gateway-runnercontext_source)).
 "More than the developer can finish within its working context" counts as a reason to split, and the planner
 sizes the parts to fit, splitting further if one wouldn't.
 
@@ -873,6 +874,29 @@ first that passes is used. If none does, the configured model is used and the lo
 selection off (`--all-steps` for every role, `--no-probe` to skip the probes); `check` reports the choices when
 selection is on. Each choice is logged when it changes, and the merge request footer names the models used.
 
+## Context limits from the gateway (`runner.context_source`)
+
+A run compacts its history to stay inside the model's window. `runner.context_source` says where the limit
+comes from:
+
+| Value | Limit |
+|---|---|
+| `config` (default) | `runner.max_context_tokens` and `runner.max_context_chars`, the same for every model |
+| `gateway` | each model's own input limit as the gateway reports it (LiteLLM's `max_input_tokens`) × `runner.context_fraction` (0.8) |
+
+With `gateway`, the two local values are ignored, except for a model the gateway gives no limit for (the log says
+so). It works with model selection on or off, and each step gets the limit of the model it really uses. The
+limits are read again every `model_selection.refresh_minutes`; a run keeps the one it started with. It needs
+`model_selection.use_gateway_info` (on by default).
+
+To hold a deployment to a smaller size, set `context_source: config` and the size you want. To limit one model
+only, keep `gateway` and set its `context_tokens` in `models.yaml`, which wins over the gateway's number (it is
+multiplied by `context_fraction` too). When one name covers several deployments, the smallest limit counts.
+
+The gateway's number is whatever its config says, not a measurement. `gitlab-agent models` shows the limit in use
+next to the gateway's, and `check --context-tokens N` tests that a prompt of about N tokens really arrives whole.
+In model selection, a step's default `min_context` is still `runner.max_context_tokens`.
+
 ## Reviewer role
 
 A second deployment of the same image with `agent.role: reviewer`. Use `config/reviewer.yaml`
@@ -981,6 +1005,7 @@ instances, because `scope=all` includes every public and internal project the us
 | `submission.mode` | `merge_request` | `merge_request` or `pull_request` (fork) |
 | `submission.branch_prefix` | `agent/` | The only namespace the agent may push to |
 | `runner.max_iterations` / `max_runtime_minutes` | 60 / 45 | Per-task limits |
+| `runner.context_source` / `context_fraction` | `config` / 0.8 | Take context limits from the config, or from the gateway per model (see [Context limits](#context-limits-from-the-gateway-runnercontext_source)) |
 | `runner.forbidden_paths` | `.gitlab-ci.yml`, CODEOWNERS… (example) | Changes here are discarded before commit |
 | `runner.denied_command_patterns` | push/remote/credential regexes | Shell commands the agent may not run |
 | `runner.passthrough_env` / `command_env` | – | Deliberately expose env vars to agent commands |
