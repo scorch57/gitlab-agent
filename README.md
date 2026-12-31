@@ -265,7 +265,12 @@ up), the developer gives it its own branch and merge request **on top of** that 
   pipeline fails and the branch below has commits it doesn't have, the developer merges those in, changes nothing else
   and lets the new pipeline decide. Only a failure on an up-to-date branch is worked on as its own error. While the
   pipeline passes, nothing is merged: it is assumed that the upper one doesn't need the newer commits. They aren't
-  merged either if the lower pipeline failed. If they conflict, the branch stays as it is and the note asks for a person.
+  merged either if the lower pipeline failed.
+* **The developer resolves conflicts itself.** It sees both versions, what they started from and what each side was asked to
+  do, and keeps both sides' work, such as two arguments added on the same line. The result counts only without conflict
+  markers, with the existing tests intact and with the project's `verify` commands passing. The note says how the sides were
+  combined. If the *instructions* behind the two sides contradict each other, it changes nothing, quotes both and asks for a
+  decision; your answer in a comment is followed in the next round. If it can't get a working result, the note says so.
 
 It needs `submission.mode: merge_request`, because a fork's merge request can't target another one's branch. With
 `stack_dependents: false`, an issue is only ever added to a related merge request or started from the default branch.

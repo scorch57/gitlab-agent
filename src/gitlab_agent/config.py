@@ -390,7 +390,8 @@ class FollowUpSection(BaseModel):
     resolve_addressed_threads: bool = False
     ignore_comment_authors: list[str] = Field(default_factory=list)  # e.g. bots whose comments need no action
     # When the pipeline of a merge request stacked on another one fails, first look whether the branch below has newer
-    # commits. If so, merge them in and let the new pipeline decide, before anything is "fixed" in the code.
+    # commits. If so, merge them in and let the new pipeline decide, before anything is "fixed" in the code. The
+    # developer resolves conflicts itself; a person is asked only when the instructions behind the sides contradict.
     update_from_base: bool = True
     max_attempts: int = 3                # per MR head commit, when a round errors or hits limits
     # Rounds of answering an automated reviewer on one merge request; what it raises after that is left to a person,

@@ -239,17 +239,33 @@ class GitWorkspace:
 
     def merge_target(self, target_branch: str) -> list[str]:
         """Merge the commits `missing_from` fetched into this branch as a merge commit. Returns the files that conflict;
-        then nothing is changed."""
+        then the merge is still in progress: end it with `finish_merge` or `abort_merge`."""
         try:
-            self.git("merge", "--no-ff", "--no-verify", "-m", f"Merge branch '{target_branch}' into {self.branch}",
-                     "refs/agent/target")
+            self.git("-c", "merge.conflictStyle=diff3", "merge", "--no-ff", "--no-verify", "-m",
+                     f"Merge branch '{target_branch}' into {self.branch}", "refs/agent/target")
             return []
         except GitError:
             files = self.git("diff", "--name-only", "--diff-filter=U").splitlines()
-            self.git("merge", "--abort", check=False)
             if not files:           # not a conflict, e.g. no common history in a shallow clone
+                self.abort_merge()
                 raise
             return files
+
+    def merging(self) -> bool:
+        return (self.path / ".git" / "MERGE_HEAD").exists()
+
+    def abort_merge(self) -> None:
+        """Drop a merge in progress with everything in the working tree, also what was edited to resolve it."""
+        if self.merging():
+            self.git("reset", "-q", "--hard", "HEAD")
+            self.git("clean", "-fdq")
+
+    def finish_merge(self, target_branch: str) -> str:
+        """Commit the resolved merge. Returns its sha."""
+        self.git("add", "-A")
+        self.git("commit", "--no-verify", "-m", f"Merge branch '{target_branch}' into {self.branch}")
+        self.git("merge-base", "--is-ancestor", "refs/agent/target", "HEAD")     # raises unless it really is that merge
+        return self.git("rev-parse", "HEAD")
 
     def merge_base_with(self, url: str, target_branch: str) -> str | None:
         """The commit this branch forked from `target_branch` (fetched from `url`), or None if unknown."""

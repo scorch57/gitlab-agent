@@ -129,6 +129,7 @@ class ProgressKeeper:
             return None
         try:
             gw.git("rebase", "--abort", check=False)   # in case it stopped mid-operation
+            gw.abort_merge()                           # half a merge isn't work to continue from; it is simply done again
             gw.revert_paths(self.forbidden_paths)
             self._drop_protected_tests(gw)    # the next attempt would only be refused them again
             gw.git("add", "-A")
