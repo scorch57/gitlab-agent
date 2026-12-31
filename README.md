@@ -260,7 +260,12 @@ up), the developer gives it its own branch and merge request **on top of** that 
 * **Tests** that exist on the branch below are protected, like those on the default branch.
 * **Merge from the bottom up.** With `submission.remove_source_branch`, GitLab retargets the next merge request to
   the default branch when the one below is merged. If the one below is *closed* instead, retarget the upper one by
-  hand. Later commits on the lower branch aren't merged into the upper one automatically.
+  hand.
+* **A failed pipeline first looks below** (`followup.update_from_base`, on by default). When the upper merge request's
+  pipeline fails and the branch below has commits it doesn't have, the developer merges those in, changes nothing else
+  and lets the new pipeline decide. Only a failure on an up-to-date branch is worked on as its own error. While the
+  pipeline passes, nothing is merged: it is assumed that the upper one doesn't need the newer commits. They aren't
+  merged either if the lower pipeline failed. If they conflict, the branch stays as it is and the note asks for a person.
 
 It needs `submission.mode: merge_request`, because a fork's merge request can't target another one's branch. With
 `stack_dependents: false`, an issue is only ever added to a related merge request or started from the default branch.

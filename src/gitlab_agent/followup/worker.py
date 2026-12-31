@@ -58,6 +58,7 @@ RETRIED = "retried"          # environment failures retried
 LIMIT = "limit"              # too many consecutive failed pipelines; handed to a human
 GAVE_UP = "gave_up"
 PARTIAL = "partial"          # pushed some progress (WIP commit or confirmed error fixes) but not everything
+UPDATED = "updated"          # stacked: merged newer commits of the branch below, the new pipeline decides
 RETRY = "retry"              # round failed; will be retried on a later poll
 STOPPED = "stopped"          # a human took over (labels.human_override) during the round; nothing was written
 FAILED = "failed"            # round failed max_attempts times for this commit
@@ -198,6 +199,8 @@ class FollowUpWorker:
         if dry_run:
             log.info("[dry-run] would comment on %s:\n%s", fu.ref, body)
             return
+        if fu.base_conflict:
+            body += f"\n\n**Needs a person:** {fu.base_conflict}"
         self.forge.comment_mr(fu.mr, self._redact(body))
 
     def _footer(self, iterations: int = 0, usage: dict[str, int] | None = None, loop: Any = None) -> str:
@@ -640,6 +643,52 @@ class FollowUpWorker:
                  handler=skip_error),
         ]
 
+    # ------------------------------------------------------------------ stacked: newer commits below
+    def _update_from_base(self, fu: FollowUp, gw: GitWorkspace, url: str, dry_run: bool) -> FollowUpOutcome | None:
+        """The pipeline of a stacked merge request failed: the cause may already be fixed in the branch below. Merge
+        what is new there and let the next pipeline decide. None if the round should go on with the code as it is."""
+        mr, p = fu.mr, fu.pipeline
+        assert p is not None
+        if not (self.cfg.followup.update_from_base and mr.target_branch.startswith(self.cfg.submission.branch_prefix)
+                and mr.source_project_id in (None, mr.project_id)):
+            return None
+        try:
+            new = gw.missing_from(url, mr.target_branch)
+            if not new:
+                return None
+            below = next((m for m in self.forge.list_my_open_merge_requests()
+                          if (m.project_id, m.source_branch) == (mr.project_id, mr.target_branch)), None)
+            state = self.forge.get_merge_request(below.project_id, below.iid).head_pipeline if below else None
+            if state and state.status == "failed":
+                log.info("%s: not merging %d new commit(s) of %s: its own pipeline failed", fu.ref, len(new), below.ref)
+                return None
+            conflicts = gw.merge_target(mr.target_branch)
+        except GitError as exc:
+            log.warning("%s: couldn't update from %s: %s", fu.ref, mr.target_branch, exc)
+            return None
+        listed = "\n".join(f"- {c}" for c in new[:10]) + (f"\n- … and {len(new) - 10} more" if len(new) > 10 else "")
+        name = below.ref if below else f"`{mr.target_branch}`"
+        if conflicts:
+            fu.base_conflict = (f"`{mr.target_branch}` ({name}), which this merge request is stacked on, has {len(new)} newer "
+                                f"commit(s) that don't merge cleanly. Conflicts in: "
+                                + ", ".join(f"`{f}`" for f in conflicts[:10]) + f".\n{listed}")
+            log.info("%s: %d new commit(s) of %s conflict in %s", fu.ref, len(new), name, ", ".join(conflicts[:10]))
+            return None
+        if self._taken_over(mr):
+            return FollowUpOutcome(STOPPED, fu.ref, mr.sha, detail="human override set during the round")
+        if not dry_run:
+            gw.push(url, force=False)
+        sha = gw.git("rev-parse", "HEAD")
+        # No `upto`: review feedback is still open and handled in a later round.
+        self._note(fu, (f"### 🤖 Follow-up: updated from {name}\n\n[Pipeline #{p.id}]({p.web_url}) failed, and the merge "
+                        f"request below this one has {len(new)} commit(s) this branch didn't have:\n\n{listed}\n\nI merged "
+                        f"them in as {sha[:8]} and changed nothing else. If the new pipeline still fails, I'll fix it here."
+                        f"\n\n{self._footer()}\n"
+                        + followup_marker(action=UPDATED, pipeline=p.id, sha=mr.sha)), dry_run)
+        log.info("%s: merged %d new commit(s) of %s", fu.ref, len(new), name)
+        return FollowUpOutcome(DRY_RUN if dry_run else UPDATED, fu.ref, mr.sha, pushed_sha=sha,
+                               detail=f"merged {len(new)} new commit(s) of {mr.target_branch}")
+
     # ------------------------------------------------------------------ round
     def _process(self, fu: FollowUp, dry_run: bool, holder: dict[str, GitWorkspace]) -> FollowUpOutcome:
         cfg, mr, F = self.cfg, fu.mr, self.cfg.followup
@@ -672,6 +721,8 @@ class FollowUpWorker:
         gw.adopt_branch(mr.source_branch)
         if gw.base_sha != mr.sha:
             raise RetryLater(f"branch moved to {gw.base_sha[:8] if gw.base_sha else '?'} since {mr.sha[:8]}")
+        if fu.pipeline and failed_jobs and (updated := self._update_from_base(fu, gw, repo.clone_url, dry_run)):
+            return updated
         wip = wip_branch(cfg.submission.branch_prefix, "mr", mr.iid)
         gw.save_to = (f"mr:{fu.ref}", None if dry_run else repo.clone_url, wip)   # type: ignore[attr-defined]
         if not dry_run:
@@ -745,6 +796,9 @@ class FollowUpWorker:
                           if fu.threads or fu.comments else None)
         task = build_followup_task(mr, issue, failed_jobs, fu.threads, fu.comments, list(tools), tasking.verify,
                                    errors=tracker, branch_changes=branch_changes, other_issues=linked[1:])
+        if fu.base_conflict:
+            task += ("\n\n## Newer commits in the branch below\n" + fu.base_conflict + "\n\nThe failure may come from this. "
+                     "Don't merge or rebase; if you have to change one of these files, keep the change small.")
         people = [t for i in linked for t in (i.description, *(n.body for n in i.notes))]
         people += [n.body for d in fu.threads for n in d.notes] + [c.body for c in fu.comments]
         task += self.runner.add_references(

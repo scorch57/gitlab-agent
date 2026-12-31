@@ -58,6 +58,7 @@ class FollowUp:
     failed_streak: int = 0                               # consecutive head commits with failed pipelines
     threads: list[Discussion] = field(default_factory=list)
     comments: list[DiscussionNote] = field(default_factory=list)
+    base_conflict: str = ""     # newer commits of the branch below that couldn't be merged in, for the note and the task
 
     @property
     def ref(self) -> str:
@@ -141,7 +142,8 @@ class FollowUpSource:
             return None, REVIEW_LIMIT if left else "nothing to follow up"
         if fu.pipeline:
             progress = {m["sha"] for m in agent_markers
-                        if m.get("sha") and m.get("fixes", "").isdigit() and int(m["fixes"]) > 0}
+                        if m.get("sha") and (m.get("action") == "updated"      # only merged the branch below in
+                                             or m.get("fixes", "").isdigit() and int(m["fixes"]) > 0)}
             fu.failed_streak = self._failed_streak(mr, progress)
         return fu, fu.describe()
 

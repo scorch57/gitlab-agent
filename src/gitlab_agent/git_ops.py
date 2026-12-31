@@ -232,6 +232,25 @@ class GitWorkspace:
             return None
         return [tuple(l.split("\t", 1)) for l in out.splitlines() if "\t" in l]  # type: ignore[misc]
 
+    def missing_from(self, url: str, target_branch: str) -> list[str]:
+        """Commits of `target_branch` (fetched from `url`) that this branch doesn't have yet, newest first."""
+        self.git("fetch", "--no-tags", url, f"+refs/heads/{target_branch}:refs/agent/target", authenticated=True)
+        return self.git("log", "--no-merges", "--format=%h %s", "HEAD..refs/agent/target").splitlines()
+
+    def merge_target(self, target_branch: str) -> list[str]:
+        """Merge the commits `missing_from` fetched into this branch as a merge commit. Returns the files that conflict;
+        then nothing is changed."""
+        try:
+            self.git("merge", "--no-ff", "--no-verify", "-m", f"Merge branch '{target_branch}' into {self.branch}",
+                     "refs/agent/target")
+            return []
+        except GitError:
+            files = self.git("diff", "--name-only", "--diff-filter=U").splitlines()
+            self.git("merge", "--abort", check=False)
+            if not files:           # not a conflict, e.g. no common history in a shallow clone
+                raise
+            return files
+
     def merge_base_with(self, url: str, target_branch: str) -> str | None:
         """The commit this branch forked from `target_branch` (fetched from `url`), or None if unknown."""
         try:
