@@ -155,6 +155,15 @@ class GitWorkspace:
             raise GitError(msg)
         return proc.stdout.strip()
 
+    def patch(self, base: str, ref: str) -> bytes:
+        """The diff between two commits exactly as git wrote it. `git()` trims its output and converts line endings; a patch
+        whose last context line is blank, or that has CRLF lines, no longer applies after that."""
+        proc = subprocess.run(["git", "diff", "--binary", "--no-color", "--no-ext-diff", base, ref], cwd=str(self.path),
+                              env=self._env(False), capture_output=True)
+        if proc.returncode != 0:
+            raise GitError(f"git diff failed ({proc.returncode}): {proc.stderr.decode(errors='replace').strip()}")
+        return proc.stdout
+
     # ------------------------------------------------------------------ lifecycle
     def clone(self, url: str, branch: str, depth: int | None = None) -> None:
         if self.path.exists():
@@ -231,6 +240,13 @@ class GitWorkspace:
         except GitError:
             return None
         return [tuple(l.split("\t", 1)) for l in out.splitlines() if "\t" in l]  # type: ignore[misc]
+
+    def line_count(self, path: str) -> int | None:
+        """Number of lines of a text file in the working tree, or None if there is no such file."""
+        target = (self.path / path).resolve()
+        if not target.is_relative_to(self.path.resolve()) or not target.is_file():
+            return None
+        return len(target.read_text(errors="replace").splitlines())
 
     def missing_from(self, url: str, target_branch: str) -> list[str]:
         """Commits of `target_branch` (fetched from `url`) that this branch doesn't have yet, newest first."""

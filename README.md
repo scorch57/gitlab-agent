@@ -266,6 +266,9 @@ up), the developer gives it its own branch and merge request **on top of** that 
   and lets the new pipeline decide. Only a failure on an up-to-date branch is worked on as its own error. While the
   pipeline passes, nothing is merged: it is assumed that the upper one doesn't need the newer commits. They aren't
   merged either if the lower pipeline failed.
+* **A conflict with the target is worked on too** (`followup.resolve_conflicts`, on by default). When GitLab can't merge one
+  of the developer's merge requests, for example into `main` after a sibling was merged, it merges the target in the same
+  way, whatever the pipeline says. It waits while the merge request below is failing or running.
 * **The developer resolves conflicts itself.** It sees both versions, what they started from and what each side was asked to
   do, and keeps both sides' work, such as two arguments added on the same line. The result counts only without conflict
   markers, with the existing tests intact and with the project's `verify` commands passing. The note says how the sides were
@@ -342,7 +345,7 @@ before.
 
 The checkboxes on the issue are set from the verdicts (a wrong tick is removed; needs `runner.update_issue_checklist`),
 and the merge request lists each criterion with its evidence. An issue split into parts is checked once, after its last
-part. Follow-up rounds on an open merge request don't repeat the check. Each check is a `*-acceptance.jsonl` transcript.
+part. Each check is a `*-acceptance.jsonl` transcript.
 
 ```yaml
 acceptance:
@@ -350,7 +353,18 @@ acceptance:
   max_fix_rounds: 3
   max_iterations: 60      # for one check
   model: null             # e.g. a stronger model; null = the developer's
+  recheck_followups: true # check again before a later round's changes are pushed
 ```
+
+**Later rounds check again** (`recheck_followups`). When review feedback, a failed pipeline or resolved conflicts change the
+code of a merge request whose criteria were checked, all of them are checked again before the push, and unmet ones go back
+to the developer as above. If they still aren't met, nothing is pushed: the note lists them and the work is saved.
+Criteria that were already unticked don't hold a push back, and people's comments on the merge request count as changes to
+the criteria. Not checked again: merges without conflicts and rounds that only push partial progress.
+
+**Exact values.** For each value the issue fixes, such as a colour or format, the check states what is required and what the
+code does. A "met" that doesn't fit its own comparison counts as unmet, and terminal colour codes are translated (33 is
+yellow, not orange).
 
 ## Letting the developer adapt existing tests (`agent::allow-test-api-changes`)
 
@@ -784,8 +798,10 @@ model can call or talk its way around. Off by default (`decisions.enabled: false
 
 | Check | Role | Question | Below the threshold |
 |---|---|---|---|
-| `decisions.approve` | reviewer | Is this MR safe to approve as is? (asked only when the review found nothing) | `mode: advisory` (default): approved as before; the summary adds a "Second opinion (advisory)" paragraph with the score. `mode: gate`: no approval; the summary says it needs a human to approve, why, and what to do (nothing from the author); label `agent-review::needs-human` (`review.labels.held`); `review.request_reviewers_on_approve` / `mention_on_approve` are used; status `held` |
+| `decisions.approve` | reviewer | Is this MR safe to approve as is? (asked only when the review found nothing) | `mode: advisory` (default): approved as before; the score is logged, and with `post_advisory_scores` the summary adds a "Second opinion (advisory)" paragraph. `mode: gate`: no approval; the summary says it needs a human to approve, why, and what to do (nothing from the author); label `agent-review::needs-human` (`review.labels.held`); `review.request_reviewers_on_approve` / `mention_on_approve` are used; status `held` |
 | `decisions.resolved` | reviewer | For each thread the review calls fixed: do the changes since the last review fix it? (fixed / partly / not fixed) | The thread stays open with "🤔 Not confirmed fixed" and the score; it counts as an open item, so no approval |
+| `decisions.needs_change` | reviewer | For each minor comment, general concern and carried-over concern: does it ask for a change or report something wrong? | At least `threshold` (0.9) sure that it doesn't: the point is left out of the review and not carried over; the log lists it. Blocker and major comments are never left out, and without a usable answer the point stays |
+| `decisions.same_point` | reviewer | Do two points describe the same problem in other words? | At least `threshold` (0.9) sure that they do: it is listed once. Unsure: both stay |
 | `decisions.split` | developer | Should this issue be several smaller merge requests? | One merge request, as before |
 | `decisions.review_check` | reviewer | Does this review actually cover the changes? | See "Checking each step" below |
 | `decisions.plan` | developer | Will the planning model's plan fully resolve the issue? | See below |
@@ -806,7 +822,8 @@ from what the role says about its work:
 | `result` | after the changes are committed, before the MR is opened or extended (a split issue: once, on all its parts; stacked parts: not checked) | the issue and the diff, not the developer's summary | one more session on the branch with the doubt as feedback; its commit is kept only if it finishes |
 | `new_issues` | before each issue is created | the goal, the existing issues and the proposed issue | the draft is refused once with the doubt as feedback; the next draft is created either way |
 
-With `mode: advisory` (the default) nothing is redone or held: a low score adds a "(advisory)" note where people
+With `mode: advisory` (the default) nothing is redone or held, and the score is only in the log and `decisions.jsonl`: a bare
+number is often wrong and misleads people. With `decisions.post_advisory_scores: true` it is also posted: a low score adds a "(advisory)" note where people
 read it (the review summary, the MR description and issue comment, the new issue), and a good one a line of
 small print. With `mode: gate`, a step that still scores low after its second try carries on, but is flagged:
 the note says so and the merge request or issue gets `decisions.flag_label` (`needs-human-check`). The

@@ -140,6 +140,8 @@ def previous_review_section(prev: PreviousReview, max_chars: int) -> list[str]:
         lines += ["Check each of your earlier findings against the current code and report every one of them in "
                   "`previous_findings` (`id`, `status`: `fixed`, `not_fixed` or `obsolete`, and a short `note`). "
                   "Don't post an earlier finding again as a new comment.", ""]
+        lines[-1:] = ["If an earlier finding asks for no change (it only notes something normal or acceptable), report it as "
+                      "`obsolete`; don't keep it open.", ""]
         for f in prev.findings:
             where = f" `{f.where}`" if f.where else ""
             state = "" if f.open else " (thread marked resolved, check that it really is fixed)"

@@ -105,6 +105,7 @@ followup:                   # keep working the merge requests this agent opened
   ignore_comment_authors: []            # e.g. ["renovate-bot"]
   max_attempts: 3
   update_from_base: true               # stacked and failing: first merge newer commits of the branch below
+  resolve_conflicts: true              # GitLab can't merge it into its target: merge the target in and resolve that
   max_automated_review_rounds: 3       # rounds of answering the reviewer agent per merge request; then a person decides (0 = no limit)
   push_partial_progress: true          # out of budget but checks improved: push a WIP commit
   challenge_first_give_up: true        # don't accept 'can't fix my own build errors' on the first try
@@ -119,6 +120,7 @@ acceptance:                 # before a request is opened, a separate session che
   max_fix_rounds: 3         # unmet criteria go back to the developer this often, then the issue fails without a request
   max_iterations: 60        # tool-calling turns for one check
   model: null               # null = the developer's model
+  recheck_followups: true   # check them again before a later round's changes are pushed
 
 runner:
   max_iterations: 60
@@ -177,6 +179,7 @@ decisions:                  # optional typed checks with probabilities (via the 
   model: null               # decision model alias on the gateway, e.g. decider; null = the chat model answers instead
   endpoint: systemone       # systemone (yes/no questions carry criteria for true/false) | decisions (OpenAI format)
   fallback: chat            # chat | none: what answers when there's no decision model or it fails
+  post_advisory_scores: false   # true: also show the scores of advisory checks in merge requests and issues
   split:                    # developer: split a big issue into smaller parts, each its own run
     enabled: true
     threshold: 0.75         # P(should split) needed

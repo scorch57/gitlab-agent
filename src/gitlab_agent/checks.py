@@ -15,10 +15,13 @@ flags it (`decisions.flag_label`). A check that can't give a usable answer never
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any
 
 from .decisions import Decider, Question, customized, predicate
+
+log = logging.getLogger(__name__)
 
 REVIEW_COVERS = predicate(
     "review_covers_changes",
@@ -65,6 +68,7 @@ class CheckResult:
     source: str = ""
     why: str = ""              # why there was no usable answer
     retried: bool = False      # gate mode redid the step after a low score
+    public: bool = True        # mentioned in GitLab; False: only in the log (decisions.post_advisory_scores)
 
     @property
     def usable(self) -> bool:
@@ -117,11 +121,14 @@ def run_check(decider: Decider, cfg: Any, name: str, what: str, question: Questi
     gate = getattr(cfg.decisions, name)
     if not (cfg.decisions.enabled and gate.enabled):
         return None
-    res = CheckResult(name, what, None, gate.threshold, gate.mode == "gate", retried=retried)
+    res = CheckResult(name, what, None, gate.threshold, gate.mode == "gate", retried=retried,
+                      public=gate.mode == "gate" or cfg.decisions.post_advisory_scores)
     result = decider.ask(text, [customized(question, gate)], purpose=purpose, ref=ref)
     a = result.get(question.name) if result else None
     if a is None or a.probability is None:
         res.why = result.why(question.name) if result else "nothing could answer it"
         return res
     res.probability, res.source = a.probability, result.note()
+    if not res.public:
+        log.info("%s: %s", ref, res.score())
     return res

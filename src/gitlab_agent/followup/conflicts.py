@@ -32,7 +32,7 @@ LOCK_FILES = {"Cargo.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", 
               "composer.lock", "go.sum"}
 
 SYSTEM = """\
-You are a software developer finishing a git merge. Branch `{ours}` is stacked on `{theirs}`, which has newer commits. They \
+You are a software developer finishing a git merge. Branch `{ours}` is based on `{theirs}`, which has newer commits. They \
 are being merged into `{ours}`, and both sides changed the same places. The merge is in progress in the repository you are \
 in; the conflicting files contain conflict markers:
 

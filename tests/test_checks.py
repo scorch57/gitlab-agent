@@ -7,7 +7,7 @@ from .test_manager import ISSUE_A, STATUS, manager, tool_results
 from .test_planning import EXECUTE, PLANNER
 from .test_review import CLEAN, GREET, REVIEWER, gl, open_mr, reviewer  # noqa: F401  (gl is a fixture)
 
-ON = {"decisions__enabled": True, "decisions__model": "decider"}
+ON = {"decisions__enabled": True, "decisions__model": "decider", "decisions__post_advisory_scores": True}
 FLAG = "needs-human-check"
 
 

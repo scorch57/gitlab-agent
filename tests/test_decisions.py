@@ -11,7 +11,7 @@ from .test_review_complete import FIXED, first_review_then_push, submit
 
 # The checks of each role's own work are tested on their own (test_checks.py); here they stay out of the way.
 OFF_CHECKS = {f"decisions__{k}": {"enabled": False} for k in ("review_check", "plan", "result", "new_issues")}
-ON = {"decisions__enabled": True, "decisions__model": "decider", **OFF_CHECKS}
+ON = {"decisions__enabled": True, "decisions__model": "decider", "decisions__post_advisory_scores": True, **OFF_CHECKS}
 GATE = {"mode": "gate"}
 
 

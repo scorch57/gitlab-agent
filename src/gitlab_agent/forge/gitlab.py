@@ -153,6 +153,7 @@ class _ReviewMixin(_FollowUpMixin):
             updated_at=getattr(obj, "updated_at", "") or "",
             head_pipeline=pipeline,
             diff_refs=getattr(obj, "diff_refs", None) or None,
+            has_conflicts=getattr(obj, "has_conflicts", None) is True,
         )
 
     def list_open_merge_requests(self) -> list[MergeRequest]:

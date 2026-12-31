@@ -142,7 +142,7 @@ class ProgressKeeper:
                    f"Saved automatically so the next attempt can continue from it.\n\n{BASE_TRAILER}: {base}")
             patch, meta = self._paths(key)
             self.dir.mkdir(parents=True, exist_ok=True)
-            patch.write_text(gw.git("diff", "--binary", base, "HEAD") + "\n")
+            patch.write_bytes(gw.patch(base, "HEAD"))
             info = {"base": base, "branch": branch, "files": files, "reason": reason[:500],
                     "saved_at": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()), "pushed": False}
             saved = Saved(branch=None, patch=patch, files=files)
@@ -164,7 +164,8 @@ class ProgressKeeper:
     # ------------------------------------------------------------------ restore
     def restore(self, gw: GitWorkspace, *, key: str, url: str, branch: str) -> Restored | None:
         """Re-apply saved unfinished work onto the checked-out branch as uncommitted changes."""
-        patch_text, base, source, saved_at = None, None, "", ""
+        patch: bytes | None = None
+        base, source, saved_at = None, "", ""
         patch_path, meta_path = self._paths(key)
         meta = {}
         if meta_path.exists():
@@ -182,32 +183,33 @@ class ProgressKeeper:
                 gw.fetch_ref(url, branch, "refs/agent/progress")
                 m = _BASE_RX.search(gw.git("log", "-1", "--format=%B", "refs/agent/progress"))
                 base = m.group(1) if m else gw.git("rev-parse", "refs/agent/progress~1")
-                patch_text = gw.git("diff", "--binary", base, "refs/agent/progress") + "\n"
+                patch = gw.patch(base, "refs/agent/progress")
                 source = f"the branch `{branch}`"
                 saved_at = gw.git("log", "-1", "--format=%cd", "--date=format:%Y-%m-%d %H:%M",
                                   "refs/agent/progress")
             except GitError:
                 log.warning("Could not read unfinished work from %s", branch, exc_info=True)
-                patch_text = None
-        if patch_text is None and patch_path.exists():
-            patch_text, base = patch_path.read_text(), meta.get("base")
+                patch = None
+        if patch is None and patch_path.exists():
+            patch, base = patch_path.read_bytes(), meta.get("base")
             source, saved_at = "a copy the agent kept locally", meta.get("saved_at", "")
-        if not patch_text or not patch_text.strip():
+        if not patch or not patch.strip():
             return None
 
-        files = re.findall(r"^diff --git a/(.+?) b/", patch_text, re.M)
+        files = re.findall(r"^diff --git a/(.+?) b/", patch.decode(errors="replace"), re.M)
         remote_changes: list[str] = []
         if base and subprocess.run(["git", "merge-base", "--is-ancestor", base, "HEAD"], cwd=gw.path,
                                    capture_output=True).returncode == 0:
             remote_changes = gw.git("log", "--format=%h %an: %s", f"{base}..HEAD").splitlines()
         proc = subprocess.run(["git", "apply", "--3way", "--whitespace=nowarn", "-"], cwd=gw.path,
-                              input=patch_text, capture_output=True, text=True)
+                              input=patch, capture_output=True)
+        problem = proc.stderr.decode(errors="replace").strip()
         if proc.returncode != 0:
             gw.git("reset", "-q", "--hard", "HEAD")
             gw.git("clean", "-fdq")
-            log.warning("Unfinished work for %s doesn't apply any more: %s", key, proc.stderr.strip()[:300])
+            log.warning("Unfinished work for %s doesn't apply any more: %s", key, problem[:300])
             return Restored(source, files, applied=False, saved_at=saved_at, remote_changes=remote_changes,
-                            error=(proc.stderr.strip().splitlines() or ["conflicts"])[-1])
+                            error=(problem.splitlines() or ["conflicts"])[-1])
         gw.git("reset", "-q")         # leave the changes unstaged, like the model's own edits
         log.info("Restored unfinished work for %s from %s (%d files)", key, source, len(files))
         return Restored(source, files, applied=True, saved_at=saved_at, remote_changes=remote_changes)

@@ -83,11 +83,18 @@ decisions:                  # optional typed checks with probabilities (via the 
   model: null               # decision model alias on the gateway, e.g. decider; null = the chat model answers instead
   endpoint: systemone       # systemone (yes/no questions carry criteria for true/false) | decisions (OpenAI format)
   fallback: chat            # chat | none: what answers when there's no decision model or it fails
+  post_advisory_scores: false   # true: also show the scores of advisory checks in the review
   approve:                  # second check before approving a clean review
     enabled: true
     mode: advisory          # advisory: approve as before, show the score | gate: below the threshold, leave it to a human
     threshold: 0.8          # P(safe to approve) needed (gate), or below which the summary flags it (advisory)
     when_unavailable: approve   # gate mode: approve | hold, when nothing could answer
+  needs_change:             # leave out points that ask for no change, such as "needs cargo, which is standard"
+    enabled: true
+    threshold: 0.9          # how sure the check must be that nothing is asked for
+  same_point:               # list a point once when it comes back in other words
+    enabled: true
+    threshold: 0.9
   resolved:                 # second check before resolving a thread the review calls fixed
     enabled: true
     threshold: 0.8

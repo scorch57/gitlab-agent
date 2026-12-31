@@ -284,6 +284,9 @@ class AcceptanceSection(BaseModel):
     enabled: bool = True
     max_fix_rounds: int = Field(default=3, ge=0)      # then the issue fails with the unmet criteria, without a request
     max_iterations: int = Field(default=60, ge=1)     # tool-calling turns for one check
+    # Check them again when a later round (review feedback, a failed pipeline, resolved conflicts) changes the code of a
+    # merge request whose criteria were checked when it was opened, before the change is pushed.
+    recheck_followups: bool = True
     model: str | None = None                          # None = the developer's model
 
 
@@ -393,6 +396,9 @@ class FollowUpSection(BaseModel):
     # commits. If so, merge them in and let the new pipeline decide, before anything is "fixed" in the code. The
     # developer resolves conflicts itself; a person is asked only when the instructions behind the sides contradict.
     update_from_base: bool = True
+    # When GitLab reports that one of the agent's merge requests conflicts with its target (another one was merged first),
+    # merge the target in and resolve the conflicts the same way. Not limited to stacked merge requests.
+    resolve_conflicts: bool = True
     max_attempts: int = 3                # per MR head commit, when a round errors or hits limits
     # Rounds of answering an automated reviewer on one merge request; what it raises after that is left to a person,
     # so two agents can't keep each other busy. People's comments always count. 0 = no limit.
@@ -615,9 +621,17 @@ class DecisionsSection(BaseModel):
     # to other tokens, the yes/no split is meaningless: e.g. "85% yes" built from 2% of the mass. Such answers
     # (label mass below this, or a top token that isn't an answer) count as no answer at all.
     min_label_mass: float = Field(default=0.5, ge=0.0, le=1.0)
+    # Put the scores of `mode: advisory` checks into merge requests and issues. Off: they are only in the log and in
+    # decisions.jsonl. A bare number without reasons is often wrong, and next to working code it misleads people.
+    post_advisory_scores: bool = False
     log: bool = True                      # every decision -> <state_dir>/decisions.jsonl (for checking thresholds)
     approve: ApproveGate = Field(default_factory=ApproveGate)       # reviewer: second check before approving
     resolved: DecisionGate = Field(default_factory=DecisionGate)    # reviewer: confirm "fixed" before resolving
+    # reviewer: leave out points that ask for no change ("X needs Y installed, which is standard"). `threshold` is how sure
+    # the check has to be that nothing is asked for; without a usable answer the point stays.
+    needs_change: DecisionGate = Field(default_factory=lambda: DecisionGate(threshold=0.9))
+    # reviewer: whether two points say the same thing in other words, so a point isn't listed twice. Unsure: both stay.
+    same_point: DecisionGate = Field(default_factory=lambda: DecisionGate(threshold=0.9))
     split: SplitGate = Field(default_factory=SplitGate)             # developer: split a big issue into stacked MRs
     review_check: CheckGate = Field(default_factory=CheckGate)      # reviewer: does the review cover the changes?
     plan: CheckGate = Field(default_factory=CheckGate)              # developer: will the plan resolve the issue?

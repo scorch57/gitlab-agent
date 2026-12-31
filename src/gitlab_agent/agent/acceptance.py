@@ -11,11 +11,11 @@ from __future__ import annotations
 import json
 import logging
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from ..checklist import Criterion, unticked
+from ..checklist import Criterion, criteria as find_criteria, unticked
 from ..forge.base import Issue
 from ..llm import ToolCall
 from ..tasking import TaskingContext
@@ -40,6 +40,10 @@ criterion describes. Compare the actual output with every detail of the criterio
 error cases.
 - Take the exact meaning of a criterion from the rest of the issue. Something close to it (another colour, another \
 number format, another name) is not met.
+- For every value the issue fixes (a colour, a format, a name, a number, a message), add an entry to `details`: what is \
+required, quoted from the issue, and what the code really does. Fill in `actual` from what you saw, then compare. Yellow is \
+not orange. Programs often leave out colours when their output isn't a terminal: then force them (`CLICOLOR_FORCE=1`) or \
+read which colour the code sets.
 - A criterion that asks for tests is met only if those tests are in the committed work, test that behaviour and pass. \
 Tests or files you write yourself don't count; keep scratch files in /tmp.
 - A crash, panic, stack trace or traceback is not an error message, and a feature that crashes in any run is not met.
@@ -64,8 +68,13 @@ SUBMIT_TOOL = Tool(
             "criterion": {"type": "integer", "description": "The criterion's number"},
             "evidence": {"type": "string", "description": "What you ran or read and what it showed, in one or two "
                          "sentences. If it isn't met: what is wrong or missing, and where"},
+            "details": {"type": "array", "description": "One entry per value the issue fixes for this criterion; empty if none",
+                        "items": {"type": "object", "properties": {
+                            "required": {"type": "string", "description": "What the issue asks for, quoted"},
+                            "actual": {"type": "string", "description": "What the code really does, as you saw it"},
+                            "matches": {"type": "boolean"}}, "required": ["required", "actual", "matches"]}},
             "verdict": {"type": "string", "enum": [MET, NOT_MET, CANNOT_CHECK]},
-        }, "required": ["criterion", "evidence", "verdict"]}}},
+        }, "required": ["criterion", "evidence", "details", "verdict"]}}},
         "required": ["results"]},
     handler=lambda ctx, **kw: "",
 )
@@ -113,6 +122,53 @@ def feedback(report: Report) -> str:
                    "written, call `give_up` and say why.")
 
 
+_BASIC = ("black", "red", "green", "yellow", "blue", "magenta", "cyan", "white")
+_COLOUR = re.compile(r"\b(black|red|green|yellow|blue|magenta|cyan|white|orange|purple|pink|brown|gr[ae]y)\b", re.I)
+_ANSI = re.compile(r"(?:\x1b|\\x1b|\\u\{?0*1b\}?|\\033|\\e)?\[(?:[01];)?([39][0-7])m", re.I)
+
+
+def colour_codes(text: str) -> dict[str, str]:
+    """The basic terminal colour codes in a text and the colour each one shows: {"33": "yellow"}."""
+    return {c: _BASIC[int(c[1])] for c in _ANSI.findall(text)}
+
+
+def _wrong_detail(d: Any) -> str:
+    """What is wrong with one required/actual pair, or ""."""
+    if not isinstance(d, dict):
+        return ""
+    required, actual = str(d.get("required") or "").strip(), str(d.get("actual") or "").strip()
+    pair = f"required “{required[:120]}”, actual “{actual[:120]}”"
+    if str(d.get("matches")).lower() == "false":
+        return pair
+    want, codes = {c.lower() for c in _COLOUR.findall(required)}, set(colour_codes(actual).values())
+    got = {c.lower() for c in _COLOUR.findall(actual)}
+    if want and (codes and not codes & want or got and not got & want):
+        return pair + (f" (that code is {', '.join(sorted(codes))})" if codes else "")
+    return ""
+
+
+def _colours_unchecked(asked: str, results: Any) -> list[str]:
+    """Colours the issue asks for that no `details` entry compares with something the code does."""
+    wanted = list(dict.fromkeys(c.lower() for c in _COLOUR.findall(asked)))
+    seen: set[str] = set()
+    for r in results if isinstance(results, list) else []:
+        for d in (r.get("details") if isinstance(r, dict) and isinstance(r.get("details"), list) else []):
+            if isinstance(d, dict) and str(d.get("actual") or "").strip():
+                seen |= {c.lower() for c in _COLOUR.findall(str(d.get("required") or ""))}
+    return [c for c in wanted if c not in seen]
+
+
+def _explain_colours(tool: Tool) -> Tool:
+    """Say which colours the codes in a tool's output are; models often take 33 for orange."""
+    original = tool.handler
+
+    def handler(ctx: Any, **kwargs: Any) -> Any:
+        out = original(ctx, **kwargs)
+        codes = colour_codes(out) if isinstance(out, str) else {}
+        return out + "\n\n(Colour codes above: " + ", ".join(f"{c} = {n}" for c, n in sorted(codes.items())) + ")" if codes else out
+    return replace(tool, handler=handler)
+
+
 def _parse(raw: Any, criteria: list[Criterion]) -> tuple[list[Verdict], str]:
     """(verdicts in order, what is wrong with the submission or '')."""
     found: dict[int, Verdict] = {}
@@ -133,6 +189,10 @@ def _parse(raw: Any, criteria: list[Criterion]) -> tuple[list[Verdict], str]:
         if 1 <= n <= len(criteria) and verdict in (MET, NOT_MET, CANNOT_CHECK) and len(evidence) >= 10:
             if n in found and found[n].verdict == NOT_MET:      # given twice: the worse one counts
                 continue
+            details = r.get("details") if isinstance(r.get("details"), list) else []
+            if verdict != CANNOT_CHECK and (wrong := [w for d in details if (w := _wrong_detail(d))]):
+                verdict = NOT_MET                               # its own comparison says otherwise
+                evidence = f"Not as the issue asks: {'; '.join(wrong)}. {evidence}"[:900]
             found[n] = Verdict(criteria[n - 1], verdict, evidence)
     missing = [n for n in range(1, len(criteria) + 1) if n not in found]
     if missing:
@@ -144,16 +204,18 @@ def _parse(raw: Any, criteria: list[Criterion]) -> tuple[list[Verdict], str]:
 
 def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, tasking: TaskingContext,
                      criteria: list[Criterion], base: str, model: str | None = None, max_iterations: int = 60,
-                     transcript_path: Path | None = None) -> Report:
+                     transcript_path: Path | None = None, later: str = "") -> Report:
     """One fresh session that judges all ``criteria`` on the code in ``workspace``."""
     tools = {t.name: t for t in readonly_tools(runner.cfg.allow_shell, runner.cfg.denied_command_patterns)
              if t.name not in tasking.disabled_tools}
     can_run = "run_command" in tools
+    tools.update({n: _explain_colours(tools[n]) for n in ("run_command", "read_file", "search") if n in tools})
     tools[SUBMIT] = SUBMIT_TOOL
     ctx = runner.make_context(workspace, issue, tasking)
     transcript = Transcript(transcript_path)
     report = Report()
     pushed_back = [False]
+    colours_asked = [False]
     head = ctx.run(["git", "rev-parse", "HEAD"]).output.strip()
 
     def own_files() -> list[str]:
@@ -181,6 +243,15 @@ def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, task
             return Control("Not accepted yet: you haven't " + ("run anything" if can_run else "read any file")
                            + ", so nothing shows that these criteria are met. Check them, then submit again. If there "
                              "is really nothing to run, say so in the evidence.", False)
+        open_colours = _colours_unchecked(issue.description or "", call.arguments.get("results"))
+        if open_colours and not colours_asked[0] and any(v.verdict == MET for v in verdicts):
+            colours_asked[0] = True
+            return Control("Not accepted yet: the issue names colours, and your `details` don't say what the code really does for: "
+                           + ", ".join(open_colours) + ". For each one find the line that sets it. Add an entry to `details` of the "
+                           "criterion it belongs to: `required` quotes the issue, `actual` quotes that line of code or the escape "
+                           "code (31 red, 32 green, 33 yellow, 34 blue; `.yellow()` is yellow). Another colour, also a similar "
+                           "one, doesn't match, and then the criterion is not met. Then submit all criteria again. If a colour "
+                           "word isn't about the program's output, leave it out.", False)
         report.verdicts = verdicts
         return Control("Accepted.", True)
 
@@ -189,6 +260,9 @@ def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, task
     if people:
         task += ["", "## Comments from people (oldest first)",
                  *[f"- @{n.author_username}: {n.body.strip()[:1500]}" for n in people[-10:]]]
+    if later:
+        task += ["", "## Later comments from people on the merge request",
+                 "Where one of them asks for something else than a criterion, judge that criterion by the comment.", later]
     if tasking.verify:
         task += ["", "## The project's own checks", *[f"- `{c}`" for c in tasking.verify]]
     task += ["", "## The work", f"It is everything committed since `{base[:12]}` (`git diff {base[:12]} HEAD`).",
@@ -211,3 +285,33 @@ def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, task
     transcript.write("acceptance", {"status": report.status, "detail": report.detail, "results": [
         {"criterion": v.criterion.text, "verdict": v.verdict, "evidence": v.evidence} for v in report.verdicts]})
     return report
+
+
+CHECKED_NOTE = "Each one was checked on"      # in the description of a merge request whose criteria were checked
+
+
+def check_issue(forge: Any, state: Any, runner: AgentRunner, cfg: Any, *, issue: Issue, gw: Any, tasking: TaskingContext,
+                later: str = "") -> Report | None:
+    """One fresh check of every criterion of the issue on the committed code; None if it has none."""
+    try:                                                       # a person may have edited them meanwhile
+        issue.description = forge.get_issue(issue.project_id, issue.iid).description
+    except Exception:
+        log.warning("Could not re-read %s; using the criteria as they were", issue.ref, exc_info=True)
+    found = find_criteria(issue.description)
+    if not found:
+        return None
+    head = gw.git("rev-parse", "HEAD")
+
+    def clean() -> None:                                       # exactly what will be pushed, nothing else
+        gw.git("checkout", "-q", "-f", "-B", gw.branch, head)
+        gw.git("clean", "-q", "-fd")
+
+    path = state.transcript_path(issue)
+    clean()
+    try:
+        return check_acceptance(runner, issue=issue, workspace=gw.path, tasking=tasking, criteria=found,
+                                base=getattr(gw, "tests_base", None) or gw.base_sha, model=cfg.model,
+                                max_iterations=cfg.max_iterations, later=later,
+                                transcript_path=path.with_name(f"{path.stem}-acceptance.jsonl"))
+    finally:
+        clean()

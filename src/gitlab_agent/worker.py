@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 from .checklist import IssueChecklist, criteria
 from .test_permission import current_permission, permission_note
 from .agent import COMPLETED, DONE, GAVE_UP, VERIFY_FAILED, AgentResult, AgentRunner
-from .agent.acceptance import CANNOT_CHECK, MET, Report, check_acceptance, feedback
+from .agent.acceptance import CANNOT_CHECK, CHECKED_NOTE, MET, Report, check_issue, feedback
 from .agent.tools.base import ToolContext, scrubbed_env
 from .config import Config, SplitGate
 from .forge.base import ChangeRequestSpec, Forge, Issue
@@ -935,6 +935,8 @@ class IssueWorker:
                       checks: dict[str, CheckResult | None], mr: Any = None) -> Outcome | None:
         """Ask decisions.result about the committed changes (from the issue and the diff, not the summary). In
         gate mode a low score gets one more session on the branch with the doubt as feedback, then a second look."""
+        if self.cfg.acceptance.enabled and self.cfg.decisions.result.mode == "advisory" and criteria(issue.description):
+            return None     # every criterion is checked by running the code; a guess from the diff adds only noise
         def ask(retried: bool) -> CheckResult | None:
             diff = gw.git("diff", "--no-color", f"{gw.base_sha}..HEAD")
             return run_check(self.decider, self.cfg, "result", "the changes", CHANGES_RESOLVE,
@@ -1001,7 +1003,7 @@ class IssueWorker:
                 head = gw.git("rev-parse", "--short", "HEAD")
                 note = (" Those marked ❔ depend on something outside the repository, so a person has to check them."
                         if any(v.verdict == CANNOT_CHECK for v in report.verdicts) else "")
-                return None, (f"\n### Acceptance criteria\n\nEach one was checked on `{head}` in a separate session."
+                return None, (f"\n### Acceptance criteria\n\n{CHECKED_NOTE} `{head}` in a separate session."
                               f"{note}\n\n{report.lines()}\n")
             missing = "\n".join(v.line() for v in unmet)
             if not left:
@@ -1027,29 +1029,7 @@ class IssueWorker:
         raise AssertionError("unreachable")
 
     def _check_criteria(self, issue: Issue, gw: GitWorkspace, tasking: Any) -> Report | None:
-        """One fresh check of every criterion on the committed code; None if the issue has none."""
-        try:                                                       # a person may have edited them meanwhile
-            issue.description = self.forge.get_issue(issue.project_id, issue.iid).description
-        except Exception:
-            log.warning("Could not re-read %s; using the criteria as they were", issue.ref, exc_info=True)
-        found = criteria(issue.description)
-        if not found:
-            return None
-        head = gw.git("rev-parse", "HEAD")
-
-        def clean() -> None:                                       # exactly what will be pushed, nothing else
-            gw.git("checkout", "-q", "-f", "-B", gw.branch, head)
-            gw.git("clean", "-q", "-fd")
-
-        path = self.state.transcript_path(issue)
-        clean()
-        try:
-            return check_acceptance(self.runner, issue=issue, workspace=gw.path, tasking=tasking, criteria=found,
-                                    base=getattr(gw, "tests_base", None) or gw.base_sha, model=self.cfg.acceptance.model,
-                                    max_iterations=self.cfg.acceptance.max_iterations,
-                                    transcript_path=path.with_name(f"{path.stem}-acceptance.jsonl"))
-        finally:
-            clean()
+        return check_issue(self.forge, self.state, self.runner, self.cfg.acceptance, issue=issue, gw=gw, tasking=tasking)
 
     def _check_scores(self, checks: dict[str, CheckResult | None]) -> dict[str, str]:
         return {k: v.score() for k, v in checks.items() if v}
@@ -1066,7 +1046,7 @@ class IssueWorker:
         out, small = [], []
         for name in ("plan", "result"):
             rc = checks.get(name)
-            if not rc:
+            if not rc or not rc.public:
                 continue
             if rc.low:
                 head = heads[name] + ("" if rc.flagged else " (advisory)")

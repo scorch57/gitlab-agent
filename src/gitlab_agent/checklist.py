@@ -233,6 +233,7 @@ class Criterion:
     text: str
     sub: list[str] = field(default_factory=list)      # nested items
     lines: list[int] = field(default_factory=list)    # its line and the nested ones, in the description
+    ticked: bool | None = None                        # None: it has no checkbox
 
     def full(self) -> str:
         return self.text + "".join(f"\n   - {s}" for s in self.sub)
@@ -285,7 +286,8 @@ def criteria(description: str) -> list[Criterion]:
                 out[-1].sub.append(m.group("text"))
                 out[-1].lines.append(i)
             else:
-                out.append(Criterion(m.group("text"), lines=[i]))
+                out.append(Criterion(m.group("text"), lines=[i],
+                                     ticked=None if m.group("mark") is None else m.group("mark") != " "))
                 top = indent
             last = i
         elif out and last == i - 1 and line.strip() and line[:1] in " \t":      # a wrapped item

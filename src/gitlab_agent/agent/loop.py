@@ -202,6 +202,7 @@ class Control:
 
     output: str
     done: bool
+    waited: float = 0.0        # seconds spent in another session (a check), which don't count towards this run's time limit
 
 
 @dataclass
@@ -611,6 +612,7 @@ class AgentRunner:
                         log.exception("Control tool %s raised", call.name)
                         ctl = Control(f"Error: {type(exc).__name__}: {exc}", False)
                     output, done = ctl.output, ctl.done
+                    deadline += ctl.waited
                 elif call.name not in tools:
                     output = f"Error: unknown tool {call.name!r}. Available: {', '.join(tools)}"
                 else:

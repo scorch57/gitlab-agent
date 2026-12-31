@@ -21,7 +21,7 @@ from ..config import Config
 from ..decisions import Decider
 from ..forge.base import Issue, MergeRequest
 from ..git_ops import GitIdentity, GitWorkspace
-from ..grouping import stacking_on
+from ..grouping import implements, stacking_on
 from ..learning import LearningStore
 from ..llm import ToolCall
 from ..state import StateStore
@@ -353,6 +353,25 @@ class ManagerWorker:
         return f"#{waiting[0]} is waiting for it" if waiting else ""
 
     # ------------------------------------------------------------------ the cycle
+    def _open_requests(self, goal: Goal, issues: list[Issue]) -> dict[int, MergeRequest]:
+        """The open merge request of each open issue, with its pipeline: work that isn't on the default branch yet."""
+        out: dict[int, MergeRequest] = {}
+        try:
+            mrs = [mr for mr in self.forge.list_open_merge_requests() if mr.project_id == goal.project_id]
+            full: dict[int, MergeRequest] = {}
+            for i in issues:
+                if i.state != "opened" or goal.is_status_issue(i):
+                    continue
+                mr = next((m for m in mrs if i.iid in implements(m)), None) or linked_mr(
+                    i.iid, [m for m in mrs if not implements(m)])
+                if mr:
+                    if mr.iid not in full:
+                        full[mr.iid] = self.forge.get_merge_request(mr.project_id, mr.iid)
+                    out[i.iid] = full[mr.iid]
+        except Exception:
+            log.warning("Could not load the open merge requests of %s", goal.project_path, exc_info=True)
+        return out
+
     def _cycle(self, goal: Goal, dry_run: bool, holder: dict[str, GitWorkspace]) -> ManagerOutcome:
         cfg, m = self.cfg, self.cfg.manager
         issues = self.forge.list_project_issues(goal.project_id, state="all")
@@ -360,6 +379,7 @@ class ManagerWorker:
         if status_issue and cfg.labels.human_override in status_issue.labels:
             return ManagerOutcome(PAUSED, goal.ref, detail="paused by a human on the status issue")
         me = self.forge.whoami()
+        requests = self._open_requests(goal, issues)
         human_notes = []
         if status_issue:
             human_notes = [n for n in self.forge.load_notes(status_issue, 0)
@@ -389,7 +409,7 @@ class ManagerWorker:
                     and state in ("all", i.state) and search.lower() in i.title.lower()]
             if not rows:
                 return "No matching issues."
-            return "\n".join(issue_line(i, goal) for i in sorted(rows, key=lambda i: i.iid)[:300])
+            return "\n".join(issue_line(i, goal, requests.get(i.iid)) for i in sorted(rows, key=lambda i: i.iid)[:300])
 
         def read_issue(ctx: Any, iid: int) -> str:
             issue = next((i for i in issues if i.iid == int(iid)), None)
@@ -398,7 +418,7 @@ class ManagerWorker:
             if issue.iid < 0:
                 return f"#{issue.iid} would be created by you this cycle (dry run).\n\n{issue.description}"
             notes = self.forge.load_notes(issue, 10)
-            out = [issue_line(issue, goal), f"URL: {issue.web_url}", "", (issue.description or "(no description)")[:6000]]
+            out = [issue_line(issue, goal, requests.get(issue.iid)), f"URL: {issue.web_url}", "", (issue.description or "(no description)")[:6000]]
             if notes:
                 out += ["", "## Latest comments"] + [f"- @{n.author_username}: {n.body.strip()[:800]}" for n in notes]
             return "\n".join(out)
@@ -513,11 +533,11 @@ class ManagerWorker:
                 assignees = list(assignees) + [i for i in reviewer_ids if i not in assignees]
             dep_text = (" · starts after " + ", ".join(f"#{d}" for d in deps)) if deps else ""
             check_text = ""
-            if rc and rc.low:
+            if rc and rc.low and rc.public:
                 head = "Goal check" if rc.flagged else "Goal check (advisory)"
                 check_text = (f"\n\n> ⚠️ **{head}:** {rc.doubt(ISSUE_CLAIM)}. It gives a number, not reasons; a "
                               "human may want to look at this issue before it's worked on.")
-            score = f" · {rc.score()}" if rc else ""
+            score = f" · {rc.score()}" if rc and rc.public else ""
             body = (f"{description}{check_text}\n\n---\n<sub>Created by 🤖 {cfg.agent.name} (project manager) for "
                     f"the goal “{goal.title}”{dep_text}{score}</sub>\n{created_marker(goal, deps)}")
             if dry_run:
@@ -707,7 +727,7 @@ class ManagerWorker:
             *self._guidance(tasking)])
         task = build_manager_task(goal, issues, head=head, previous=previous, human_notes=human_notes,
                                   open_created=open_created(), per_cycle=m.max_new_issues_per_cycle,
-                                  max_open=m.max_open_created_issues, max_list=m.max_issue_list)
+                                  max_open=m.max_open_created_issues, max_list=m.max_issue_list, requests=requests)
         loop = self.runner.run_loop(
             messages=[{"role": "system", "content": system}, {"role": "user", "content": task}],
             tools=tools, controls={SUBMIT_STATUS: on_status}, ctx=self.runner.make_context(gw.path, goal, tasking),

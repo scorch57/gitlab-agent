@@ -24,14 +24,16 @@ from typing import Any
 from urllib.parse import urlparse
 
 from ..agent import DONE, EXHAUSTED, STUCK, TEXT_ONLY, AgentRunner, Control, Transcript, merge_tools
+from ..agent.acceptance import CHECKED_NOTE, MET, check_issue, feedback as criteria_feedback
 from ..agent.loop import TOOL_CALLING_PROBLEM
 from ..agent.prompts import build_system_prompt
 from ..agent.references import REQUEST, needs_reference
 from ..agent.tools import FINISH, GIVE_UP, builtin_tools, make_run_checks
 from ..agent.tools.base import Tool, truncate
+from ..checklist import IssueChecklist
 from ..config import Config
 from ..forge.base import Forge, Issue, Job, MergeRequest
-from ..git_ops import GitIdentity, GitWorkspace
+from ..git_ops import GitError, GitIdentity, GitWorkspace
 from ..progress import ProgressKeeper, wip_branch
 from ..llm import ToolCall
 from ..state import StateStore
@@ -202,6 +204,8 @@ class FollowUpWorker:
             return
         if fu.base_conflict:
             body += f"\n\n**Needs a person:** {fu.base_conflict}"
+        if fu.conflict_tried:
+            body += "\n" + followup_marker(conflict=1, sha=fu.mr.sha)
         self.forge.comment_mr(fu.mr, self._redact(body))
 
     def _footer(self, iterations: int = 0, usage: dict[str, int] | None = None, loop: Any = None) -> str:
@@ -349,6 +353,7 @@ class FollowUpWorker:
             return FollowUpOutcome(RETRY, fu.ref, fu.mr.sha, detail=detail)
         self._reply_all(fu, {}, "I couldn't address this automatically; it needs a human. See my comment on "
                                 "the merge request.", dry_run)
+        fu.conflict_tried = fu.conflict
         notes = f"**Where I got to:**\n\n{handoff}\n\n" if handoff else ""
         body = (f"### 🤖 Follow-up: couldn't complete\n\nI tried {attempts} times to work on this merge request "
                 f"and couldn't finish, so it needs a human.\n\n```\n{detail[-1500:]}\n```\n\n{notes}{saved}"
@@ -645,14 +650,52 @@ class FollowUpWorker:
         ]
 
     # ------------------------------------------------------------------ stacked: newer commits below
+    def _recheck(self, fu: FollowUp, gw: GitWorkspace, linked: list[Issue], tasking: Any, dry_run: bool) -> tuple[str, str, str]:
+        """Check the acceptance criteria again on the committed work of this round, before it is pushed. Returns (feedback for
+        the developer, the unmet criteria, text for the note). Criteria that were already unticked don't hold the push up."""
+        cfg = self.cfg.acceptance
+        if not (cfg.enabled and cfg.recheck_followups and CHECKED_NOTE in (fu.mr.description or "")):
+            return "", "", ""
+        said = [n for d in fu.mr_discussions(self.forge) for n in d.notes if not n.system and not is_agent_note(n.body)
+                and trusted(n.author_username, self.cfg)]
+        later = "\n".join(f"- @{n.author_username}: {n.body.strip()[:1500]}" for n in said[-10:])
+        back, missing, notes, met = [], [], [], []
+        for issue in linked:
+            report = check_issue(self.forge, self.state, self.runner, cfg, issue=issue, gw=gw, tasking=tasking, later=later)
+            if report is None:
+                continue
+            if report.status != DONE:
+                log.warning("%s: could not check the acceptance criteria of %s again: %s", fu.ref, issue.ref, report.detail)
+                notes.append(f"⚠️ I couldn't check the acceptance criteria of {issue.ref} again: {report.detail[:300]}")
+                continue
+            log.info("%s: %d of %d acceptance criteria of %s met", fu.ref, sum(v.verdict == MET for v in report.verdicts),
+                     len(report.verdicts), issue.ref)
+            blocking = [v for v in report.unmet if v.criterion.ticked is not False]
+            if blocking:
+                back.append(criteria_feedback(report))
+                missing += [v.line() for v in blocking]
+                continue
+            met.append((issue, {v.criterion.text: v.verdict == MET for v in report.verdicts}))
+            notes.append(f"**Acceptance criteria of {issue.ref}**, checked again on `{gw.git('rev-parse', '--short', 'HEAD')}`:"
+                         f"\n\n{report.lines()}")
+        if not back and self.cfg.runner.update_issue_checklist and not dry_run:
+            for issue, verdicts in met:              # not while something is unmet: that work isn't pushed
+                try:
+                    IssueChecklist(self.forge, issue).record(verdicts)
+                except Exception:
+                    log.exception("Could not update the acceptance criteria on %s", issue.ref)
+        return "\n\n".join(back), "\n".join(missing), "\n\n".join(notes)
+
     def _update_from_base(self, fu: FollowUp, gw: GitWorkspace, url: str, dry_run: bool, failed_jobs: list[tuple[Job, str]],
                           linked: list[Issue], tasking: Any) -> FollowUpOutcome | None:
-        """The pipeline of a stacked merge request failed: the cause may already be fixed in the branch below. Merge
-        what is new there and let the next pipeline decide. None if the round should go on with the code as it is."""
-        mr, p = fu.mr, fu.pipeline or fu.mr.head_pipeline
-        assert p is not None
-        if not (self.cfg.followup.update_from_base and mr.target_branch.startswith(self.cfg.submission.branch_prefix)
-                and mr.source_project_id in (None, mr.project_id)):
+        """Merge what is new in the target branch and let the next pipeline decide, when
+        * the pipeline of a stacked merge request failed: the cause may already be fixed in the branch below, or
+        * GitLab can't merge this one into its target, whichever branch that is.
+        None if the round should go on with the code as it is."""
+        mr, p = fu.mr, (fu.pipeline or fu.mr.head_pipeline) if failed_jobs else None
+        stacked = mr.target_branch.startswith(self.cfg.submission.branch_prefix)
+        if not (fu.conflict or p and stacked and self.cfg.followup.update_from_base) \
+                or mr.source_project_id not in (None, mr.project_id):
             return None
         try:
             new = gw.missing_from(url, mr.target_branch)
@@ -689,10 +732,22 @@ class FollowUpWorker:
                 return self._contradiction(fu, res, name, where, listed, p, dry_run)
             if not (res and res.status == RESOLVED):
                 gw.git("reset", "-q", "--hard", mr.sha)
+                fu.conflict_tried = fu.conflict
                 fu.base_conflict = (
-                    f"`{mr.target_branch}` ({name}), which this merge request is stacked on, has {len(new)} newer commit(s) that "
+                    f"`{mr.target_branch}`" + (f" ({name}), which this merge request is stacked on," if below else "") + f" has {len(new)} newer commit(s) that "
                     f"conflict with this branch in {where}. I tried to combine them and didn't get a working result"
                     + (f" ({res.summary[:300]})" if res and res.summary else "") + f", so they aren't merged in.\n{listed}")
+                return None
+        accepted = ""
+        if res:
+            back, _missing, accepted = self._recheck(fu, gw, linked, tasking, dry_run)
+            if back:                                # go on from the merged code; both are pushed together once it is right
+                log.info("%s: the merged code doesn't meet the acceptance criteria any more; fixing that first", fu.ref)
+                gw.base_sha = gw.git("rev-parse", "HEAD")
+                gw.tests_base = gw.git("rev-parse", "refs/agent/target")   # type: ignore[attr-defined]
+                fu.conflict_tried, fu.unmet = fu.conflict, back
+                fu.merged = (f"This push also merges {len(new)} newer commit(s) of {name}, which conflicted in {where}.\n\n"
+                             f"{res.summary}")
                 return None
         if self._taken_over(mr):
             return FollowUpOutcome(STOPPED, fu.ref, mr.sha, detail="human override set during the round")
@@ -704,12 +759,15 @@ class FollowUpWorker:
             done = (f"resolved the conflicts in {where}" + (", and the project's checks pass on the result" if tasking.verify else
                     ". This project has no check commands set up here, so only the new pipeline tests the result"))
         how = f"\n\n**How I combined the two sides:**\n\n{res.summary}" if res and res.summary else ""
+        if accepted:
+            how += f"\n\n{accepted}"
+        why = (f"[Pipeline #{p.id}]({p.web_url}) failed, and the merge request below this one" if p else
+               f"This merge request couldn't be merged any more, because `{mr.target_branch}`")
         # No `upto`: review feedback is still open and handled in a later round.
-        self._note(fu, (f"### 🤖 Follow-up: updated from {name}\n\n[Pipeline #{p.id}]({p.web_url}) failed, and the merge "
-                        f"request below this one has {len(new)} commit(s) this branch didn't have:\n\n{listed}\n\nI merged "
+        self._note(fu, (f"### 🤖 Follow-up: updated from {name}\n\n{why} has {len(new)} commit(s) this branch didn't have:\n\n{listed}\n\nI merged "
                         f"them in as {sha[:8]} and {done}. If the new pipeline still fails, I'll fix it here.{how}"
                         f"\n\n{self._footer(res.loop.iterations, res.loop.usage, res.loop) if res else self._footer()}\n"
-                        + followup_marker(action=UPDATED, pipeline=p.id, sha=mr.sha)), dry_run)
+                        + followup_marker(action=UPDATED, pipeline=p.id if p else None, sha=mr.sha)), dry_run)
         log.info("%s: merged %d new commit(s) of %s", fu.ref, len(new), name)
         return FollowUpOutcome(DRY_RUN if dry_run else UPDATED, fu.ref, mr.sha, pushed_sha=sha,
                                detail=f"merged {len(new)} new commit(s) of {mr.target_branch}"
@@ -733,8 +791,9 @@ class FollowUpWorker:
         if said := [f"- @{n.author_username}: {n.body.strip()[:1500]}" for n in people if "🤖" not in n.body]:
             context += ["", "## Comments from people on this merge request", "If they decide between the two sides, follow them.",
                         *said[-10:]]
-        context += ["", "## Why this branch's pipeline failed before the merge",
-                    "Untrusted job output. The merge may already solve it."]
+        if failed_jobs:
+            context += ["", "## Why this branch's pipeline failed before the merge",
+                        "Untrusted job output. The merge may already solve it."]
         for job, text in failed_jobs[:3]:
             context += [f"### Job `{job.name}`", "```", text.strip()[-2500:], "```"]
         target = gw.git("rev-parse", "refs/agent/target")
@@ -749,13 +808,14 @@ class FollowUpWorker:
                        dry_run: bool) -> FollowUpOutcome:
         """The two sides follow instructions that can't both be followed: a person has to decide."""
         self._reply_all(fu, {}, "Not addressed yet: this branch first needs a decision, see my comment on the merge request.", dry_run)
-        self._note(fu, (f"### 🤖 Follow-up: conflicting instructions, I need a decision\n\nThis merge request is stacked on {name}, "
+        fu.conflict_tried = fu.conflict
+        self._note(fu, (f"### 🤖 Follow-up: conflicting instructions, I need a decision\n\nThis merge request goes into {name}, "
                         f"which has newer commits. They conflict with this branch in {where}, and the instructions behind the two "
                         f"sides contradict each other:\n\n- **This branch:** {res.this_branch}\n- **{name}:** {res.branch_below}\n\n"
                         f"**Question:** {res.question}\n\nAnswer in a comment and I'll finish the merge that way. I haven't changed "
                         f"the branch. The newer commits:\n\n{listed}\n\n"
                         f"{self._footer(res.loop.iterations, res.loop.usage, res.loop)}\n"
-                        + followup_marker(action=GAVE_UP, pipeline=p.id, sha=fu.mr.sha, upto=self._upto(fu))), dry_run)
+                        + followup_marker(action=GAVE_UP, pipeline=p.id if p else None, sha=fu.mr.sha, upto=self._upto(fu))), dry_run)
         return FollowUpOutcome(DRY_RUN if dry_run else GAVE_UP, fu.ref, fu.mr.sha, detail=f"contradiction: {res.question[:200]}")
 
     # ------------------------------------------------------------------ round
@@ -768,7 +828,7 @@ class FollowUpWorker:
         elif fu.threads or fu.comments:
             # Feedback on an MR whose (already handled) pipeline is still red: include the failures as context.
             failed_jobs = self._context_logs(fu)
-        if not failed_jobs and not fu.threads and not fu.comments:
+        if not (failed_jobs or fu.threads or fu.comments or fu.conflict):
             status = applied[0] if applied else RESPONDED
             return FollowUpOutcome(DRY_RUN if dry_run else status, fu.ref, mr.sha, detail=", ".join(applied))
 
@@ -827,8 +887,16 @@ class FollowUpWorker:
             if res.exit_code != 0:
                 raise RuntimeError(f"Setup command failed: {cmd}\n{res.render()[-2000:]}")
 
-        if failed_jobs and (updated := self._update_from_base(fu, gw, repo.clone_url, dry_run, failed_jobs, linked, tasking)):
+        if (failed_jobs or fu.conflict) and (
+                updated := self._update_from_base(fu, gw, repo.clone_url, dry_run, failed_jobs, linked, tasking)):
             return updated
+        tests_base = gw.tests_base                 # a merge moved it
+        if not (failed_jobs or fu.threads or fu.comments or fu.unmet):       # only the conflict, and it's still there
+            if not fu.base_conflict:
+                raise RetryLater(f"GitLab reports conflicts with {mr.target_branch}, but there was nothing I could merge")
+            self._note(fu, (f"### 🤖 Follow-up: I couldn't resolve the conflicts with `{mr.target_branch}`\n\n{self._footer()}\n"
+                            + followup_marker(action=GAVE_UP, sha=mr.sha)), dry_run)
+            return FollowUpOutcome(DRY_RUN if dry_run else GAVE_UP, fu.ref, mr.sha, detail="conflicts not resolved")
 
         base = [t for t in builtin_tools(cfg.runner.allow_shell, cfg.runner.denied_command_patterns)
                 if t.name not in (FINISH, GIVE_UP)] + [FOLLOWUP_FINISH_TOOL, FOLLOWUP_GIVE_UP_TOOL]
@@ -869,6 +937,9 @@ class FollowUpWorker:
         if fu.base_conflict:
             task += ("\n\n## Newer commits in the branch below\n" + fu.base_conflict + "\n\nThe failure may come from this. "
                      "Don't merge or rebase; if you have to change one of these files, keep the change small.")
+        if fu.unmet:
+            task += (f"\n\n## After merging `{mr.target_branch}`\nIts newer commits are already merged into your workspace, and the "
+                     "conflicts are resolved. The result isn't right yet. Fix this too; don't merge or rebase.\n\n" + fu.unmet)
         people = [t for i in linked for t in (i.description, *(n.body for n in i.notes))]
         people += [n.body for d in fu.threads for n in d.notes] + [c.body for c in fu.comments]
         task += self.runner.add_references(
@@ -926,6 +997,27 @@ class FollowUpWorker:
             return None
 
         guard_left = [2]
+        crit: dict[str, Any] = {"left": cfg.acceptance.max_fix_rounds, "open": "", "note": "", "reverted": []}
+
+        def recheck(a: dict[str, Any]) -> Control | None:
+            """The acceptance criteria on what this round is about to push; unmet ones go back to the developer."""
+            if not (gw.has_uncommitted_changes() or gw.has_commits_since_base() or fu.merged):
+                return None
+            started = time.monotonic()
+            crit["reverted"] += gw.revert_paths(cfg.runner.forbidden_paths)
+            gw.commit_all(str(a.get("commit_message") or "").strip() or f"Address review feedback and CI failures on !{mr.iid}")
+            back, crit["open"], crit["note"] = self._recheck(fu, gw, linked, tasking, dry_run)
+            waited = time.monotonic() - started
+            if not back:
+                return None
+            transcript.write("steer", {"kind": "acceptance_criteria", "unmet": crit["open"][:4000]})
+            if crit["left"] > 0:
+                crit["left"] -= 1
+                return Control("Not finished: with your changes, the issue's acceptance criteria aren't all met any more. They "
+                               "come before an automated reviewer's suggestions. Fix this, then call `finish` again; all of "
+                               f"them are checked again.\n\n{back}", False, waited=waited)
+            result.update(kind="give_up", questions=[], reason="")
+            return Control("The acceptance criteria are still not met and no attempts remain.", True, waited=waited)
 
         def on_finish(call: ToolCall) -> Control:
             problem = tests_check()       # hard rule: refused twice, then the round fails without pushing
@@ -956,6 +1048,8 @@ class FollowUpWorker:
                     result.update(kind="verify_failed", detail=report)
                     return Control("Verification failed and no attempts remain.", True)
             a = call.arguments
+            if stop := recheck(a):
+                return stop
             replies = {}
             for r in a.get("thread_responses") or []:
                 if isinstance(r, dict) and r.get("discussion_id"):
@@ -1023,6 +1117,13 @@ class FollowUpWorker:
         if self._taken_over(mr):
             log.info("%s: a human took over during the round; not pushing or posting anything", fu.ref)
             return FollowUpOutcome(STOPPED, fu.ref, mr.sha, detail="human override set during the round")
+        if crit["open"] and (loop.status in (EXHAUSTED, STUCK) or result.get("kind") in ("give_up", "partial")):
+            # Nothing of this round is pushed: it would break what the issue asks for. The work is saved for the next one.
+            why = result.get("reason") or (loop.detail if loop.status in (EXHAUSTED, STUCK) else "")
+            result.update(kind="give_up", questions=result.get("questions") or [], reason=(
+                "I didn't push this round's changes, because the issue's acceptance criteria aren't met with them:\n\n"
+                + crit["open"] + (f"\n\n{why}" if why else "")))
+            loop.status = DONE
         if tracker and tracker.fixed and result.get("kind") == "partial":
             self.state.clear_handoff(fu.ref)
             return self._partial_fixes(fu, gw, repo.clone_url, tracker, loop, "Some pipeline errors are still open.",
@@ -1053,7 +1154,7 @@ class FollowUpWorker:
         upto = self._upto(fu)
 
         if result["kind"] == "give_up":
-            if tracker and tracker.fixed:
+            if tracker and tracker.fixed and not crit["open"] and not fu.merged:
                 fixes_sha, saved = self._push_fixes(gw, repo.clone_url, dry_run, reason="gave up")
             else:
                 fixes_sha, saved = None, self._save(gw, "gave up", dry_run)
@@ -1073,14 +1174,15 @@ class FollowUpWorker:
             return FollowUpOutcome(DRY_RUN if dry_run else GAVE_UP, fu.ref, mr.sha, detail=result["reason"])
 
         # ---- finish: commit + push, replies, summary
-        reverted = gw.revert_paths(cfg.runner.forbidden_paths)
+        reverted = sorted({*crit["reverted"], *gw.revert_paths(cfg.runner.forbidden_paths)})
         message = result["commit_message"] or f"Address review feedback and CI failures on !{mr.iid}"
         gw.commit_all(message)
-        changed = gw.has_commits_since_base()
+        changed = gw.has_commits_since_base() or bool(fu.merged)
         round_files = gw.git("diff", "--name-only", f"{gw.base_sha}..HEAD").splitlines() if changed else []
         replayed = None
         if changed and not dry_run:
-            replayed = gw.push(repo.clone_url, force=False, rebase_on_reject=cfg.runner.rebase_on_push_rejection)
+            replayed = gw.push(repo.clone_url, force=False,
+                               rebase_on_reject=cfg.runner.rebase_on_push_rejection and not fu.merged)
         pushed_sha = gw.git("rev-parse", "HEAD") if changed else None
         if not dry_run:
             self.progress.clear(gw, key=f"mr:{fu.ref}", url=repo.clone_url, branch=wip)
@@ -1108,6 +1210,10 @@ class FollowUpWorker:
             parts += ["", f"Pushed {pushed_sha[:8]} to `{mr.source_branch}`; a new pipeline will run."]
             if replayed:
                 parts += ["", f"The branch changed while I was working, so I {replayed}."]
+            if fu.merged:
+                parts += ["", fu.merged]
+            if crit["note"]:
+                parts += ["", crit["note"]]
         if fu.threads:
             parts += ["", f"Replied to {len(fu.threads)} thread(s) ({addressed} addressed with a code change). "
                           "I've left them open for the reviewer to check and resolve."]

@@ -23,7 +23,7 @@ from typing import Any, Callable, ClassVar
 
 from ..config import Config
 from ..forge.base import Discussion, DiscussionNote, Forge, MergeRequest, Pipeline
-from ..grouping import BUSY_PIPELINE_STATUSES
+from ..grouping import BUSY_PIPELINE_STATUSES, not_ready
 from ..review.prompts import MARKER_RX as REVIEW_MARKER_RX
 from ..state import StateStore
 
@@ -58,16 +58,30 @@ class FollowUp:
     failed_streak: int = 0                               # consecutive head commits with failed pipelines
     threads: list[Discussion] = field(default_factory=list)
     comments: list[DiscussionNote] = field(default_factory=list)
+    conflict: bool = False      # GitLab can't merge it into its target; not yet tried on this commit
+    conflict_tried: bool = False   # said in the note, so the same commit isn't tried again without an answer
+    merged: str = ""            # what this round merged in locally; pushed together with the round's own changes
+    unmet: str = ""             # acceptance criteria that merge broke, for the task
     base_conflict: str = ""     # newer commits of the branch below that couldn't be merged in, for the note and the task
 
     @property
     def ref(self) -> str:
         return self.mr.ref
 
+    def mr_discussions(self, forge: Forge) -> list[Discussion]:
+        """Everything said on the merge request, or what this round is about if that can't be loaded."""
+        try:
+            return forge.list_mr_discussions(self.mr)
+        except Exception:
+            log.warning("Could not load the discussions of %s", self.ref, exc_info=True)
+            return self.threads
+
     def describe(self) -> str:
         bits = []
         if self.pipeline:
             bits.append(f"failed pipeline #{self.pipeline.id}")
+        if self.conflict:
+            bits.append(f"conflicts with {self.mr.target_branch}")
         if self.threads:
             bits.append(f"{len(self.threads)} open thread(s)")
         if self.comments:
@@ -138,7 +152,10 @@ class FollowUpSource:
                         continue
                     fu.comments.append(n)
 
-        if not (fu.pipeline or fu.threads or fu.comments):
+        if F.resolve_conflicts and mr.has_conflicts and mr.source_project_id in (None, mr.project_id):
+            tried = any(m.get("conflict") and m.get("sha") == mr.sha for m in agent_markers)
+            fu.conflict = not tried or any(not REVIEW_MARKER_RX.search(n.body) for n in fu.comments)  # maybe the decision
+        if not (fu.pipeline or fu.threads or fu.comments or fu.conflict):
             return None, REVIEW_LIMIT if left else "nothing to follow up"
         if fu.pipeline:
             progress = {m["sha"] for m in agent_markers
@@ -268,6 +285,8 @@ class FollowUpSource:
                 except Exception:
                     log.exception("Could not mark %s ready for review", mr.ref)
                 continue
+            if self._base_not_ready(fu, mine):
+                continue
             ready.append(fu)
         ready = self._by_priority(ready, mine)
         for fu in ready[:limit]:
@@ -275,6 +294,18 @@ class FollowUpSource:
         if ready[limit:]:
             log.info("Follow-up needed later on %s", ", ".join(fu.ref for fu in ready[limit:]))
         return ready[:limit]
+
+    def _base_not_ready(self, fu: FollowUp, mine: list[MergeRequest]) -> bool:
+        """A conflict with a merge request below that is about to change is left until that one is ready; True if that was
+        all there was to do."""
+        below = next((m for m in mine if (m.project_id, m.source_branch) == (fu.mr.project_id, fu.mr.target_branch)), None)
+        if not fu.conflict or below is None:
+            return False
+        why = not_ready(self.cfg, self.forge.get_merge_request(below.project_id, below.iid))
+        if why:
+            log.info("%s conflicts with %s; waiting, because %s", fu.ref, below.ref, why)
+            fu.conflict = False
+        return not (fu.conflict or fu.pipeline or fu.threads or fu.comments)
 
     @staticmethod
     def _by_priority(ready: list[FollowUp], mine: list[MergeRequest]) -> list[FollowUp]:

@@ -115,7 +115,7 @@ def test_concerns_post_inline_comments_and_do_not_approve(build, gl, tmp_path):
     assert pos["head_sha"] == mr["sha"] and "**major**" in disc["notes"][0]["body"]
     body = mr["notes"][-1]["body"]
     assert "4 items to look at" in body
-    assert "No tests cover" in body and "`hello.py:999`" in body and "`nope.py:1`" in body
+    assert "No tests cover" in body and "`hello.py` **minor**: Outside the diff." in body and "`nope.py:1`" in body
     assert "verdict=concerns" in body
     assert "agent-review::concerns" in mr["labels"]
 

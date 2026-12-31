@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..forge.base import Issue
+from ..forge.base import Issue, MergeRequest
 from .goals import Goal, norm_title
 
 MANAGER_SYSTEM = """\
@@ -15,7 +15,9 @@ agents) implement the issues; a reviewer reviews their merge requests. You never
 Each cycle:
 1. Understand the goal. Work out the concrete deliverables and acceptance criteria it implies.
 2. Look at the code on the default branch with the read-only tools, and at the project's issues (`list_issues`, \
-`read_issue`), to see what is already done, what is in progress and what is still missing.
+`read_issue`), to see what is already done, what is in progress and what is still missing. An issue with an open merge \
+request is being delivered there: that code exists but isn't on the default branch until it is merged, so not finding it is \
+normal. Don't create issues or ask questions about it.
 3. Create issues only for work that is needed for the goal, not already done and not already covered by an \
 open or closed issue. Prefer the next few issues that can be started now over a full backlog: you'll run \
 again as issues close.
@@ -96,7 +98,14 @@ def approval_request(cfg: Any, reviewers: list[str]) -> str:
             f"`{cfg.labels.human_override}`. Until then the developer won't pick it up.")
 
 
-def issue_line(issue: Issue, goal: Goal) -> str:
+def request_text(mr: MergeRequest) -> str:
+    p = mr.head_pipeline
+    return (f"merge request: !{mr.iid} into `{mr.target_branch}` ({'draft' if mr.draft else 'ready for review'}, "
+            + (f"pipeline {p.status}" if p else "no pipeline yet") + ("" if not mr.has_conflicts else ", has conflicts")
+            + "; not merged yet)")
+
+
+def issue_line(issue: Issue, goal: Goal, mr: MergeRequest | None = None) -> str:
     bits = [f"#{issue.iid} [{issue.state}] {issue.title}"]
     if issue.labels:
         bits.append("labels: " + ", ".join(issue.labels))
@@ -106,12 +115,15 @@ def issue_line(issue: Issue, goal: Goal) -> str:
         bits.append(f"milestone: {issue.milestone}")
     if goal.created_by_me(issue):
         bits.append("created by you")
+    if mr:
+        bits.append(request_text(mr))
     return " · ".join(bits)
 
 
 def build_manager_task(goal: Goal, issues: list[Issue], *, head: str, previous: dict[str, Any],
                        human_notes: list[Any], open_created: int, per_cycle: int, max_open: int,
-                       max_list: int) -> str:
+                       max_list: int, requests: dict[int, MergeRequest] | None = None) -> str:
+    requests = requests or {}
     mine = [i for i in issues if goal.owns(i) and not goal.is_status_issue(i)]
     lines = [f"# Goal: {goal.title}", f"Source: {goal.source}", "", goal.text, ""]
     if goal.project_goal and goal.kind == "milestone":
@@ -120,10 +132,13 @@ def build_manager_task(goal: Goal, issues: list[Issue], *, head: str, previous: 
     scope = f"in milestone “{goal.milestone.title}”" if goal.milestone else "in the project"
     shown = sorted(mine, key=lambda i: (i.state != "opened", i.iid))[:max_list]
     lines.append(f"## Issues {scope} ({len(mine)}; open first)")
-    lines += [f"- {issue_line(i, goal)}" for i in shown] or ["(none yet)"]
+    lines += [f"- {issue_line(i, goal, requests.get(i.iid))}" for i in shown] or ["(none yet)"]
     if len(mine) > len(shown):
         lines.append(f"- … {len(mine) - len(shown)} more: use `list_issues`")
     lines.append("")
+    if any(i.iid in requests for i in mine):
+        lines += [f"The code of the open merge requests above is written but not on `{goal.default_branch}` yet, so you won't "
+                  "see it in the checkout. That is work in progress, not missing work.", ""]
     if previous.get("summary"):
         lines += ["## Your previous status report", previous["summary"], ""]
     if human_notes:

@@ -177,6 +177,57 @@ class ReviewWorker:
                                 "a human to confirm.")
         return doubts
 
+    def _asks_for_nothing(self, mr: MergeRequest, points: list[str]) -> set[int]:
+        """Indexes of the points that only note something normal or acceptable. A point is left out only on a clear answer:
+        dropping a real problem would be worse than keeping a pointless remark, as a review without points approves."""
+        gate = self.cfg.decisions.needs_change
+        if not (gate.enabled and points and self.decider.enabled):
+            return set()
+        result = self.decider.ask(f"# Merge request {mr.ref}: {mr.title}\n\n{(mr.description or '')[:3000]}", [predicate(
+            f"point_{i}",
+            f"A code review raised this point: «{p[:1500]}». Does it ask for something to be changed, or report something that "
+            "is wrong?",
+            true="it names a problem, a risk, something missing or something suspicious that someone should fix, decide or "
+                 "look into",
+            false="it only describes or notes something that is normal, expected or acceptable as it is, so nobody has to do "
+                  "anything") for i, p in enumerate(points)], purpose="review.needs_change", ref=mr.ref)
+        out = set()
+        for i in range(len(points)):
+            a = result.get(f"point_{i}") if result else None
+            if a is not None and a.probability is not None and not a.unusable and 1 - a.probability >= gate.threshold:
+                out.add(i)
+        return out
+
+    def _repeats(self, mr: MergeRequest, points: list[str], earlier: list[str]) -> set[int]:
+        """Indexes of the points that say the same as an earlier one of them or as one of `earlier`, also in other words."""
+        out: set[int] = set()
+        unsure: list[tuple[int, int, str]] = []         # (point, earlier point or -1, the other text)
+        gate = self.cfg.decisions.same_point
+        can_ask = gate.enabled and self.decider.enabled
+        for i, p in enumerate(points):
+            others = [(-1, e) for e in earlier] + [(j, points[j]) for j in range(i)]
+            if any(self._same_concern(p, o, exact=can_ask or j >= 0) for j, o in others if j not in out):
+                out.add(i)
+            else:
+                unsure += [(i, j, o) for j, o in others if j not in out]
+        unsure = unsure[:30]
+        if not (can_ask and unsure):
+            return out
+        result = self.decider.ask(f"# Merge request {mr.ref}: {mr.title}", [predicate(
+            f"pair_{n}",
+            f"Two points from code reviews of this merge request. First: «{o[:1000]}» Second: «{points[i][:1000]}» Do both "
+            "report the very same problem, so that the second one adds nothing?",
+            true="they are about the same code and the same problem, even if the wording, the detail or the suggested fix differs",
+            false="they name different functions, commands, files, values or cases, such as `load` and `save`, or a user name and a "
+                  "password, even if the wording is almost identical; or they report different problems in the same code")
+            for n, (i, _j, o) in enumerate(unsure)], purpose="review.same_point", ref=mr.ref)
+        for n, (i, j, _o) in enumerate(unsure):
+            a = result.get(f"pair_{n}") if result else None
+            if i not in out and j not in out and a is not None and a.probability is not None and not a.unusable \
+                    and a.probability >= gate.threshold:
+                out.add(i)
+        return out
+
     def _approval_check(self, mr: MergeRequest, review: dict[str, Any], diff_text: str) -> tuple[bool, str, str, str]:
         """Second check before approving a clean review.
 
@@ -330,8 +381,30 @@ class ReviewWorker:
         acc: dict[str, Any] = {"summary": "", "comments": [], "concerns": [], "previous": {}, "calls": 0}
         keys: set[tuple[str, ...]] = set()
         checks = {"coverage_left": 2 if (complete and rv.require_full_coverage) else 0,
-                  "final_done": not (complete and rv.final_check), "review_retried": False}
+                  "final_done": not (complete and rv.final_check), "review_retried": False, "lines_asked": False}
         submitted: dict[str, Any] = {}
+        taken_out: list[ReviewComment] = []
+
+        def outside() -> str | None:
+            """Comments on lines their file doesn't have: asked about once, then kept without the line number."""
+            wrong = []
+            for c in list(acc["comments"]):
+                n = gw.line_count(c.path) if c.path and c.line > 0 else None
+                if n is None or c.line <= n:
+                    continue
+                if checks["lines_asked"]:
+                    c.line = 0
+                else:
+                    wrong.append(f"`{c.path}:{c.line}` (the file has {n} lines): {c.body[:200]}")
+                    taken_out.append(c)
+                    acc["comments"].remove(c)
+            if not wrong:
+                return None
+            checks["lines_asked"] = True
+            transcript.write("steer", {"kind": "review_lines", "problems": wrong})
+            return ("Not submitted yet: these comments name lines that don't exist, so they were taken out:\n"
+                    + "\n".join(f"- {w}" for w in wrong) + "\n\nOpen the file and look. Call `submit_review` again with each "
+                    "one that is still true and its real line number; leave out the others. The rest of your review is kept.")
 
         def absorb(args: dict[str, Any]) -> None:
             acc["calls"] += 1
@@ -369,6 +442,8 @@ class ReviewWorker:
 
         def on_submit(call: ToolCall) -> Control:
             absorb(call.arguments)
+            if wrong := outside():
+                return Control(wrong, False)
             if checks["coverage_left"] > 0:
                 problems = []
                 missing = unviewed()
@@ -431,6 +506,8 @@ class ReviewWorker:
             return ReviewOutcome(STOPPED, mr.ref, mr.sha, detail="human override set during the review")
         # Never approve on anything other than an explicit, completed submit_review. If the run ended during the
         # coverage/final checks after items were submitted, post those items (they never lead to an approval).
+        if loop.status != DONE or "summary" not in submitted:      # it never answered about these: keep them, without the line
+            acc["comments"] += [dataclasses.replace(c, line=0) for c in taken_out]
         if (loop.status != DONE or "summary" not in submitted) and acc["calls"] and (acc["comments"] or acc["concerns"]):
             finalize()
             submitted["interrupted"] = loop.detail or loop.status
@@ -478,10 +555,13 @@ class ReviewWorker:
         return tools
 
     @staticmethod
-    def _same_concern(a: str, b: str) -> bool:
-        """Whether two concerns say the same thing in slightly other words (models rephrase what they repeat)."""
+    def _same_concern(a: str, b: str, exact: bool = False) -> bool:
+        """Whether two concerns share most of their words, or with `exact` all of them. Sharing most is a weak sign: "no test
+        for `map`" and "no test for `period`" do too."""
         x, y = ({w for w in re.findall(r"[a-z0-9_]{3,}", re.sub(r"\s*\((?:Missed earlier|Checked)\b.*\)\s*$", "", t).lower())}
                 for t in (a, b))
+        if exact:
+            return bool(x) and x == y
         return bool(x and y) and min(len(x), len(y)) >= 6 and len(x & y) / min(len(x), len(y)) >= 0.7
 
     def _previous_review(self, mr: MergeRequest, me: str, gw: GitWorkspace) -> PreviousReview | None:
@@ -524,9 +604,12 @@ class ReviewWorker:
             if section and line.startswith("- "):
                 m = _SUMMARY_ITEM_RX.match(line)
                 if m:
-                    body = re.sub(r"^(?:(?:Still open|Not re-checked) from the previous review: )+", "",
-                                  m.group("body").strip())
-                    if any(not f.thread and f.where == (m.group("where") or "") and self._same_concern(f.body, body)
+                    body = re.sub(r"\s*<sub>.*?</sub>\s*$", "", m.group("body").strip())
+                    plain = re.sub(r"^(?:(?:Still open|Not re-checked) from the previous review: )+", "", body)
+                    if plain != body:           # older reviews added a "(note)" each time a point was carried over
+                        plain = re.sub(r"(?<=[.!?`])(?:\s*\((?:[^()]|\([^()]*\))*\))+$", "", plain)
+                    body = plain
+                    if any(not f.thread and f.where == (m.group("where") or "") and self._same_concern(f.body, body, exact=True)
                            for f in findings):
                         continue
                     n_items += 1
@@ -548,6 +631,21 @@ class ReviewWorker:
         rv = self.cfg.review
         complete = rv.thoroughness == "complete"
         comments: list[ReviewComment] = sorted(review["comments"], key=lambda c: _SEVERITY_ORDER[c.severity])
+        concerns: list[str] = list(review["concerns"])
+        statuses: dict[str, tuple[str, str]] = review.get("previous") or {}
+        findings = list(previous.findings) if previous else []
+        # Points that ask for no change aren't posted or carried over. Never decided for serious comments and open threads.
+        asked: list[tuple[Any, str]] = [(c, c.body) for c in comments if _SEVERITY_ORDER[c.severity] > _SEVERITY_ORDER["major"]]
+        asked += [(c, c) for c in concerns]
+        asked += [(f, f.body) for f in findings if not f.thread and statuses.get(f.id, ("",))[0] not in ("fixed", "obsolete")]
+        nothing = [asked[i] for i in sorted(self._asks_for_nothing(mr, [text for _x, text in asked]))]
+        if nothing:
+            gone = {id(x) for x, _text in nothing}
+            comments = [c for c in comments if id(c) not in gone]
+            concerns = [c for c in concerns if id(c) not in gone]
+            findings = [f for f in findings if id(f) not in gone]
+            log.info("%s: left out %d point(s) that ask for no change: %s", mr.ref, len(nothing),
+                     " | ".join(" ".join(text.split())[:160] for _x, text in nothing))
         overflow: list[ReviewComment] = []
         omitted = 0
         if len(comments) > max_comments:
@@ -556,12 +654,10 @@ class ReviewWorker:
             else:
                 omitted = len(comments) - max_comments
                 comments = comments[:max_comments]
-        concerns: list[str] = list(review["concerns"])
 
         # Earlier findings: what the reviewer reported for each, and what it didn't get to.
-        statuses: dict[str, tuple[str, str]] = review.get("previous") or {}
         settled, still_open, unchecked = [], [], []
-        for f in (previous.findings if previous else []):
+        for f in findings:
             st = statuses.get(f.id)
             if st is None:
                 unchecked.append(f)
@@ -576,10 +672,15 @@ class ReviewWorker:
             still_open += [(f, ("not_confirmed", doubts[f.id])) for f, _st in settled if f.id in doubts]
             settled = [x for x in settled if x[0].id not in doubts]
         earlier = [f.body for f, _st in still_open] + [f.body for f in unchecked]
-        concerns = [c for c in concerns if not any(self._same_concern(c, e) for e in earlier)]   # listed below
+        again = self._repeats(mr, concerns, earlier)        # those are listed below, or already in this list
+        if again:
+            log.info("%s: left out %d repeated point(s): %s", mr.ref, len(again),
+                     " | ".join(" ".join(concerns[i].split())[:160] for i in sorted(again)))
+            concerns = [c for i, c in enumerate(concerns) if i not in again]
         for f, (st, note) in still_open:          # summary-only items carry forward as concerns
             if not f.thread:
-                concerns.append(f"Still open from the previous review: {f.body}" + (f" ({note})" if note else ""))
+                concerns.append(f"Still open from the previous review: {f.body}"
+                                + (f" <sub>Now: {' '.join(re.sub(r'</?sub>', '', note).split())}</sub>" if note else ""))
         for f in unchecked:
             if not f.thread:
                 concerns.append(f"Not re-checked from the previous review: {f.body}")
@@ -612,7 +713,7 @@ class ReviewWorker:
                   "previous": {k: list(v) for k, v in statuses.items()}, "not_reviewed": not_reviewed,
                   "approval_check": check_note, "held": held, "advisory_doubt": bool(advisory_note),
                   "review_check": rc.score() if rc else "", "review_flagged": review_flagged,
-                  "not_confirmed_fixed": sorted(doubts)}
+                  "not_confirmed_fixed": sorted(doubts), "left_out": [text for _x, text in nothing]}
         if dry_run:
             return ReviewOutcome(DRY_RUN, mr.ref, mr.sha, review=record,
                                  detail=f"approve={approve} inline={len(placed)} other={len(unplaced)} "
@@ -694,10 +795,10 @@ class ReviewWorker:
             parts += ["", "**General concerns**", *[f"- {x}" for x in concerns]]
         if unplaced:
             parts += ["", "**Line comments**" + (" (others are posted inline)" if posted else ""),
-                      *[f"- `{c.path}:{c.line}` **{c.severity}**: {c.body}" for c, _ in unplaced]]
+                      *[f"- `{c.path}{f':{c.line}' if c.line > 0 else ''}` **{c.severity}**: {c.body}" for c, _ in unplaced]]
         elif posted:
             parts += ["", f"I left {posted} inline comment{'s' if posted != 1 else ''} on the diff."]
-        if previous and previous.findings:
+        if findings:
             n_fixed = sum(1 for _, (st, _n) in settled if st == "fixed")
             line = f"**Earlier findings:** {n_fixed} fixed"
             if len(settled) > n_fixed:
@@ -719,7 +820,7 @@ class ReviewWorker:
             parts += ["", "I withdrew my earlier approval because this commit raises the concerns above."]
         if approval.startswith("failed"):
             parts += ["", f"I found no concerns but couldn't approve: `{approval[8:]}`"]
-        if rc and rc.low:
+        if rc and rc.low and rc.public:
             what_now = ("so it isn't approved; a human should review this merge request" if review_flagged and not
                         has_concerns else "so a human should check that it didn't miss anything" if review_flagged
                         else "so a human may want to check that it didn't miss anything")
@@ -739,6 +840,10 @@ class ReviewWorker:
                       "on anything they find. Nothing is needed from the author. A new commit gets a fresh "
                       "automated review.",
                       "", f"<sub>{check_note}</sub>"]
+        elif approval == "approved" and not self.cfg.decisions.post_advisory_scores \
+                and self.cfg.decisions.approve.mode == "advisory":
+            if check_note:
+                log.info("%s: %s", mr.ref, check_note)
         elif approval == "approved" and advisory_note:
             parts += ["", "**Second opinion (advisory):** besides the review, a second model is asked whether the "
                       f"change is safe to approve as it is, and {advisory_note}. It gives a number, not reasons, and "
@@ -746,7 +851,7 @@ class ReviewWorker:
                       "", f"<sub>{check_note}</sub>"]
         elif approval == "approved" and check_note:
             parts += ["", f"<sub>{check_note}</sub>"]
-        if rc and not rc.low:
+        if rc and not rc.low and rc.public:
             parts += ["", f"<sub>{rc.score()}</sub>"]
         if approval in ("approved", "held") and rv.mention_on_approve:
             parts += ["", f"{' '.join(rv.mention_on_approve)}: ready for human review."]
