@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 
 from gitlab_agent.agent.acceptance import _parse, colour_codes
@@ -42,6 +44,10 @@ def test_saved_work_applies_again_whatever_its_last_lines_are(tmp_path, old, new
 
 
 # ----------------------------------------------------------------------------- conflicts with the target branch
+def ago(**delta):
+    return (datetime.now(timezone.utc) - timedelta(**delta)).isoformat()
+
+
 @pytest.fixture
 def crossed(build, gitlab, tmp_path):
     """The agent's merge request changes cli.py; main has another version by now, so GitLab can't merge it."""
@@ -49,7 +55,7 @@ def crossed(build, gitlab, tmp_path):
     push_branch(gitlab, "main", {"cli.py": "import sys\n"}, tmp_path)
     gitlab.refresh_mr(mr)
     green(gitlab, mr)
-    mr["has_conflicts"] = True
+    mr["has_conflicts"], mr["updated_at"] = True, ago(days=1)
     return mr
 
 
@@ -83,7 +89,12 @@ def test_conflicts_wait_for_the_merge_request_below(build, gitlab, stack):
     base, top, _ = stack
     green(gitlab, top)
     gitlab.set_pipeline(base, "running")
-    top["has_conflicts"] = True
+    top["has_conflicts"], top["updated_at"] = True, ago(hours=1)
+    assert run(build)[0] == []
+
+
+def test_merge_requests_nobody_touches_any_more_are_left_alone(build, gitlab, crossed):
+    crossed["updated_at"] = ago(days=30)
     assert run(build)[0] == []
 
 

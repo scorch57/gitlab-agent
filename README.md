@@ -268,7 +268,8 @@ up), the developer gives it its own branch and merge request **on top of** that 
   merged either if the lower pipeline failed.
 * **A conflict with the target is worked on too** (`followup.resolve_conflicts`, on by default). When GitLab can't merge one
   of the developer's merge requests, for example into `main` after a sibling was merged, it merges the target in the same
-  way, whatever the pipeline says. It waits while the merge request below is failing or running.
+  way, whatever the pipeline says, after failed pipelines and feedback. Merge requests without any activity for
+  `followup.conflict_max_idle_days` (7) are left alone. It waits while the merge request below is failing or running.
 * **The developer resolves conflicts itself.** It sees both versions, what they started from and what each side was asked to
   do, and keeps both sides' work, such as two arguments added on the same line. The result counts only without conflict
   markers, with the existing tests intact and with the project's `verify` commands passing. The note says how the sides were

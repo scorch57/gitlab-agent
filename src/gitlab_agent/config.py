@@ -399,6 +399,9 @@ class FollowUpSection(BaseModel):
     # When GitLab reports that one of the agent's merge requests conflicts with its target (another one was merged first),
     # merge the target in and resolve the conflicts the same way. Not limited to stacked merge requests.
     resolve_conflicts: bool = True
+    # Only when something happened on the merge request in the last days; older ones are left alone until someone comments
+    # or pushes, so turning the agent loose on a project doesn't revive everything ever left open. 0 = no limit.
+    conflict_max_idle_days: int = Field(default=7, ge=0)
     max_attempts: int = 3                # per MR head commit, when a round errors or hits limits
     # Rounds of answering an automated reviewer on one merge request; what it raises after that is left to a person,
     # so two agents can't keep each other busy. People's comments always count. 0 = no limit.

@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, ClassVar
 
 from ..config import Config
@@ -152,7 +153,7 @@ class FollowUpSource:
                         continue
                     fu.comments.append(n)
 
-        if F.resolve_conflicts and mr.has_conflicts and mr.source_project_id in (None, mr.project_id):
+        if F.resolve_conflicts and mr.has_conflicts and not self._idle(mr) and mr.source_project_id in (None, mr.project_id):
             tried = any(m.get("conflict") and m.get("sha") == mr.sha for m in agent_markers)
             fu.conflict = not tried or any(not REVIEW_MARKER_RX.search(n.body) for n in fu.comments)  # maybe the decision
         if not (fu.pipeline or fu.threads or fu.comments or fu.conflict):
@@ -295,6 +296,14 @@ class FollowUpSource:
             log.info("Follow-up needed later on %s", ", ".join(fu.ref for fu in ready[limit:]))
         return ready[:limit]
 
+    def _idle(self, mr: MergeRequest) -> bool:
+        days = self.cfg.followup.conflict_max_idle_days
+        try:
+            changed = datetime.fromisoformat(mr.updated_at.replace("Z", "+00:00"))
+            return bool(days) and datetime.now(timezone.utc) - changed > timedelta(days=days)
+        except (ValueError, TypeError):
+            return True                     # unknown: leave it alone
+
     def _base_not_ready(self, fu: FollowUp, mine: list[MergeRequest]) -> bool:
         """A conflict with a merge request below that is about to change is left until that one is ready; True if that was
         all there was to do."""
@@ -319,4 +328,4 @@ class FollowUpSource:
                 m = by_branch.get((m.project_id, m.target_branch))
             return len(seen)
 
-        return sorted(ready, key=lambda fu: (fu.pipeline is None, depth(fu.mr), fu.mr.iid))
+        return sorted(ready, key=lambda fu: (0 if fu.pipeline else 1 if fu.threads or fu.comments else 2, depth(fu.mr), fu.mr.iid))

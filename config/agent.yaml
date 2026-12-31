@@ -106,6 +106,7 @@ followup:                   # keep working the merge requests this agent opened
   max_attempts: 3
   update_from_base: true               # stacked and failing: first merge newer commits of the branch below
   resolve_conflicts: true              # GitLab can't merge it into its target: merge the target in and resolve that
+  conflict_max_idle_days: 7            # not for merge requests nobody touched for this long (0 = no limit)
   max_automated_review_rounds: 3       # rounds of answering the reviewer agent per merge request; then a person decides (0 = no limit)
   push_partial_progress: true          # out of budget but checks improved: push a WIP commit
   challenge_first_give_up: true        # don't accept 'can't fix my own build errors' on the first try
