@@ -401,10 +401,16 @@ sees the list and the **current** error in full, and gets two tools:
 * **`commit_fix`**: re-runs the tasking `verify` commands. If the current error is gone, and the
   change didn't add new compile errors to the files it touched (a syntax error would also hide the
   original error), the change is **committed as its own commit** and the next error is handed out.
+  Without `verify` commands nothing can confirm a fix: it is committed as "changed, not checked", the note
+  says so, and it doesn't count as progress. Set `verify` to what the project's CI runs.
   Otherwise nothing is committed and the agent is shown what's still reported. Errors that earlier
   errors were hiding (for example lints behind a compile error) are added to the end of the list.
 * **`skip_error`**: after a few honest attempts, move on. Uncommitted changes for that error are
   discarded and the skip is listed in the summary.
+
+**Automated reviews don't go on forever.** After `followup.max_automated_review_rounds` (3) rounds of answering
+the reviewer agent on one merge request, the developer says so once and leaves what is still open to a person.
+It still acts on people's comments and on failed pipelines. 0 removes the limit.
 
 **Partial fixes are pushed.** If the round runs out of budget, gets stuck, or finishes with errors still
 open, the confirmed fix commits are pushed (uncommitted, unconfirmed edits are not), and the note lists
@@ -497,14 +503,14 @@ Weaker or misconfigured models fail in recognisable ways, so the loop watches fo
 | The same tool call returns the same result `runner.repeat_warning_threshold` (3) times | The model is told to stop repeating it and to re-read and re-check. At `runner.repeat_stop_threshold` (5) the round ends as **stuck** instead of using up the budget |
 | `runner.consecutive_error_warning` (6) tool errors in a row | The model is told to stop and re-read the errors |
 | Budget running low (75% and 90% of `max_iterations` by default) | The model is told how many steps are left and to finish with what works, or explain what's blocking it |
-| A response cut off at the output-token limit | The model is told what happened and to write large files in smaller pieces |
+| A response cut off at the output-token limit | The model is told what happened and to write large files in smaller pieces, or, if it can't write files, to make one short tool call |
 | A **tool call** cut off at that limit (often seen as a missing `path`, because the arguments after the long text are lost) | It's never run, even if it looks complete. The model is told the call was too long and to split it. After `runner.repeat_stop_threshold` (5) of these without the tool working in between, the round ends as **stuck** and names the output limit |
 | A **complete** tool call written as plain text (bare JSON, a ```` ```json ```` block, or `<tool_call>` tags) naming a real tool | It's run as a normal tool call, with the same checks (`runner.parse_text_tool_calls`) |
 | A partial or garbled text tool call, or one naming an unknown tool | The model is told to use the tool-calling interface. If the run ends this way with no changes, the issue is labelled `agent::failed` with a note that the **model's tool-calling setup** needs checking, not `agent::needs-info` |
 | `edit_file` can't find its text | If exactly one place differs only in indentation, and it's clear how the new text should shift, the edit is made there and the model is told. Otherwise the error names the wrong indentation, says if the change is already in the file, or shows the closest matching lines to copy from |
 | The model stops without calling `finish` | Its changes **must still pass** the tasking `verify` commands, or no merge request is opened |
 | In a follow-up, the model tries to `give_up` because of build/lint/test errors in its own code | The first `give_up` is refused with step-by-step "fix your errors" guidance; a second one (ideally quoting a genuinely unclear requirement) is accepted (`followup.challenge_first_give_up`) |
-| A reply that repeats the same text until the output limit | It's reported to the model as a loop, not as "too long", and dropped from the conversation. After `runner.loop_stop_threshold` (3) the round ends as **stuck**, or asks people when it was looping on a published value (see [Reference data](#reference-data-references)) |
+| A reply that keeps repeating the same text | Replies are read while they are written (`llm.stream`), so it's **stopped after seconds** instead of running to the output limit. It's reported to the model as a loop, not as "too long", and dropped from the conversation. After `runner.loop_stop_threshold` (3) replies lost to loops or the output limit the round ends as **stuck**, or asks people when it was looping on a published value (see [Reference data](#reference-data-references)) |
 
 With `verify` commands configured, the agent also gets a **`run_checks`** tool that runs them and returns a
 short pass/fail report with the first errors, with build noise removed.
@@ -628,6 +634,8 @@ planning:
   for_followups: true       # plan before follow-up rounds (pipeline fixes, review feedback)
   max_iterations: 15        # the planner's read-only budget
   max_plan_chars: 8000
+  max_runtime_minutes: 15   # past this the work goes ahead without a plan
+  max_reply_tokens: 6000    # output limit per reply of the planner (llm.max_tokens if that is lower)
 ```
 
 Set `planner_model:` in a tasking `config.yaml` to choose the planner per project or label. The

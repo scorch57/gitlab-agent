@@ -157,6 +157,9 @@ class LLMSection(BaseModel):
     temperature: float | None = None
     max_tokens: int | None = None
     timeout_seconds: int = 300
+    # Read replies while they are written, so one that is stuck repeating itself is stopped at once instead of
+    # running to the output limit. Falls back by itself if the gateway can't stream.
+    stream: bool = True
     max_retries: int = 3
     extra_headers: dict[str, str] = Field(default_factory=dict)
     extra_body: dict[str, Any] = Field(default_factory=dict)
@@ -193,7 +196,8 @@ class RunnerSection(BaseModel):
     # threshold the round ends as "stuck" (with a hand-off note) instead of burning the budget.
     repeat_warning_threshold: int = 3
     repeat_stop_threshold: int = 5
-    # Replies that hit the output limit while repeating themselves: after this many the round ends as "stuck".
+    # Lost replies (stuck repeating themselves, or cut off at the output limit before a tool call): after this many
+    # the round ends as "stuck". Reading or searching a little in between doesn't start the count again.
     loop_stop_threshold: int = Field(default=3, ge=1)
     # Warn when this many tool calls in a row returned errors.
     consecutive_error_warning: int = 6
@@ -268,6 +272,9 @@ class PlanningSection(BaseModel):
     max_iterations: int = Field(default=15, ge=1)   # read-only exploration turns for the planner
     max_plan_chars: int = 8000
     temperature: float | None = None
+    # Planning is optional, so it is kept short: past either limit the work goes ahead without a plan.
+    max_runtime_minutes: int = Field(default=15, ge=1)
+    max_reply_tokens: int = Field(default=6000, ge=500)   # output limit per reply (llm.max_tokens if that is lower)
 
 
 class AcceptanceSection(BaseModel):
@@ -383,6 +390,9 @@ class FollowUpSection(BaseModel):
     resolve_addressed_threads: bool = False
     ignore_comment_authors: list[str] = Field(default_factory=list)  # e.g. bots whose comments need no action
     max_attempts: int = 3                # per MR head commit, when a round errors or hits limits
+    # Rounds of answering an automated reviewer on one merge request; what it raises after that is left to a person,
+    # so two agents can't keep each other busy. People's comments always count. 0 = no limit.
+    max_automated_review_rounds: int = Field(default=3, ge=0)
     # When a round runs out of budget but its changes make more verify commands pass than before,
     # push them as a work-in-progress commit so the next round starts from the improved state.
     push_partial_progress: bool = True

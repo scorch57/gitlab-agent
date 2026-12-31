@@ -536,6 +536,9 @@ class FakeLLM(_Server):
         self.overlap_requests: list[dict[str, Any]] = []
         self.confirm: Any = lambda req: [("judge_duplicate", {"only_in_b": "nothing", "duplicate": True, "reason": "Same work."})]
         self.confirm_requests: list[dict[str, Any]] = []
+        self.streams = True         # False: ignore `stream` and answer with plain JSON, as some gateways do
+        self.piece = 400            # characters per streamed piece
+        self.pieces_sent = self.hung_up = 0
         super().__init__(_LLMHandler)
 
     def next_response(self, req: dict[str, Any]) -> dict[str, Any]:
@@ -618,4 +621,40 @@ class _LLMHandler(_JSONHandler):
             app.requests.append(req)
         app.headers.append(dict(self.headers))
         out = app.next_response(req)
-        self._send(*out) if isinstance(out, tuple) else self._send(200, out)
+        if isinstance(out, tuple):
+            return self._send(*out)
+        if not (req.get("stream") and app.streams):
+            return self._send(200, out)
+        self._stream(app, out)
+
+    def _stream(self, app: FakeLLM, out: dict[str, Any]) -> None:
+        """The same reply as server-sent events, in small pieces."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        choice, size = out["choices"][0], app.piece
+        base = {"id": out["id"], "object": "chat.completion.chunk", "created": 0, "model": out["model"]}
+
+        def send(delta: dict[str, Any], finish: str | None = None, **extra: Any) -> None:
+            body = {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **extra}
+            self.wfile.write(f"data: {json.dumps(body)}\n\n".encode())
+            app.pieces_sent += 1
+
+        try:
+            send({"role": "assistant"})
+            text = choice["message"].get("content") or ""
+            for i in range(0, len(text), size):
+                send({"content": text[i:i + size]})
+            for n, call in enumerate(choice["message"].get("tool_calls") or []):
+                args = call["function"]["arguments"]
+                send({"tool_calls": [{"index": n, "id": call["id"], "type": "function",
+                                      "function": {"name": call["function"]["name"], "arguments": ""}}]})
+                for i in range(0, len(args), size):
+                    send({"tool_calls": [{"index": n, "function": {"arguments": args[i:i + size]}}]})
+            send({}, choice["finish_reason"])
+            self.wfile.write(f"data: {json.dumps({**base, 'choices': [], 'usage': out['usage']})}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+        except OSError:                       # the client stopped reading
+            app.hung_up += 1
+        self.close_connection = True

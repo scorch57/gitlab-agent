@@ -174,6 +174,10 @@ def split_errors(log: str) -> list[ErrorItem]:
     for item in items:
         if item.key not in seen:
             seen[item.key] = item
+        elif item.kind == FORMAT:                  # one error per file, with every place in it
+            kept = seen[item.key]
+            if item.text not in kept.text:
+                kept.text = _clip(kept.text + "\n" + item.text)
         elif item.kind == TEST and len(item.text) > len(seen[item.key].text):
             kept = seen[item.key]  # prefer the detailed stdout block over the one-line `... FAILED` summary
             kept.text, kept.file, kept.line = item.text, item.file or kept.file, item.line or kept.line
@@ -190,6 +194,7 @@ class TrackedError:
     status: str = PENDING
     note: str = ""        # commit sha (fixed) or reason (skipped)
     found_locally: bool = False  # appeared during the round (masked in CI by earlier errors)
+    confirmed: bool = True       # fixed: the checks ran and no longer show it (False: committed, nothing checked it)
 
 
 @dataclass
@@ -211,6 +216,10 @@ class ErrorTracker:
     @property
     def fixed(self) -> list[TrackedError]:
         return [e for e in self.errors if e.status == FIXED]
+
+    @property
+    def confirmed(self) -> list[TrackedError]:
+        return [e for e in self.fixed if e.confirmed]
 
     @property
     def skipped(self) -> list[TrackedError]:
@@ -243,17 +252,21 @@ class ErrorTracker:
         for idx, e in enumerate(self.errors, 1):
             where = f" `{e.item.where}`" if e.item.where else ""
             arrow = "  <- current" if e is self.current else ""
-            rows.append(f"{idx}. {mark[e.status]} {e.item.kind}{where}: {e.item.headline[:160]}{arrow}")
+            shown = "[changed, not checked]" if e.status == FIXED and not e.confirmed else mark[e.status]
+            rows.append(f"{idx}. {shown} {e.item.kind}{where}: {e.item.headline[:160]}{arrow}")
         return "\n".join(rows)
 
     def render_summary(self) -> str:
         """For the merge request note."""
-        parts = [f"**Pipeline errors:** fixed {len(self.fixed)} of {len(self.errors)}"
+        unsure = len(self.fixed) - len(self.confirmed)
+        parts = [f"**Pipeline errors:** fixed {len(self.confirmed)} of {len(self.errors)}"
+                 + (f", changed the code for {unsure} more that I couldn't check here (the new pipeline will tell)"
+                    if unsure else "")
                  + (f", skipped {len(self.skipped)}" if self.skipped else "")
                  + (f", {len(self.pending)} still to do" if self.pending else "") + "."]
         for e in self.errors:
             where = f" `{e.item.where}`" if e.item.where else ""
-            status = {FIXED: f"✅ fixed in {e.note[:8]}", SKIPPED: f"⏭️ skipped: {e.note}", PENDING: "⬜ not yet"}[e.status]
+            status = {FIXED: f"✅ fixed in {e.note[:8]}" if e.confirmed else f"🔧 changed in {e.note[:8]}, not checked", SKIPPED: f"⏭️ skipped: {e.note}", PENDING: "⬜ not yet"}[e.status]
             parts.append(f"- {status} — {e.item.kind}{where}: {e.item.headline[:200]}")
         return "\n".join(parts)
 
@@ -281,13 +294,14 @@ class ErrorTracker:
         cur = self.current
         return [e for e in self.pending if e is not cur and e.item.key not in present]
 
-    def mark_fixed(self, sha: str, also: list[TrackedError] = ()) -> None:
+    def mark_fixed(self, sha: str, also: list[TrackedError] = (), confirmed: bool = True) -> None:
         cur = self.current
         if cur:
-            cur.status, cur.note = FIXED, sha
+            cur.status, cur.note, cur.confirmed = FIXED, sha, confirmed
         for e in also:
             e.status, e.note = FIXED, sha
-        self.commits.append(sha)
+        if sha not in self.commits:
+            self.commits.append(sha)
 
     def skip(self, reason: str) -> None:
         cur = self.current

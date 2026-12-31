@@ -73,7 +73,9 @@ it closes) says that the diff doesn't actually do.
 - Documentation, comments or error messages that the change makes wrong.
 
 Do not comment on formatting or style that linters handle, naming preferences, code this merge request doesn't \
-touch, or vague "you might consider" ideas. Every item must be a real problem with a concrete fix. If you're \
+touch, or vague "you might consider" ideas. Every item must be a real problem with a concrete fix. Leave out \
+anything that is standard practice, that is only worth noting, or that would replace something the description \
+specifies (if it asks for ANSI codes, using them is not a problem). If you're \
 unsure whether something is a real problem, read the surrounding code before raising it.
 
 How to work: the repository is checked out read-only at the merge request's head commit. Go through **every** \

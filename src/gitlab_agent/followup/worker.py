@@ -519,7 +519,7 @@ class FollowUpWorker:
                                 "come back to this.", dry_run)
         parts += ["", "---", self._footer(loop.iterations, loop.usage, loop),
                   followup_marker(action=PARTIAL, pipeline=fu.pipeline.id if fu.pipeline else None, sha=fu.mr.sha,
-                                  upto=self._upto(fu), fixes=len(tracker.fixed))]
+                                  upto=self._upto(fu), fixes=len(tracker.confirmed))]
         self._note(fu, "\n".join(parts), dry_run)
         return FollowUpOutcome(PARTIAL, fu.ref, fu.mr.sha, pushed_sha=sha,
                                detail=f"fixed {len(tracker.fixed)} of {len(tracker.errors)} errors: {why}")
@@ -527,6 +527,7 @@ class FollowUpWorker:
     def _error_tools(self, gw: GitWorkspace, tracker: ErrorTracker, verify: list[str],
                      transcript_ref: list[Any], tests_check: Any = None) -> list[Tool]:
         cfg = self.cfg
+        asked: set[str] = set()       # errors for which "nothing changed" was already questioned
 
         def dirty_files() -> list[str]:
             """Uncommitted changes: modified/deleted tracked files and new untracked ones."""
@@ -541,8 +542,13 @@ class FollowUpWorker:
             if tracker.limit_reached:
                 return "This round's limit of fixes is reached. Call `finish`; your fixes will be pushed."
             changed = dirty_files()
-            if not changed:
+            if not changed and not tracker.commits:
                 return "Nothing to commit: you haven't changed any files since the last fix. Fix the current error first."
+            if not changed and not verify and cur.item.key not in asked:      # an earlier fix may have solved it too
+                asked.add(cur.item.key)
+                return ("Nothing to commit: you haven't changed any files since the last fix. If that fix solved this "
+                        "error too, make sure of it (run the failing job's command with `run_command`) and call "
+                        "`commit_fix` again. Otherwise fix the current error first.")
             local, all_pass = [], True
             if verify:
                 results = [ctx.run(c) for c in verify]
@@ -563,19 +569,26 @@ class FollowUpWorker:
                 return problem.replace("Not finished:", "Not committed:", 1)
             reverted = gw.revert_paths(cfg.runner.forbidden_paths)
             message = (commit_message or "").strip() or f"fix: {cur.item.headline[:60]}"
-            sha = gw.commit_all(message)
+            sha = gw.commit_all(message) if changed else tracker.commits[-1]
             if sha is None:
                 return ("Nothing was committed: your only changes were to protected paths, which were discarded "
                         f"({', '.join(reverted)}). Fix the error elsewhere.")
             position = tracker.position(cur)
             also = tracker.resolve_gone(local) if verify else []
-            tracker.mark_fixed(sha, also)
+            tracker.mark_fixed(sha, also, confirmed=bool(verify))
             new = tracker.add_new(local) if verify else []
             if transcript_ref:
                 transcript_ref[0].write("error_fixed", {"error": cur.item.key, "sha": sha,
                                                         "also": [e.item.key for e in also],
                                                         "new": [i.key for i in new]})
-            out = [f"Committed {sha[:8]}: error {position} is fixed."]
+            if not verify:
+                out = [f"Committed {sha[:8]} for error {position}. Nothing has checked it: this project has no check commands "
+                       "set up here. Run the failing job's own command (build, linter, formatter, tests) with "
+                       "`run_command` and look at its result before you go on."]
+            elif changed:
+                out = [f"Committed {sha[:8]}: error {position} is fixed."]
+            else:
+                out = [f"Error {position} is gone too, thanks to {sha[:8]}; there was nothing more to commit."]
             if also:
                 out.append("These errors are gone too: " + "; ".join(e.item.headline[:80] for e in also) + ".")
             if new:
@@ -590,7 +603,8 @@ class FollowUpWorker:
             elif all_pass and verify:
                 out.append("All checks pass. Call `finish`.")
             else:
-                out.append("No listed errors are left. Call `run_checks` to confirm, then `finish`.")
+                out.append("No listed errors are left. " + ("Call `run_checks` to confirm" if verify else
+                                                           "Run the failing jobs' commands once more") + ", then `finish`.")
             return "\n".join(out)
 
         def skip_error(ctx: Any, reason: str = "") -> str:
@@ -931,7 +945,7 @@ class FollowUpWorker:
                 body += f"\n\n{saved.strip()}"
             self._note(fu, body + f"\n\n{footer}\n" + followup_marker(
                 action=GAVE_UP, pipeline=pipeline_id, sha=mr.sha, upto=upto,
-                fixes=len(tracker.fixed) if fixes_sha and tracker else None), dry_run)
+                fixes=len(tracker.confirmed) if fixes_sha and tracker else None), dry_run)
             return FollowUpOutcome(DRY_RUN if dry_run else GAVE_UP, fu.ref, mr.sha, detail=result["reason"])
 
         # ---- finish: commit + push, replies, summary
@@ -976,7 +990,7 @@ class FollowUpWorker:
         if reverted:
             parts += ["", "Changes to protected paths were discarded by policy: " + ", ".join(f"`{p}`" for p in reverted)]
         parts += ["", "---", footer, followup_marker(action=action, pipeline=pipeline_id, sha=mr.sha, upto=upto,
-                                                     fixes=len(tracker.fixed) if tracker and changed else None)]
+                                                     fixes=len(tracker.confirmed) if tracker and changed else None)]
         self._note(fu, "\n".join(parts), dry_run)
         if not dry_run:
             self._reflect(fu, result, tracker, round_files)

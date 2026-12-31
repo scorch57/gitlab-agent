@@ -12,11 +12,14 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from openai import OpenAI
+from openai import APIError, APIStatusError, BadRequestError, OpenAI
 
 from .config import LLMSection
 
 log = logging.getLogger(__name__)
+
+REPETITION = "repetition"   # finish reason of a reply we stopped because it kept repeating itself
+_CHECK_EVERY = 500          # characters between two looks at a reply that is being written
 
 
 @dataclass
@@ -46,6 +49,38 @@ class AssistantTurn:
         return msg
 
 
+def _tool_call(call_id: str, name: str, arguments: str | None) -> ToolCall:
+    raw = arguments or "{}"
+    try:
+        args = json.loads(raw) if raw.strip() else {}
+        if args in ([], None):  # some models send an empty list for "no arguments"
+            args = {}
+        if not isinstance(args, dict):
+            raise ValueError("arguments must be a JSON object")
+        err = None
+    except (ValueError, json.JSONDecodeError) as exc:
+        args, err = {}, f"Could not parse tool arguments as a JSON object: {exc}"
+    return ToolCall(id=call_id, name=name, arguments=args, raw_arguments=raw, parse_error=err)
+
+
+def _closed(arguments: str) -> str:
+    """Complete the JSON of a tool call that was stopped inside a string, so what it was writing can be read. Such a
+    call is never run."""
+    for cut in (arguments, arguments.rstrip("\\"), arguments[:-6]):      # the end may be half an escape sequence
+        for end in ('"}', "}", '"]}'):
+            try:
+                json.loads(cut + end)
+                return cut + end
+            except ValueError:
+                continue
+    return arguments
+
+
+def _broke_off(exc: Exception) -> bool:
+    """The connection failed in the middle of a reply. The HTTP library under the SDK differs between its versions."""
+    return isinstance(exc, APIError) or type(exc).__module__.split(".")[0] in ("httpx", "httpx2", "httpcore", "httpcore2")
+
+
 class LLMClient:
     def __init__(self, cfg: LLMSection, client: OpenAI | None = None):
         self.cfg = cfg
@@ -56,6 +91,7 @@ class LLMClient:
             max_retries=cfg.max_retries,
             default_headers=cfg.extra_headers or None,
         )
+        self._stream = cfg.stream
 
     def reachable(self, timeout: float = 10.0) -> bool:
         """Does the model gateway answer at all? (Lists models; doesn't run one, unlike `ping`.)"""
@@ -75,7 +111,9 @@ class LLMClient:
         metadata: dict[str, Any] | None = None,
         user: str | None = None,
         tool_choice: str = "auto",
+        max_tokens: int | None = None,
     ) -> AssistantTurn:
+        """One reply. ``max_tokens`` lowers llm.max_tokens for this call; it never raises it."""
         params: dict[str, Any] = {"model": model or self.cfg.model, "messages": messages}
         if tools:
             params["tools"] = tools
@@ -85,8 +123,8 @@ class LLMClient:
         temp = temperature if temperature is not None else self.cfg.temperature
         if temp is not None:
             params["temperature"] = temp
-        if self.cfg.max_tokens:
-            params["max_tokens"] = self.cfg.max_tokens
+        if limit := min((n for n in (self.cfg.max_tokens, max_tokens) if n), default=None):
+            params["max_tokens"] = limit
         if user:
             params["user"] = user
         extra_body = dict(self.cfg.extra_body)
@@ -95,6 +133,8 @@ class LLMClient:
         if extra_body:
             params["extra_body"] = extra_body
 
+        if self._stream and (turn := self._chat_streaming(params)):
+            return turn
         resp = self.client.chat.completions.create(**params)
         if not resp.choices:
             raise RuntimeError("Model gateway returned no choices")
@@ -102,17 +142,7 @@ class LLMClient:
         msg = choice.message
         calls: list[ToolCall] = []
         for tc in msg.tool_calls or []:
-            raw = tc.function.arguments or "{}"
-            try:
-                args = json.loads(raw) if raw.strip() else {}
-                if args in ([], None):  # some models send an empty list for "no arguments"
-                    args = {}
-                if not isinstance(args, dict):
-                    raise ValueError("arguments must be a JSON object")
-                err = None
-            except (ValueError, json.JSONDecodeError) as exc:
-                args, err = {}, f"Could not parse tool arguments as a JSON object: {exc}"
-            calls.append(ToolCall(id=tc.id, name=tc.function.name, arguments=args, raw_arguments=raw, parse_error=err))
+            calls.append(_tool_call(tc.id, tc.function.name, tc.function.arguments))
         usage = {}
         if getattr(resp, "usage", None):
             usage = {
@@ -121,6 +151,82 @@ class LLMClient:
             }
         return AssistantTurn(content=msg.content, tool_calls=calls, finish_reason=choice.finish_reason, usage=usage,
                              model=getattr(resp, "model", None) or None)
+
+    def _chat_streaming(self, params: dict[str, Any]) -> AssistantTurn | None:
+        """The same reply, read while it is written, so one that gets stuck repeating itself is stopped after seconds
+        instead of running to the output limit. None if this gateway or model can't stream (then it isn't tried again)."""
+        for attempt in range(self.cfg.max_retries + 1):
+            try:
+                stream = self.client.chat.completions.create(**params, stream=True,
+                                                             stream_options={"include_usage": True})
+            except BadRequestError as exc:
+                if "stream" not in str(exc).lower():
+                    raise
+                log.warning("The model gateway refuses streaming; replies can't be stopped early: %s", exc)
+                self._stream = False
+                return None
+            try:
+                turn = self._read_stream(stream, params["model"])
+            except APIStatusError:
+                raise
+            except Exception as exc:
+                if attempt >= self.cfg.max_retries or not _broke_off(exc):
+                    raise
+                log.warning("The model's reply broke off (%s); asking again", type(exc).__name__)
+                continue
+            if turn is None:
+                log.warning("The model gateway answered a streaming request without a stream; not streaming any more")
+                self._stream = False
+            return turn
+        return None
+
+    def _read_stream(self, stream: Any, asked: str) -> AssistantTurn | None:
+        from .agent.repetition import stuck_while_writing      # the agent package imports this module
+
+        text, calls = "", {}
+        finish = model = None
+        usage: dict[str, int] = {}
+        chunks = looked = 0
+        try:
+            for chunk in stream:
+                model = getattr(chunk, "model", None) or model
+                if getattr(chunk, "usage", None):
+                    usage = {"prompt_tokens": chunk.usage.prompt_tokens or 0,
+                             "completion_tokens": chunk.usage.completion_tokens or 0}
+                if not chunk.choices:
+                    continue
+                chunks += 1
+                choice = chunk.choices[0]
+                finish = choice.finish_reason or finish
+                delta = choice.delta
+                text += (delta.content or "") if delta else ""
+                last = None
+                for tc in (delta.tool_calls or []) if delta else []:
+                    last = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                    last["id"] = tc.id or last["id"]
+                    if tc.function:
+                        last["name"] += tc.function.name or ""
+                        last["arguments"] += tc.function.arguments or ""
+                size = len(text) + sum(len(c["arguments"]) for c in calls.values())
+                if size - looked >= _CHECK_EVERY:
+                    looked = size
+                    unit = (stuck_while_writing(last["arguments"], arguments=True) if last
+                            else stuck_while_writing(text))
+                    if unit:
+                        log.warning("Stopped a reply of %s after %d characters: it kept repeating %r", asked, size,
+                                    " ".join(unit.split())[:80])
+                        finish = REPETITION
+                        if last:
+                            last["arguments"] = _closed(last["arguments"])
+                        break
+        finally:
+            stream.close()
+        if not chunks:
+            return None
+        if not usage:                                        # stopped before the usage arrived; a chunk is about a token
+            usage = {"completion_tokens": chunks}
+        return AssistantTurn(content=text or None, finish_reason=finish, usage=usage, model=model, tool_calls=[
+            _tool_call(c["id"] or f"call_{i}", c["name"], c["arguments"]) for i, c in sorted(calls.items())])
 
     def ping(self) -> str:
         """Lightweight connectivity check used by `gitlab-agent check`."""

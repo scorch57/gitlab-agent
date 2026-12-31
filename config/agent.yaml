@@ -56,6 +56,7 @@ llm:
   temperature: null
   max_tokens: 8192           # OUTPUT cap per reply (not the context window)
   timeout_seconds: 300
+  stream: true               # read replies as they are written, to stop one that is stuck repeating itself
   max_retries: 3
   send_metadata: true       # LiteLLM: tag spend/logs with agent + issue
   extra_headers: {}
@@ -103,6 +104,7 @@ followup:                   # keep working the merge requests this agent opened
   resolve_addressed_threads: false     # ignored: the developer never resolves threads; reviewers do
   ignore_comment_authors: []            # e.g. ["renovate-bot"]
   max_attempts: 3
+  max_automated_review_rounds: 3       # rounds of answering the reviewer agent per merge request; then a person decides (0 = no limit)
   push_partial_progress: true          # out of budget but checks improved: push a WIP commit
   challenge_first_give_up: true        # don't accept 'can't fix my own build errors' on the first try
   presume_reviewer_correct: true       # review points are right unless the branch's files prove otherwise
@@ -130,7 +132,7 @@ runner:
   budget_warning_fractions: [0.75, 0.9] # tell the model how much budget is left
   repeat_warning_threshold: 3           # identical tool call + result this often: warn
   repeat_stop_threshold: 5              # ...this often: end the round as stuck (with a hand-off note)
-  loop_stop_threshold: 3                # replies that repeat themselves until the output limit: end the round after this many
+  loop_stop_threshold: 3                # replies lost to repetition or the output limit: end the round after this many
   consecutive_error_warning: 6
   handoff_on_exhaustion: true           # out of budget/stuck: write a hand-off note for humans and the next try
   check_claims: true                    # refuse a finish naming files (in backticks) that don't exist
@@ -165,6 +167,8 @@ planning:                   # optional: a separate planning model (read-only exp
   for_followups: true       # plan before each follow-up round on a merge request
   max_iterations: 15        # planner budget (read-only tool calls)
   max_plan_chars: 8000
+  max_runtime_minutes: 15   # past this the work goes ahead without a plan
+  max_reply_tokens: 6000    # output limit per reply of the planner
   # temperature: 0.2
 
 decisions:                  # optional typed checks with probabilities (via the model gateway); see README "Decision checks"

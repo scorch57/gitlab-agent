@@ -84,7 +84,7 @@ def test_looping_calls_are_named_as_loops_and_stop_the_run(build, gitlab, tmp_pa
     service, *_, llm = build([loop, loop, loop, HANDOFF])
     (outcome,) = service.run_once()
     out = tool_outputs(llm.requests[1])[-1]
-    assert "repeating the same text (`Do the thing.`)" in out and "too long" not in out
+    assert "repeating the same text (`" in out and "the thing." in out and "too long" not in out
     assert outcome.status == "failed" and "repeating the same text" in outcome.detail
     assert len(llm.requests) == 4
 

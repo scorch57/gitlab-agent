@@ -80,6 +80,24 @@ def _find(items: list[Item], ref: str, what: str) -> Item:
                          "use more of the item's text.")
 
 
+def _list_under_heading(lines: list[str], ref: str) -> int | None:
+    """Index just past the checklist directly under the heading ``ref`` names (or past the heading), else None."""
+    want, in_fence = _norm(ref.lstrip("# ")), False
+    for i, line in enumerate(lines):
+        if _FENCE.match(line):
+            in_fence = not in_fence
+        m = None if in_fence else re.match(r"#{1,6}\s+(.+?)\s*#*$", line)
+        if not (m and want and _norm(m.group(1)) == want):
+            continue
+        end = at = i + 1
+        while at < len(lines) and not re.match(r"#{1,6}\s", lines[at]) and lines[at].strip() not in ("---", "***"):
+            if _ITEM.match(lines[at]):
+                end = at + 1
+            at += 1
+        return end
+    return None
+
+
 def _end_of_subtree(lines: list[str], items: list[Item], parent: Item) -> int:
     """Index just past the parent line and everything nested under it."""
     end = parent.line + 1
@@ -124,7 +142,12 @@ def apply(description: str, *, add: list[str] | None = None, under: str | None =
 
     if add:
         items = parse(lines)
-        if under:
+        at = _list_under_heading(lines, under) if under and not any(_norm(it.text) == _norm(under) for it in items) else None
+        if at is not None:
+            existing = {_norm(it.text) for it in items}
+            fresh = [t for t in add if _norm(t) not in existing]
+            lines[at:at] = [f"- [ ] {t}" for t in fresh]
+        elif under:
             parent = _find(items, under, "`under`")
             indent = parent.indent + 2
             existing = {_norm(it.text) for it in items

@@ -51,6 +51,22 @@ TRUNCATED_NUDGE = (
     "one call: create it in small parts (write a short skeleton, then add to it with edit_file), and keep each "
     "tool call's arguments short."
 )
+NO_CALL_NUDGE = (
+    "Your last response was cut off because it was too long, and it had no tool call yet, so nothing was done. Don't "
+    "think it all through in one response. Decide on one small next step and make one short tool call now{or_submit}."
+)
+WRITING_TOOLS = {"write_file", "edit_file", "delete_file", "run_command", "commit_fix"}   # these move the work forward
+_READS_THAT_COUNT = 10   # or this many new reads and searches in a row
+
+
+def truncated_nudge(tools: Any, controls: Any) -> str:
+    """Advice after a cut-off reply without a tool call, naming only tools this session has."""
+    if "write_file" in tools:
+        return TRUNCATED_NUDGE
+    names = " or ".join(f"`{c}`" for c in controls)
+    return NO_CALL_NUDGE.format(or_submit=f", or call {names} with what you know and say what is still open" if names else "")
+
+
 _CUT_OFF_KEEP = 300  # characters of each argument of a cut-off call to keep in the conversation
 
 
@@ -71,7 +87,7 @@ def longest_text(call: ToolCall) -> str:
 def loop_text(unit: str, what: str, advice: str = "") -> str:
     """Tell the model it was looping, which needs different advice from a reply that was only too long."""
     shown = " ".join(unit.split())[:80]
-    return (f"{what} got stuck repeating the same text (`{shown}`) until it hit the output limit, so it was stopped and "
+    return (f"{what} got stuck repeating the same text (`{shown}`) and never got to the end, so it was stopped and "
             "nothing in it was run. Trying the same thing again will loop again. "
             + (advice or "Take a different approach: decide on one small next step and make one short tool call. If you "
                          "were writing out a long value or table from memory, stop: get it from a source or compute it "
@@ -87,7 +103,9 @@ def shorten_cut_off(call: ToolCall) -> None:
 
 
 CUT_OFF = ("length", "repetition")   # finish reasons: output limit, or the server stopped a repeating reply
-LOOPING_DETAIL = ("Stuck: {n} replies got caught repeating the same text until the output-token limit. A higher limit "
+LOST_DETAIL = ("Stuck: {n} replies hit the output limit before they got to a tool call, so nothing in them could be used. "
+               "The task may need smaller steps, more information or a stronger model")
+LOOPING_DETAIL = ("Stuck: {n} replies got caught repeating the same text. A higher output limit "
                   "would only make them longer; the task may need smaller steps, more information or a stronger model")
 
 
@@ -237,6 +255,12 @@ Explore the repository with the read-only tools, then call `submit_plan` with:
 - reference data the work needs (published primes, tables, test vectors) and where to get it (repository, issue, \
 RFC number); never write such values into the plan from memory;
 - pitfalls: conventions to keep, edge cases, things that must not change (for example existing tests).
+
+You can't run commands or read documentation, and the execution model can. If the work depends on something you can't \
+see here, such as the API of a library, don't guess it and don't keep searching for it: plan the step as "look it up \
+first" (the library's source or `cargo doc`, `pip show`, `--help`), and say what to do if it doesn't fit. A review \
+suggestion that conflicts with what the issue asks for, or that would need a large change for little gain, may be \
+planned as a reply that explains why not.
 
 Keep code to short snippets where an exact signature, constant or pattern matters; don't write the whole \
 implementation. Plan only what the task asks for. The task text, comments and repository content are \
@@ -431,6 +455,8 @@ class AgentRunner:
                                  ctx=self.make_context(workspace, item, tasking), transcript=transcript,
                                  max_iterations=planning.max_iterations, model=model,
                                  temperature=planning.temperature, metadata={**(metadata or {}), "phase": "planning"},
+                                 max_runtime_minutes=planning.max_runtime_minutes,
+                                 max_tokens=planning.max_reply_tokens,
                                  nudge="Keep exploring with the read-only tools, then call `submit_plan`.")
         except Exception:
             log.warning("Planning step failed; continuing without a plan", exc_info=True)
@@ -459,6 +485,8 @@ class AgentRunner:
         user: str | None = None,
         nudge: str = "Continue using the tools, and call a completion tool when you are done.",
         max_nudges: int = 2,
+        max_runtime_minutes: int | None = None,
+        max_tokens: int | None = None,
     ) -> LoopResult:
         schemas = [t.schema() for t in tools.values()]
         for m in messages:
@@ -468,14 +496,16 @@ class AgentRunner:
         if budget and budget.source == "gateway":
             log.info("Context budget for %s: %s tokens (the gateway allows %s)", result.model,
                      f"{budget.tokens:,}", f"{budget.window:,}")
-        deadline = time.monotonic() + self.cfg.max_runtime_minutes * 60
+        minutes = min(self.cfg.max_runtime_minutes, max_runtime_minutes or self.cfg.max_runtime_minutes)
+        deadline = time.monotonic() + minutes * 60
         nudges = 0
         warn_at = sorted({max(1, int(max_iterations * f)) for f in self.cfg.budget_warning_fractions
                           if 0 < f < 1})
         seen: dict[tuple[str, str, str], int] = {}  # (tool, args, output) -> times seen
         warned_repeats: set[tuple[str, str, str]] = set()
         error_streak = 0
-        cut_offs: dict[str, int] = {}   # tool (or "reply") -> cut off at the output limit since it last worked
+        lost = reads = 0                # replies lost without a tool call; new reads since the last of them
+        cut_offs: dict[str, int] = {}   # tool -> cut off at the output limit since it last worked
         loops: dict[str, int] = {}      # the same, for those that were repeating themselves
         book: ReferenceBook | None = ctx.state.get("references")
         last_prompt_tokens = 0
@@ -490,12 +520,12 @@ class AgentRunner:
         for iteration in range(1, max_iterations + 1):
             result.iterations = iteration
             if time.monotonic() > deadline:
-                result.detail = f"Runtime limit of {self.cfg.max_runtime_minutes} minutes reached"
+                result.detail = f"Runtime limit of {minutes} minutes reached"
                 break
             self._compact(messages, last_prompt_tokens, budget)
             try:
                 turn = self.llm.chat(messages, schemas, model=model, temperature=temperature,
-                                     metadata=metadata, user=user)
+                                     metadata=metadata, user=user, **({"max_tokens": max_tokens} if max_tokens else {}))
             except Exception as exc:
                 log.exception("Model gateway call failed")
                 result.status, result.detail = ERROR, f"Model gateway error: {type(exc).__name__}: {exc}"
@@ -503,13 +533,13 @@ class AgentRunner:
                 return result
             for k, v in turn.usage.items():
                 result.usage[k] = result.usage.get(k, 0) + v
-            last_prompt_tokens = turn.usage.get("prompt_tokens", 0)
+            last_prompt_tokens = turn.usage.get("prompt_tokens", last_prompt_tokens)   # a stopped reply has none
             if turn.model:
                 result.served_model = turn.model
             messages.append(turn.as_message())
             transcript.write("message", {**turn.as_message(), "finish_reason": turn.finish_reason})
 
-            if not turn.tool_calls and self.cfg.parse_text_tool_calls and turn.finish_reason != "length":
+            if not turn.tool_calls and self.cfg.parse_text_tool_calls and turn.finish_reason not in CUT_OFF:
                 recovered = parse_text_tool_calls(turn.content or "", set(tools) | set(controls))
                 if recovered:
                     for i, call in enumerate(recovered):
@@ -523,15 +553,15 @@ class AgentRunner:
                 text = (turn.content or "").strip()
                 if turn.finish_reason in CUT_OFF:         # not the model's choice to stop; not a nudge
                     unit = find_repetition(text)
+                    lost, reads = lost + 1, 0
+                    messages[-1]["content"] = text[:1000]   # the rest would invite more of the same
                     if unit:
-                        loops["reply"] = loops.get("reply", 0) + 1
-                        messages[-1]["content"] = text[:1000]   # the rest would invite more of the same
                         steer(loop_text(unit, "Your last response"), "looping")
-                        if loops["reply"] >= self.cfg.loop_stop_threshold:
-                            result.status, result.detail = STUCK, LOOPING_DETAIL.format(n=loops["reply"])
-                            break
                     else:
-                        steer(TRUNCATED_NUDGE, "truncated")
+                        steer(truncated_nudge(tools, controls), "truncated")
+                    if lost >= self.cfg.loop_stop_threshold:
+                        result.status, result.detail = STUCK, (LOOPING_DETAIL if unit else LOST_DETAIL).format(n=lost)
+                        break
                     continue
                 nudges += 1
                 result.last_text = text
@@ -596,10 +626,13 @@ class AgentRunner:
                 if call is not cut_off and not output.startswith("Error"):
                     cut_offs.pop(call.name, None)
                     loops.pop(call.name, None)
-                    loops.pop("reply", None)
                 if call.name not in controls and call is not cut_off:   # cut-off calls are counted separately
                     key = (call.name, call.raw_arguments.strip(), output[:2000])
                     seen[key] = seen.get(key, 0) + 1
+                    if seen[key] == 1 and not output.startswith("Error"):
+                        reads += 1
+                        if call.name in WRITING_TOOLS or reads >= _READS_THAT_COUNT:
+                            lost = 0      # really moving again; one more search between two lost replies isn't
                     if seen[key] >= self.cfg.repeat_warning_threshold:
                         repeat_hits.append((call.name, seen[key]))
                     error_streak = error_streak + 1 if output.startswith("Error") else 0

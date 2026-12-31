@@ -12,6 +12,7 @@ then defend that description when a reviewer points out it's missing. Two cheap 
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,24 @@ def mentioned_paths(text: str) -> list[tuple[str, int]]:
     return found
 
 
+# Kinds of files a program or its tests write when they run. Code never counts: that would hide unfinished work.
+_OUTPUT_EXTENSIONS = {"csv", "json", "txt", "xml", "html", "svg", "pem", "md", "log", "out"}
+
+
+def made_at_run_time(path: str, root: Path) -> bool:
+    """Whether committed or new code names this data file, as in `File::create("map.csv")`: then it is something the
+    program makes or uses when it runs, and it isn't expected in the repository."""
+    name = path.rstrip("/").rsplit("/", 1)[-1]
+    if name.rsplit(".", 1)[-1].lower() not in _OUTPUT_EXTENSIONS:
+        return False
+    try:
+        found = subprocess.run(["git", "grep", "-lwF", "--untracked", "-e", name, "--", ".", ":!*.md", ":!*.rst", ":!*.txt",
+                                ":!*.adoc"], cwd=root, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return found.returncode == 0
+
+
 def missing_mentions(text: str, root: Path) -> list[str]:
     """Paths the text presents as existing that aren't in the workspace."""
     root = Path(root)
@@ -60,7 +79,7 @@ def missing_mentions(text: str, root: Path) -> list[str]:
         before = (text or "")[max(0, offset - 60):offset]
         if _NEGATED_RX.search(before):
             continue
-        if not (root / path).exists() and path not in missing:
+        if not (root / path).exists() and path not in missing and not made_at_run_time(path, root):
             missing.append(path)
     return missing
 

@@ -477,6 +477,13 @@ class ReviewWorker:
             tools["read_file"] = wrap(tools["read_file"], on_read)
         return tools
 
+    @staticmethod
+    def _same_concern(a: str, b: str) -> bool:
+        """Whether two concerns say the same thing in slightly other words (models rephrase what they repeat)."""
+        x, y = ({w for w in re.findall(r"[a-z0-9_]{3,}", re.sub(r"\s*\((?:Missed earlier|Checked)\b.*\)\s*$", "", t).lower())}
+                for t in (a, b))
+        return bool(x and y) and min(len(x), len(y)) >= 6 and len(x & y) / min(len(x), len(y)) >= 0.7
+
     def _previous_review(self, mr: MergeRequest, me: str, gw: GitWorkspace) -> PreviousReview | None:
         """The reviewer's last review of an earlier commit of this MR: its open findings and the changes since."""
         prev_sha, prev_note = None, None
@@ -517,9 +524,12 @@ class ReviewWorker:
             if section and line.startswith("- "):
                 m = _SUMMARY_ITEM_RX.match(line)
                 if m:
-                    n_items += 1
                     body = re.sub(r"^(?:(?:Still open|Not re-checked) from the previous review: )+", "",
                                   m.group("body").strip())
+                    if any(not f.thread and f.where == (m.group("where") or "") and self._same_concern(f.body, body)
+                           for f in findings):
+                        continue
+                    n_items += 1
                     findings.append(Finding(f"s{n_items}", m.group("where") or "", body, thread=False))
             elif section and not line.strip():
                 section = None
@@ -565,6 +575,8 @@ class ReviewWorker:
         if doubts:
             still_open += [(f, ("not_confirmed", doubts[f.id])) for f, _st in settled if f.id in doubts]
             settled = [x for x in settled if x[0].id not in doubts]
+        earlier = [f.body for f, _st in still_open] + [f.body for f in unchecked]
+        concerns = [c for c in concerns if not any(self._same_concern(c, e) for e in earlier)]   # listed below
         for f, (st, note) in still_open:          # summary-only items carry forward as concerns
             if not f.thread:
                 concerns.append(f"Still open from the previous review: {f.body}" + (f" ({note})" if note else ""))

@@ -32,6 +32,9 @@ log = logging.getLogger(__name__)
 FOLLOWUP_MARKER_RX = re.compile(r"<!--\s*gitlab-agent-followup\s+([^>]*?)\s*-->")
 
 
+REVIEW_LIMIT = "the automated review has had its rounds; what is left is for a person"
+
+
 def parse_markers(body: str) -> list[dict[str, str]]:
     out = []
     for m in FOLLOWUP_MARKER_RX.finditer(body):
@@ -105,12 +108,20 @@ class FollowUpSource:
             if actions <= {"retried"}:
                 fu.pipeline, fu.pipeline_actions = p, actions
 
+        notes = [n for d in discussions for n in d.notes if not n.system and n.author_username != me.username]
+        reviews = [(n, m.group(2)) for n in notes if (m := REVIEW_MARKER_RX.search(n.body))]
+        rounds = sum(n.id <= upto and verdict not in ("approved", "clean") for n, verdict in reviews)
+        done_with = ({n.author_username for n, _v in reviews}      # the reviewer agent has had its rounds
+                     if F.max_automated_review_rounds and rounds >= F.max_automated_review_rounds else set())
+        left = 0
         if F.address_review_comments:
             for d in discussions:
                 last = d.last_note
                 if d.individual_note or not d.unresolved or not last:
                     continue
-                if last.author_username not in others_ignored:
+                if last.author_username in done_with:
+                    left += 1
+                elif last.author_username not in others_ignored:
                     fu.threads.append(d)
             for d in discussions:
                 if not d.individual_note:
@@ -121,10 +132,13 @@ class FollowUpSource:
                     review = REVIEW_MARKER_RX.search(n.body)
                     if review and review.group(2) in ("approved", "clean"):
                         continue  # an automated approval needs no response
+                    if n.author_username in done_with:
+                        left += 1
+                        continue
                     fu.comments.append(n)
 
         if not (fu.pipeline or fu.threads or fu.comments):
-            return None, "nothing to follow up"
+            return None, REVIEW_LIMIT if left else "nothing to follow up"
         if fu.pipeline:
             progress = {m["sha"] for m in agent_markers
                         if m.get("sha") and m.get("fixes", "").isdigit() and int(m["fixes"]) > 0}
@@ -173,6 +187,24 @@ class FollowUpSource:
             f"its branch. Remove the label to hand it back to me.\n\n"
             + followup_marker(action="override", sha=mr.sha)))
         log.info("Acknowledged the human override on %s", mr.ref)
+        return True
+
+    # ------------------------------------------------------------------ automated review limit
+    def acknowledge_review_limit(self, mr: MergeRequest, discussions: list[Discussion]) -> bool:
+        """Say once that what the reviewer agent still raises is left to a person."""
+        if not self.cfg.agent.post_status_comments:
+            return False
+        me = self.forge.whoami()
+        if any(m.get("action") == "review_limit" for d in discussions for n in d.notes
+               if n.author_username == me.username and not n.system for m in parse_markers(n.body)):
+            return False
+        n = self.cfg.followup.max_automated_review_rounds
+        self.forge.comment_mr(mr, (
+            f"### 🤖 Left for a person\n\nI've answered {n} rounds of automated review on this merge request, so I'm not "
+            "starting another one. Someone should decide whether the points that are still open matter. If I should "
+            "work on one, say so in a comment: I still act on people's comments and on failed pipelines.\n\n"
+            + followup_marker(action="review_limit", sha=mr.sha)))
+        log.info("Left the rest of the automated review of %s to a person", mr.ref)
         return True
 
     # ------------------------------------------------------------------ draft -> ready
@@ -228,6 +260,8 @@ class FollowUpSource:
             if fu is None:
                 log.debug("No follow-up for %s: %s", mr.ref, why)
                 try:
+                    if why == REVIEW_LIMIT:
+                        self.acknowledge_review_limit(mr, discussions)
                     self.mark_ready_if_green(mr, discussions)
                 except Exception:
                     log.exception("Could not mark %s ready for review", mr.ref)
