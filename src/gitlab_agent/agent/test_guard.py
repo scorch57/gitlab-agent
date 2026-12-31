@@ -11,6 +11,8 @@ with the target branch) and reports every pre-existing test that was changed or 
   functions (also in ``mod tests`` inside source files), Python ``test_*`` functions, Go ``TestXxx`` functions.
 * Other test files (by path, see ``runner.test_file_patterns``) may only gain lines: any existing line
   removed or changed counts.
+* In test files, the shared code tests rely on (tables of expected values, helpers, fixtures) is compared the same
+  way, see ``shared_test_code``. Without it a restored test doesn't compile, or checks made-up values.
 * A test file deleted, or a file whose tests disappeared, counts too.
 
 New tests are always fine, also in existing test files.
@@ -32,6 +34,9 @@ from fnmatch import fnmatch
 from pathlib import Path, PurePosixPath
 from typing import Callable
 
+from .shared_test_code import shared_spans, still_defined, without_length
+
+_SHARED = "shared:"          # key prefix of protected items that aren't tests
 _RUST_TEST_ATTR = re.compile(r"#\[\s*(?:[\w:]+::)?(?:test|rstest|test_case|quickcheck)\b[^\]]*\]")
 _RUST_FN = re.compile(r"\bfn\s+(\w+)")
 _PY_TEST = re.compile(r"^([ \t]*)(?:async[ \t]+)?def[ \t]+(test\w*)[ \t]*\(", re.M)
@@ -213,6 +218,31 @@ def test_functions(path: str, src: str) -> dict[str, str] | None:
     return None if spans is None else {k: src[a:b] for k, (a, b) in spans.items()}
 
 
+def protected_spans(path: str, src: str, patterns: list[str]) -> dict[str, tuple[int, int]] | None:
+    """`test_spans` plus, in a test file, the shared code beside the tests (keys start with ``shared:``), in file
+    order. None if the language isn't understood."""
+    spans = test_spans(path, src)
+    if spans is None or not is_test_file(path, patterns):
+        return spans
+    tests = list(spans.values())
+    for name, a, b in shared_spans(path, src) or []:
+        if any(a < d and c < b for c, d in tests):
+            continue                                   # a test, or a class of tests
+        key, n = _SHARED + name, 2
+        while key in spans:
+            key, n = f"{_SHARED}{name}#{n}", n + 1
+        spans[key] = (a, b)
+    return dict(sorted(spans.items(), key=lambda kv: kv[1]))
+
+
+def _name(key: str) -> str:
+    return key.removeprefix(_SHARED).split("#")[0]
+
+
+def _indent(src: str, at: int) -> int:
+    return at - (src.rfind("\n", 0, at) + 1)
+
+
 def _same(a: str, b: str) -> bool:
     return re.sub(r"\s+", "", a) == re.sub(r"\s+", "", b)
 
@@ -309,6 +339,10 @@ class Permission:
             if (not p or p == path or path.endswith("/" + p)) and (t is None or t == test):
                 return True
         return False
+
+    def touches(self, path: str) -> bool:
+        """Does it cover any test in this file?"""
+        return any(p and (p == path or path.endswith("/" + p)) for p, _, _ in self.scope)
 
     def merge(self, other: "Permission") -> "Permission":
         return Permission(self.scope + [x for x in other.scope if x not in self.scope],
@@ -411,19 +445,20 @@ def _apply_subs(text: str, subs: list[tuple[str, str]]) -> str:
     return text
 
 
-def migration_problem(old: str, new: str, subs: list[tuple[str, str]]) -> str | None:
+def migration_problem(old: str, new: str, subs: list[tuple[str, str]], *, shared: bool = False) -> str | None:
     """None if `new` is `old` adapted to an API change without weakening it, else why not.
 
     Accepted: `new` is `old` after the declared substitutions (optionally extended as in additive_problem), or a
     rewrite in which every assertion survives with the same macro, expected literals and logic operators, no input
-    literal is lost, and nothing switches the test off. Only call sites and signatures may differ."""
+    literal is lost, and nothing switches the test off. Only call sites and signatures may differ. `shared` code
+    needn't contain an assertion."""
     if subs:
         adapted = _apply_subs(old, subs)
         if _same(adapted, new) or additive_problem(adapted, new) is None:
             return None
     old_sigs = [s for s in map(_signature, _stmts(old)) if s]
     new_sigs = [s for s in map(_signature, _stmts(new)) if s]
-    if not old_sigs:
+    if not old_sigs and not shared:
         return "has no assertions to compare, so the edit can't be verified as mechanical"
     def same_check(a: tuple, b: tuple) -> bool:     # same macro and logic; every original literal kept (new ones may appear)
         return a[0] == b[0] and a[2] == b[2] and not (Counter(a[1]) - Counter(b[1]))
@@ -472,27 +507,38 @@ def protected_test_changes(
             continue
         new_file = Path(root) / path
         new = new_file.read_text(errors="replace") if new_file.is_file() else None
-        old_tests = test_functions(path, old)
+        old_spans = protected_spans(path, old, patterns)
+        old_tests = None if old_spans is None else {k: old[a:b] for k, (a, b) in old_spans.items()}
         if new is None:                                # deleted
             if is_test_file(path, patterns) or old_tests:
                 out.append(Violation(path, None, "file deleted"))
             continue
         if old_tests is not None:
-            new_tests = test_functions(path, new) or {}
+            new_tests = {k: new[a:b] for k, (a, b) in (protected_spans(path, new, patterns) or {}).items()}
+            readable = shared_spans(path, new) is not None
             for name, body in old_tests.items():
+                shared = name.startswith(_SHARED)
+                if shared and not readable:
+                    continue
                 if name not in new_tests:
-                    out.append(Violation(path, name.split("#")[0], "removed", name))
+                    if shared and still_defined(path, new, _name(name)):
+                        continue
+                    out.append(Violation(path, _name(name), "removed", name))
                 elif not _same(body, new_tests[name]):
-                    why = additive_problem(body, new_tests[name]) if additive else "changed"
-                    if why and permit and permit.covers(path, name.split("#")[0]):
-                        mig = migration_problem(body, new_tests[name], permit.subs)
+                    before, after = body, new_tests[name]
+                    if shared:
+                        before, after = without_length(before), without_length(after)
+                    why = additive_problem(before, after) if additive else "changed"
+                    # a permitted test may need the helper it calls adapted too
+                    if why and permit and (permit.touches(path) if shared else permit.covers(path, _name(name))):
+                        mig = migration_problem(body, new_tests[name], permit.subs, shared=shared)
                         if mig is None:
                             if permitted_out is not None:
-                                permitted_out.append((path, name.split("#")[0]))
+                                permitted_out.append((path, _name(name)))
                             continue
                         why = f"not a mechanical API migration: {mig}"
                     if why:
-                        out.append(Violation(path, name.split("#")[0], why, name))
+                        out.append(Violation(path, _name(name), why, name))
         elif is_test_file(path, patterns):             # language we don't parse: existing lines must stay
             old_lines = [l.strip() for l in old.splitlines() if l.strip()]
             new_lines = [l.strip() for l in new.splitlines() if l.strip()]
@@ -531,10 +577,10 @@ def restore_protected_tests(
             target.write_text(old)
             restored.append(f"{path} (whole file)")
             continue
-        old_spans, new_text = test_spans(path, old), target.read_text(errors="replace") if target.is_file() else None
+        old_spans, new_text = protected_spans(path, old, patterns), target.read_text(errors="replace") if target.is_file() else None
         if old_spans is None or new_text is None:
             continue
-        new_spans = test_spans(path, new_text) or {}
+        new_spans = protected_spans(path, new_text, patterns) or {}
         bad = {v.key for v in violations if v.key}
         order = list(old_spans)
         edits: list[tuple[int, int, int, str]] = []            # (start, end, seq, text)
@@ -546,8 +592,11 @@ def restore_protected_tests(
             if key in new_spans:                                # changed: swap the original back in
                 edits.append((new_spans[key][0], new_spans[key][1], seq, body))
                 continue
-            before = next((k for k in reversed(order[:seq]) if k in new_spans), None)
-            after = next((k for k in order[seq + 1:] if k in new_spans), None)
+            level = _indent(old, a)
+            near = [k for k in order if k in new_spans and (not key.startswith(_SHARED)
+                                                            or _indent(new_text, new_spans[k][0]) == level)]
+            before = next((k for k in reversed(order[:seq]) if k in near), None)
+            after = next((k for k in order[seq + 1:] if k in near), None)
             if before:
                 pos, text = new_spans[before][1], "\n\n" + body
             elif after:
@@ -563,14 +612,14 @@ def restore_protected_tests(
             at = end
         out.append(new_text[at:])
         target.write_text("".join(out))
-        restored += [f"{path}::{k.split('#')[0]}" for k in order if k in bad]
+        restored += [f"{path}::{_name(k)}" for k in order if k in bad]
     return restored
 
 
 TESTS_RULE = (
     "**Tests.** Tests that were added on this branch (they aren't on `{target}`) are yours: you may change or "
     "remove them, for example to address review findings. Tests that already exist on `{target}` are not: never "
-    "change, weaken, skip or delete them. If one fails, fix the code. If you believe it is wrong, say so (in your "
+    "change, weaken, skip or delete them, or the tables, constants and helpers beside them in test files. If one fails, fix the code. If you believe it is wrong, say so (in your "
     "reply or with `give_up`) and leave it unchanged. Adding new tests, also to existing test files, is always fine. "
     "This is checked when you finish."
 )
@@ -580,7 +629,7 @@ TESTS_RULE_ADDITIVE = (
     "Tests that already exist on `{target}` may only be *extended*, never reduced: you may add assertions, extra "
     "cases or extra items to an existing test's table or list (for example a new curve) when that covers what you "
     "are building, but every line they already have must stay as it is, and you must not skip, ignore, or add an "
-    "early return to one. If an existing test fails, fix the code. If you believe it is wrong, say so (in your reply "
+    "early return to one. The same goes for the tables, constants and helpers beside them in test files. If an existing test fails, fix the code. If you believe it is wrong, say so (in your reply "
     "or with `give_up`) and leave it unchanged. Adding new tests, also to existing test files, is always fine. "
     "This is checked when you finish."
 )
@@ -588,6 +637,8 @@ TESTS_RULE_ADDITIVE = (
 RESTORED_NOTICE = (
     "Not finished yet: I put these tests that already exist on `{target}` back exactly as they are there, because "
     "you {what}:\n\n{items}\n\n"
+    "This includes tables, constants and helpers the tests use. If you had moved or imported one under the same "
+    "name, remove your version from the test file. "
     "Don't rewrite whole test files, and never remove or change an existing test; add new tests or extend the "
     "existing ones instead. Run the checks again and fix the code, not the tests, then call `finish` again. If you "
     "believe one of them is wrong, say so in your summary and leave it as it is."

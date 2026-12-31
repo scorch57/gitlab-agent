@@ -1114,6 +1114,10 @@ The model never gets a direct path to change a remote:
   * Test functions are compared one by one, ignoring formatting: Rust `#[test]` functions (including
     `mod tests` inside source files), Python `test_*` and Go `TestXxx`. Removing a test, or its `#[test]`
     attribute, counts as a change.
+  * The code beside the tests in a test file (tables of expected values, constants, helper functions, fixtures,
+    types) is protected and restored the same way, in Rust, Python and Go: a test that is put back without its
+    table doesn't compile. Adding rows and new items is fine. With a maintainer's permission for a test in the
+    file, a helper may follow the API change too, as long as its values stay.
   * In other languages' test files (`runner.test_file_patterns`), existing lines may not change, but new
     tests may be added.
   * A violation is refused twice with a list of what changed. After that the run fails without pushing
