@@ -10,9 +10,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from .checklist import IssueChecklist
+from .checklist import IssueChecklist, criteria
 from .test_permission import current_permission, permission_note
-from .agent import COMPLETED, GAVE_UP, AgentResult, AgentRunner
+from .agent import COMPLETED, DONE, GAVE_UP, VERIFY_FAILED, AgentResult, AgentRunner
+from .agent.acceptance import CANNOT_CHECK, MET, Report, check_acceptance, feedback
 from .agent.tools.base import ToolContext, scrubbed_env
 from .config import Config, SplitGate
 from .forge.base import ChangeRequestSpec, Forge, Issue
@@ -36,6 +37,7 @@ MR_OPENED = "mr_opened"
 MR_EXISTS = "mr_exists"
 STOPPED = "stopped"           # a human took over (labels.human_override) during the run; nothing was pushed
 MR_EXTENDED = "mr_extended"   # added to the branch/merge request of closely related work
+WAITING = "waiting"           # it belongs with a merge request that isn't ready to be built on yet; nothing was started
 NEEDS_INFO = "needs_info"
 NO_CHANGES = "no_changes"
 FAILED = "failed"
@@ -68,7 +70,9 @@ class Outcome:
 
 
 class IssueWorker:
-    def __init__(self, config: Config, forge: Forge, runner: AgentRunner, state: StateStore):
+    def __init__(self, config: Config, forge: Forge, runner: AgentRunner, state: StateStore,
+                 grouper: IssueGrouper | None = None):
+        self.grouper = grouper or IssueGrouper(config, forge, getattr(runner, "llm", None))
         self.cfg = config
         self.forge = forge
         self.runner = runner
@@ -157,8 +161,10 @@ class IssueWorker:
             if not dry_run:
                 self.state.clear_inflight(issue.ref)
                 self.state.unregister_workspace(f"issue:{issue.ref}")
-        if outcome.status != FAILED and not dry_run:
+        if outcome.status not in (FAILED, WAITING) and not dry_run:
             self.failures.clear(issue.ref)
+        if outcome.status == WAITING and not dry_run:      # its merge request changed since this issue was picked
+            self._labels(issue, add=[], remove=[L.in_progress], dry_run=False)
         if outcome.status == STOPPED and not dry_run:
             self._labels(issue, add=[], remove=[L.in_progress], dry_run=False)
             self._comment(issue, f"🛑 Stopped: `{L.human_override}` was set while I was working (on this issue, or on "
@@ -405,14 +411,19 @@ class IssueWorker:
         home = None
         if cfg.grouping.mode != "off":
             try:
-                home = IssueGrouper(cfg, self.forge, self.runner.llm).find_home(issue)
+                home = self.grouper.find_home(issue)
             except Exception:
                 log.exception("Could not check %s against open merge requests; starting a new branch", issue.ref)
+        if home and home.wait:
+            log.info("%s waits for %s: %s", issue.ref, home.mr.ref, home.wait)
+            return Outcome(WAITING, issue.ref, mr_url=home.mr.web_url,
+                           detail=f"waiting for {home.mr.ref}: {home.wait}"), None, None
 
         if plan is None:
             gate = self._split_gate(issue)
             if gate is not None:
-                # A grouped issue shares its merge request's branch, so its parts are commits on that branch.
+                # A grouped issue shares its merge request's branch, so its parts are commits on that branch. One
+                # that is stacked on another merge request is already a stack: its parts are commits too.
                 deliver = "commits" if home else self._deliver(gate)
                 plan = decide_split(cfg, self.decider, self.runner.llm, issue, gate=gate, deliver=deliver,
                                     model=self._developer_model(issue))
@@ -421,8 +432,11 @@ class IssueWorker:
                 if not dry_run:
                     self.splits.save(issue.ref, plan)
                 if plan.split:
-                    self._comment(issue, self._split_comment(plan, home), dry_run)
+                    self._comment(issue, self._split_comment(plan, None if home and home.stack else home), dry_run)
         split = plan if plan and plan.split else None
+        if home and home.stack:
+            return self._build(issue, repo, target, branch, dry_run, holder, plan=split, start=home.mr.source_branch,
+                               prev_mr=home.mr, base=home)
         if home:
             return self._extend(issue, home, dry_run, holder, plan=split)
         if split and split.deliver == "stacked":
@@ -589,9 +603,10 @@ class IssueWorker:
     # ------------------------------------------------------------------ one branch -> one merge request
     def _build(self, issue: Issue, repo: Any, target: str, branch: str, dry_run: bool, holder: dict[str, Any], *,
                part: int | None = None, plan: SplitPlan | None = None, start: str | None = None,
-               prev_mr: Any = None) -> tuple[Outcome, GitWorkspace | None, AgentResult | None]:
+               prev_mr: Any = None, base: Home | None = None,
+               ) -> tuple[Outcome, GitWorkspace | None, AgentResult | None]:
         """Implement the issue (or one part of it) on `branch`, starting from `start` (default: the target),
-        and open a merge request into `start`. With a commits-mode `plan` (and no `part`), all the parts are
+        and open a merge request into `start`. `base`: the other issue's merge request that `start` belongs to. With a commits-mode `plan` (and no `part`), all the parts are
         worked here one after another and submitted as one merge request."""
         cfg, L, sub = self.cfg, self.cfg.labels, self.cfg.submission
         in_commits = bool(plan and plan.deliver == "commits" and part is None)
@@ -622,10 +637,12 @@ class IssueWorker:
                     gw.fetch_ref(url, start, f"refs/remotes/origin/{start}")
                     base_ref, mr_target = f"refs/remotes/origin/{start}", start
                 else:
-                    log.info("%s: %s is gone (merged?); part %s starts from %s", issue.ref, start, part, target)
-                    prev_mr = None
+                    log.info("%s: %s is gone (merged?); %s starts from %s", issue.ref, start,
+                             f"part {part}" if part else "it", target)
+                    prev_mr = base = None
             except GitError:
-                raise GitError(f"could not fetch {start}, the branch of the previous part")
+                raise GitError(f"could not fetch {start}, the branch of "
+                               + (base.mr.ref if base else "the previous part"))
             if base_ref != f"refs/remotes/origin/{target}":
                 gw.git("checkout", "-q", "--detach", base_ref)
                 gw.base_sha = gw.git("rev-parse", "HEAD")
@@ -650,22 +667,26 @@ class IssueWorker:
         if plan and part:
             resume_context = "\n\n".join(x for x in (part_context(plan, part, mr_target if mr_target != target
                                                                      else None, prev_mr), resume_context) if x)
+        if base:
+            resume_context = "\n\n".join(x for x in (self._stack_context(base), resume_context) if x)
+        # Stacked on another issue's merge request, that branch is what this one is compared with and must not break.
+        against = mr_target if base else target
         tasking = self._prepare(issue, gw)
 
         test_permission = self._grant(gw, issue)
         checks: dict[str, CheckResult | None] = {}
 
-        def run(context: str | None) -> AgentResult:
+        def run(context: str | None, fix: bool = False) -> AgentResult:
             return self.runner.run(
-                issue=issue, workspace=gw.path, branch=branch, target_branch=target,
+                issue=issue, workspace=gw.path, branch=branch, target_branch=against,
                 request_kind=self.request_kind, tasking=tasking,
                 transcript_path=self.state.transcript_path(issue),
                 has_changes=lambda: bool(gw.changed_files()),
-                previous_handoff=self.state.load_handoff(issue.ref),
+                previous_handoff=None if fix else self.state.load_handoff(issue.ref),
                 branch_context=context,
                 test_permission=test_permission,
-                finish_check=self._tests_check(gw, getattr(gw, "tests_base", gw.base_sha), target, issue),
-                planning=cfg.planning,
+                finish_check=self._tests_check(gw, getattr(gw, "tests_base", gw.base_sha), against, issue),
+                planning=None if fix else cfg.planning,
                 checklist=(IssueChecklist(self.forge, issue)
                            if cfg.runner.update_issue_checklist and not dry_run else None),
                 plan_check=None if plan else self._plan_checker(issue, checks),
@@ -699,6 +720,11 @@ class IssueWorker:
             stop = self._result_check(issue, gw, result, run, dry_run, checks)
             if stop:
                 return stop, gw, result
+        accepted = ""
+        if final:                    # the issue's criteria can only be met once its last part is done
+            stop, accepted = self._acceptance(issue, gw, result, tasking, run, dry_run, holder)
+            if stop:
+                return stop, gw, stop.agent or result
 
         stat = gw.git("diff", "--stat", f"{gw.base_sha}..HEAD")
         if dry_run:
@@ -719,6 +745,10 @@ class IssueWorker:
             head = (f"Closes {issue.ref}" if final else f"Part of {issue.ref}") + "\n\n" + stack
         else:
             head = f"Closes {issue.ref}\n\n"
+            if base:
+                head += (f"**Stacked on {base.mr.ref}** ({base.mr.web_url}): {base.reason}. This merge request targets "
+                         f"`{mr_target}`, so it shows only its own changes. Review and merge that one first; GitLab "
+                         f"then retargets this one to `{target}`.\n\n")
         description = (
             f"{head}## Summary\n\n{result.summary or '(no summary provided)'}\n\n"
             f"## Files changed\n\n```\n{stat}\n```\n"
@@ -727,7 +757,7 @@ class IssueWorker:
             description += ("\n> **Note:** changes to these protected paths were discarded by policy: "
                             + ", ".join(f"`{p}`" for p in reverted) + "\n")
         description += self._permitted_note(gw, getattr(gw, "tests_base", None))
-        description += self._check_notes(checks)
+        description += accepted + self._check_notes(checks)
         description += f"\n---\n{self._footer(result)}\n"
         me = self.forge.whoami()
         reviewers = [issue.author_id] if sub.request_review_from_issue_author and issue.author_id not in (0, me.id) else []
@@ -757,10 +787,22 @@ class IssueWorker:
             return Outcome(MR_OPENED, issue.ref, mr_url=mr.web_url, agent=result), gw, result
         self._labels(issue, add=[L.review], remove=[L.in_progress], dry_run=False)
         what = (f"the last part ({part} of {n}) as {mr.web_url}; all {n} parts are now up for review, in order"
-                if part else f"{mr.web_url} for review")
+                if part else f"{mr.web_url} for review"
+                + (f", stacked on {base.mr.web_url}, which has to be merged first" if base else ""))
         self._comment(issue, f"✅ I've opened {what}.\n\n{result.summary[:2000]}{self._check_notes(checks, brief=True)}"
                              f"\n\n{self._footer(result)}", False)
         return Outcome(MR_OPENED, issue.ref, mr_url=mr.web_url, agent=result, checks=self._check_scores(checks)), gw, result
+
+    @staticmethod
+    def _stack_context(base: Home) -> str:
+        mr = base.mr
+        done = "\n".join(f"- {i.ref}: {i.title}" for i in base.issues) or f"- {mr.title}"
+        return (f"## This issue builds on a merge request that isn't merged yet\n"
+                f"Your branch starts from `{mr.source_branch}`, the branch of {mr.ref} ({mr.title}), because "
+                f"{base.reason}. It already implements:\n{done}\n\n"
+                "Read that code first and extend it: don't create a second version of anything it already provides "
+                "(entry point, argument parsing, helpers, dependencies), and don't change what it does beyond what "
+                "this issue needs. Your own merge request goes on top of it and shows only your changes.")
 
     # ------------------------------------------------------------------ related issue -> existing branch
     def _extend(
@@ -799,17 +841,19 @@ class IssueWorker:
         test_permission = self._grant(gw, issue)
         checks: dict[str, CheckResult | None] = {}
 
-        def run(extra: str | None) -> AgentResult:
+        def run(extra: str | None, fix: bool = False) -> AgentResult:
             return self.runner.run(
                 issue=issue, workspace=gw.path, branch=mr.source_branch, target_branch=mr.target_branch,
                 request_kind=self.request_kind, tasking=tasking,
                 transcript_path=self.state.transcript_path(issue),
                 has_changes=lambda: bool(gw.changed_files()),
-                previous_handoff=self.state.load_handoff(issue.ref),
+                previous_handoff=None if fix else self.state.load_handoff(issue.ref),
                 branch_context=context + (f"\n\n{extra}" if extra else ""),
                 test_permission=test_permission,
                 finish_check=self._tests_check(gw, tests_base, mr.target_branch, issue),
-                planning=cfg.planning,
+                planning=None if fix else cfg.planning,
+                checklist=(IssueChecklist(self.forge, issue)
+                           if cfg.runner.update_issue_checklist and not dry_run else None),
                 plan_check=None if plan else self._plan_checker(issue, checks),
             )
 
@@ -836,6 +880,9 @@ class IssueWorker:
         stop = self._result_check(issue, gw, result, run, dry_run, checks, mr=mr)
         if stop:
             return stop, gw, result
+        stop, accepted = self._acceptance(issue, gw, result, tasking, run, dry_run, holder, mr=mr)
+        if stop:
+            return stop, gw, stop.agent or result
 
         stat = gw.git("diff", "--stat", f"{gw.base_sha}..HEAD")
         if dry_run:
@@ -846,7 +893,7 @@ class IssueWorker:
         gw.push(src.clone_url, force=False, rebase_on_reject=cfg.runner.rebase_on_push_rejection)
         self._pushed(issue, gw)
         self.forge.update_mr_description(mr, self._redact(self._extended_description(
-            mr, issue, result, stat, reverted, self._permitted_note(gw, tests_base) + self._check_notes(checks))))
+            mr, issue, result, stat, reverted, self._permitted_note(gw, tests_base) + accepted + self._check_notes(checks))))
         self.forge.comment_mr(mr, self._redact(
             f"### 🤖 Added {issue.ref}: {issue.title}\n\nThis merge request now also implements {issue.ref}, because "
             f"{home.reason}.\n\n{result.summary[:2000]}\n\n```\n{stat}\n```{self._check_notes(checks, brief=True)}"
@@ -913,6 +960,96 @@ class IssueWorker:
             gw.git("clean", "-q", "-fd")
         checks["result"] = ask(True)
         return None
+
+    def _acceptance(self, issue: Issue, gw: GitWorkspace, result: AgentResult, tasking: Any, run: Any, dry_run: bool,
+                    holder: dict[str, Any], mr: Any = None) -> tuple[Outcome | None, str]:
+        """Check the issue's acceptance criteria on the committed work. Unmet ones go back to the developer; after a
+        fix a new session checks all of them again. Returns (outcome if the work can't be submitted, request text)."""
+        cfg = self.cfg.acceptance
+        if not cfg.enabled:
+            return None, ""
+
+        def count(iterations: int, usage: dict[str, int]) -> None:
+            result.iterations += iterations
+            result.usage = {k: result.usage.get(k, 0) + usage.get(k, 0) for k in {*result.usage, *usage}}
+
+        def failed(status: str, detail: str, notes: str) -> tuple[Outcome | None, str]:
+            if not dry_run:
+                self.state.save_handoff(issue.ref, notes)          # the next attempt starts from what was missing
+            return self._unfinished(issue, replace(result, status=status, detail=detail, handoff=""), dry_run, holder), ""
+
+        for left in range(cfg.max_fix_rounds, -1, -1):
+            report = self._check_criteria(issue, gw, tasking)
+            if report is None:
+                return None, ""                                    # the issue has no criteria
+            count(report.iterations, report.usage)
+            if self._taken_over(issue, mr):
+                return Outcome(STOPPED, issue.ref, detail="human override set during the run", agent=result), ""
+            if report.status != DONE:
+                why = f"Could not check the acceptance criteria: {report.detail}"
+                return failed(report.status, why, f"The work was done, but its check didn't finish. {why}")
+            unmet = report.unmet
+            log.info("%s: %d of %d acceptance criteria met%s", issue.ref,
+                     sum(v.verdict == MET for v in report.verdicts), len(report.verdicts),
+                     f"; {len(unmet)} to fix" if unmet else "")
+            if self.cfg.runner.update_issue_checklist and not dry_run:
+                try:
+                    IssueChecklist(self.forge, issue).record({v.criterion.text: v.verdict == MET for v in report.verdicts})
+                except Exception:
+                    log.exception("Could not update the acceptance criteria on %s", issue.ref)
+            if not unmet:
+                head = gw.git("rev-parse", "--short", "HEAD")
+                note = (" Those marked ❔ depend on something outside the repository, so a person has to check them."
+                        if any(v.verdict == CANNOT_CHECK for v in report.verdicts) else "")
+                return None, (f"\n### Acceptance criteria\n\nEach one was checked on `{head}` in a separate session."
+                              f"{note}\n\n{report.lines()}\n")
+            missing = "\n".join(v.line() for v in unmet)
+            if not left:
+                return failed(VERIFY_FAILED, f"{len(unmet)} of {len(report.verdicts)} acceptance criteria are still not met"
+                              + (f" after {cfg.max_fix_rounds} round(s) of fixes" if cfg.max_fix_rounds else "")
+                              + f", so I didn't open a request:\n{missing}",
+                              f"These acceptance criteria were still not met:\n{missing}")
+            again = run(feedback(report), fix=True)
+            count(again.iterations, again.usage)
+            if self._taken_over(issue, mr):
+                return Outcome(STOPPED, issue.ref, detail="human override set during the run", agent=result), ""
+            if again.status != COMPLETED:
+                if not dry_run:
+                    self.state.save_handoff(issue.ref, f"These acceptance criteria were still not met:\n{missing}"
+                                            + (f"\n\n{again.handoff}" if again.handoff else ""))
+                return self._unfinished(issue, again, dry_run, holder), ""
+            if again.summary:
+                result.summary = f"{result.summary}\n\n**After checking the acceptance criteria:** {again.summary}".strip()
+            _, stop = self._commit(issue, gw, replace(again, commit_message=again.commit_message
+                                                      or f"Meet the acceptance criteria of {issue.ref}"), dry_run)
+            if stop:
+                return stop, ""
+        raise AssertionError("unreachable")
+
+    def _check_criteria(self, issue: Issue, gw: GitWorkspace, tasking: Any) -> Report | None:
+        """One fresh check of every criterion on the committed code; None if the issue has none."""
+        try:                                                       # a person may have edited them meanwhile
+            issue.description = self.forge.get_issue(issue.project_id, issue.iid).description
+        except Exception:
+            log.warning("Could not re-read %s; using the criteria as they were", issue.ref, exc_info=True)
+        found = criteria(issue.description)
+        if not found:
+            return None
+        head = gw.git("rev-parse", "HEAD")
+
+        def clean() -> None:                                       # exactly what will be pushed, nothing else
+            gw.git("checkout", "-q", "-f", "-B", gw.branch, head)
+            gw.git("clean", "-q", "-fd")
+
+        path = self.state.transcript_path(issue)
+        clean()
+        try:
+            return check_acceptance(self.runner, issue=issue, workspace=gw.path, tasking=tasking, criteria=found,
+                                    base=getattr(gw, "tests_base", None) or gw.base_sha, model=self.cfg.acceptance.model,
+                                    max_iterations=self.cfg.acceptance.max_iterations,
+                                    transcript_path=path.with_name(f"{path.stem}-acceptance.jsonl"))
+        finally:
+            clean()
 
     def _check_scores(self, checks: dict[str, CheckResult | None]) -> dict[str, str]:
         return {k: v.score() for k, v in checks.items() if v}

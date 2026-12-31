@@ -33,13 +33,15 @@ a backwards-compatible change or a new function. Only when that is impossible, p
 is then held and assigned to a project maintainer, who must approve it with a label before the developer starts. \
 Use this sparingly, for mechanical call or signature adaptations only: never to make a failing test pass, change \
 what a test expects or drop coverage.
-- Order work with `depends_on` (issue numbers). An issue with open dependencies is held back and handed to the \
-developers automatically once they close, so foundation work goes first.
+- Order work with `depends_on` (issue numbers): always name the issue that sets up what this one uses. An issue with \
+open dependencies is held back and handed to the developers automatically once that work is ready to build on, so \
+foundation work goes first and the rest is added on top of it.
 {grouping_rule}{maintenance_rule}- Don't create issues for things a human must decide; put those in `questions` in your status.
 - Before creating an issue, ask yourself whether something is already allocated for this work, whatever its title. \
 An open issue covers its work even when it is stuck, failed or waiting for information: never create a second \
 one, say under `questions` what blocks it. If closed work turned out incomplete, create a follow-up with \
-`follow_up_of` and `still_missing`. Every new issue is checked against the existing ones.
+`follow_up_of` and `still_missing`. Every new issue is checked against the existing ones. New work that builds on \
+another issue (a feature on top of its setup) is not a duplicate: name that issue in `depends_on`.
 - You can create at most {per_cycle} issues this cycle, and at most {max_open} of your issues may be open \
 for this goal at once.
 

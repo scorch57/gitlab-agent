@@ -8,6 +8,9 @@ So `create_issue` asks separately, and the planner can't skip it:
 2. ``DuplicateCheck.ask``: one short model call that sees only the proposal and the existing issues, and names the
    issue that already covers it, if any.
 
+Work that only builds on another issue is new work: an issue the proposal names in ``depends_on`` blocks it only when
+it covers all of it, not when the two merely overlap.
+
 An open issue that covers the work always blocks the new one. A closed one blocks it unless the planner says which
 issue it follows up and what is still missing. With no usable answer nothing is created; the next cycle tries again.
 
@@ -20,7 +23,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable
 
 from ..config import Config
 from ..forge.base import Issue, MergeRequest
@@ -40,10 +43,19 @@ work of the proposed one.
 
 - `covered`: an existing issue asks for the same deliverable, or for a larger one that includes it. Different \
 wording, another title, more detail or a request to "verify and complete" the same thing is still the same work.
-- `overlaps`: the proposal includes work an existing issue already asks for, plus something else.
+- `overlaps`: the proposal would build something again that an existing issue already asks for, plus something else.
 - `different`: no existing issue asks for this deliverable. Sharing a topic, a file or a standard is not enough: \
 tests for a feature, documentation of it and the feature itself are different work, and so are two different \
 items of the same kind (group 14 and group 15).
+
+Building on an issue is not overlapping with it. If an existing issue sets up a foundation (a command line, its \
+arguments, a module) and the proposal adds a feature that uses it, they are `different`, even when the existing issue \
+mentions the feature's name or accepts an option for it. Example: "set up the CLI with --format json|xml and write \
+the json export" and "write the xml export" are `different`.
+
+Also list in `builds_on` the open issues whose finished code the proposal needs before it can be built, such as the \
+issue that sets up the command line for one that adds a command to it. Leave out issues that only share a topic, a \
+file or a goal, and other features on the same foundation: "write the xml export" needs the CLI, not the json export.
 
 An issue that is stuck, failed or waiting for information still covers its work. If several issues match, name an \
 open one before a closed one. Answer only by calling `report_overlap`."""
@@ -60,8 +72,11 @@ OVERLAP_TOOL = {
                 "issue": {"type": "integer", "description": "Number of the existing issue closest to it, or 0 for none"},
                 "relation": {"type": "string", "enum": ["covered", "overlaps", "different"]},
                 "reason": {"type": "string", "description": "One sentence: why"},
+                "builds_on": {"type": "array", "items": {"type": "integer"},
+                              "description": "Numbers of the open issues whose code the proposal can't be built without; "
+                                             "[] if there are none"},
             },
-            "required": ["deliverable", "issue", "relation", "reason"],
+            "required": ["deliverable", "issue", "relation", "reason", "builds_on"],
         },
     },
 }
@@ -122,9 +137,22 @@ def _arguments(turn: Any, tool: str = "report_overlap") -> dict[str, Any] | None
 class DuplicateCheck:
     def __init__(self, llm: Any, *, model: str | None, metadata: dict[str, Any]):
         self.llm, self.model, self.metadata = llm, model, metadata
+        self.needs: list[int] = []      # open issues the last checked proposal builds on, according to the model
 
-    def find(self, title: str, description: str, issues: list[Issue]) -> Match | None:
-        """The issue that already covers this work, or None. Raises NoAnswer."""
+    def find(self, title: str, description: str, issues: list[Issue], builds_on: Iterable[int] = ()) -> Match | None:
+        """The issue that already covers this work, or None. Raises NoAnswer.
+
+        ``builds_on``: issues the proposal depends on. A mere overlap with one of them is what building on it looks
+        like, so it is passed over and the other issues are checked."""
+        builds_on, self.needs = set(builds_on), []
+        while True:
+            match = self._find(title, description, issues)
+            if match is None or match.relation != "overlaps" or match.issue.iid not in builds_on:
+                return match
+            log.info("%r builds on #%d, so their overlap doesn't count: %s", title, match.issue.iid, match.reason)
+            issues = [i for i in issues if i.iid != match.issue.iid]
+
+    def _find(self, title: str, description: str, issues: list[Issue]) -> Match | None:
         issues = sorted(issues, key=lambda i: i.iid)
         if not issues:
             return None
@@ -147,6 +175,10 @@ class DuplicateCheck:
         if args is None:
             raise NoAnswer("the model did not answer the question")
         relation = str(args.get("relation") or "").strip().lower()
+        named = args.get("builds_on")
+        known = {str(i.iid) for i in issues if i.state == "opened"}
+        self.needs = sorted({*self.needs, *(int(n) for n in (str(x).strip().lstrip("#") for x in named) if n in known)}
+                            if isinstance(named, list) else self.needs)
         if relation == "different":
             return None
         if relation not in ("covered", "overlaps"):
@@ -164,14 +196,19 @@ class DuplicateCheck:
 def refusal(match: Match) -> str:
     """What the planner is told instead of getting its issue."""
     i = match.issue
+    builds_on = (f"If the new work only builds on #{i.iid} (uses what it sets up), propose it again with "
+                 f"`depends_on` including {i.iid}")
     if i.state == "opened":
         labels = f" (labels: {', '.join(i.labels)})" if i.labels else ""
         what = "already covers this" if match.relation == "covered" else "already covers part of this"
         fix = ("Don't propose it again under another title" if match.relation == "covered" else
-               f"Propose only the part #{i.iid} doesn't cover, or nothing if that isn't needed")
+               f"{builds_on}. Otherwise propose only the part #{i.iid} doesn't cover, or nothing if that isn't needed")
         return (f"Not created: open issue #{i.iid} {what}: {i.title}{labels}. {match.reason} {fix}. An issue that is "
                 f"stuck or waiting for information still covers its work: if #{i.iid} can't move on, say so under "
                 "`questions` in your status and a person will decide.")
+    if match.relation == "overlaps":
+        return (f"Not created: closed issue #{i.iid} already covered part of this: {i.title}. {match.reason} {builds_on}. "
+                "Otherwise check the code on the default branch and propose only what is missing there.")
     return (f"Not created: closed issue #{i.iid} already covered this: {i.title}. {match.reason} Check the code on the "
             "default branch first (read the files, including any part that was left out as too long). If the work is "
             f"there, don't create anything. Only if something is really missing, pass `follow_up_of: {i.iid}` and say in "

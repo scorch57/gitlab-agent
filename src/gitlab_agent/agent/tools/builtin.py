@@ -9,6 +9,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+from ..edits import indentation_match
 from .base import Tool, ToolContext, ToolError
 
 FINISH = "finish"
@@ -93,7 +94,13 @@ def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str, rep
     text = target.read_text()
     count = text.count(old_string)
     if count == 0:
-        raise ToolError(_not_found_hint(text, old_string, new_string))
+        match = indentation_match(text, old_string, new_string)
+        if match is None or match.result is None:
+            hint = _not_found_hint(text, old_string, new_string)
+            raise ToolError(f"{hint}\n{match.problem}" if match and "already in the file" not in hint else hint)
+        target.write_text(match.result)
+        return (f"Edited {path} (1 replacement(s)) at line {match.line}. old_string had different indentation from the "
+                "file, so new_string was re-indented to fit; check it if indentation matters here.")
     if count > 1 and not replace_all:
         raise ToolError(f"old_string occurs {count} times; add surrounding context or set replace_all=true")
     target.write_text(text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1))

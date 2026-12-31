@@ -131,7 +131,8 @@ def test_no_grouping_when_turned_off_or_full_or_red(build, gitlab):
         assert worker.process(forge.get_issue(1, 2), dry_run=True).status == "dry_run"
         assert not any("choose_branch" in str(r.get("tools")) for r in llm.requests), overrides
     gitlab.set_pipeline(mr, "failed", jobs=[])
-    _, worker, forge, _, llm = build(do_issue("dh/modp15.py", "x = 1\n", "Added group 15."))
+    _, worker, forge, _, llm = build(do_issue("dh/modp15.py", "x = 1\n", "Added group 15."),
+                                     grouping__stack_dependents=False)         # with stacking it waits instead
     worker.process(forge.get_issue(1, 2), dry_run=True)
     assert not any("choose_branch" in str(r.get("tools")) for r in llm.requests)
 
@@ -160,8 +161,7 @@ def test_draft_stays_draft_while_a_related_issue_is_queued(build, gitlab):
     mr = first_mr(build, gitlab)
     green(gitlab, mr)
     gitlab.add_issue(1, 2, *G15)
-    service, *_, llm = build([choose(1),                     # ready check: G15 belongs on this MR
-                              choose(1)]                     # the issue worker's own grouping check
+    service, *_, llm = build([choose(1)]                     # asked once: the ready check, the queue and the worker share it
                              + do_issue("dh/modp15.py", "P15 = 1\n", "Added group 15."))
     (o,) = service.run_once()
     assert o.status == "mr_extended"
@@ -178,13 +178,13 @@ def test_unrelated_queued_issue_does_not_hold_the_draft(build, gitlab):
     mr = first_mr(build, gitlab)
     green(gitlab, mr)
     gitlab.add_issue(1, 2, *LOGGING)
-    service, *_ = build([choose(0, reason="unrelated"), choose(0, reason="unrelated")]
+    service, *_ = build([choose(0, reason="unrelated")]
                         + do_issue("log.py", "x = 1\n", "Added logging."))
     service.run_once()
     assert not mr["draft"] and ready_notes(mr)
 
 
-def test_queued_check_is_asked_once_per_commit(build, gitlab):
+def test_queued_check_is_asked_once(build, gitlab):
     mr = first_mr(build, gitlab)
     green(gitlab, mr)
     gitlab.add_issue(1, 2, *G15)

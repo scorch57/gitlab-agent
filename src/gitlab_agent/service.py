@@ -19,7 +19,7 @@ from .state import StateStore
 log = logging.getLogger(__name__)
 
 # Outcomes after which the loop doesn't check again early: the same failure would likely repeat at once.
-NO_REPOLL_STATUSES = {"failed", "retry", "error", "stopped"}
+NO_REPOLL_STATUSES = {"failed", "retry", "error", "stopped", "waiting"}
 
 
 class WorkSource(Protocol):

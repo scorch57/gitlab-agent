@@ -4,12 +4,20 @@ Before starting an issue, the developer looks at its own open merge requests in 
 is clearly the same piece of work (e.g. "add MODP group 15" when "add MODP group 14" is open), the issue is
 implemented on that branch and added to that merge request instead of getting its own.
 
-Two signals, checked in order (``grouping.mode``):
+If the issue instead *builds on* an open merge request (a feature on top of its setup), it is **stacked**: it gets
+its own branch and merge request, starting from and targeting the other one's branch (``grouping.stack_dependents``).
 
+Whichever it is, the developer waits while that merge request's pipeline is failing or still running: starting from
+the default branch instead would build the same foundation twice.
+
+The signals, checked in order (``grouping.mode``):
+
+* an issue the manager created with ``depends_on``, whose dependency is implemented by an open merge request, is
+  stacked on it. No model call.
 * ``labels``: the issue and an issue already on the MR share a label starting with
   ``grouping.group_label_prefix`` (default ``agent-group::``). Deterministic; no model call.
 * ``auto`` (labels first, then): one short model call that sees the new issue and the candidate merge
-  requests (with the issues they implement) and picks one or none, with a confidence. Only picks at or
+  requests (with the issues they implement) and picks one or none, and how to use it, with a confidence. Only picks at or
   above ``grouping.min_confidence`` are used.
 """
 
@@ -17,8 +25,9 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from typing import Any, Iterable
 
 from .config import Config
 from .forge.base import Forge, Issue, MergeRequest
@@ -52,7 +61,7 @@ CHOOSE_TOOL = {
             "type": "object",
             "properties": {
                 "merge_request": {"type": "integer",
-                                  "description": "Number of the merge request from the list, or 0 for none"},
+                                  "description": "The merge request's own number (12 for !12), or 0 for none"},
                 "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
                 "reason": {"type": "string", "description": "One sentence: why they belong together (or not)"},
             },
@@ -61,14 +70,90 @@ CHOOSE_TOOL = {
     },
 }
 
+# With stacking there are two ways to use an open merge request, so the question is put differently.
+STACKING_SYSTEM = """\
+You manage a software developer's work queue. A new issue has been assigned, and some merge requests are already in \
+progress. Decide whether the new issue belongs with one of them, and how:
+
+- `stack`: the new issue needs code that the merge request adds (a feature on top of its setup, another command of \
+the command line tool it introduces), or both would have to create or change the same code and conflict. The issue \
+gets its own merge request on top of that one.
+- `add`: the issues are variants of one small change and are best reviewed together (for example each adds one more \
+value or group of the same kind, like several parameter sets from the same standard). The issue is added to that \
+merge request.
+
+Being in the same project, area or broad topic is NOT enough for either. If in doubt, choose 0 (a new merge request \
+that starts from the default branch). If several fit, choose the one that has the most of what the issue needs. \
+Answer only by calling `choose_branch`."""
+
+
+def _stacking_tool() -> dict[str, Any]:
+    f = CHOOSE_TOOL["function"]
+    p = f["parameters"]
+    return {"type": "function", "function": {
+        **f, "description": "Pick the merge request the new issue belongs with, and how, or 0 for none.",
+        "parameters": {**p, "properties": {
+            **p["properties"],
+            "how": {"type": "string", "enum": ["stack", "add"],
+                    "description": "stack: its own merge request on top of that one; add: put it in that one"},
+        }, "required": [*p["required"], "how"]}}}
+
+
+BUSY_PIPELINE_STATUSES = {"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"}
+_PIPELINE_GRACE_SECONDS = 120      # a merge request without a pipeline that changed this recently may still get one
+
 
 @dataclass
 class Home:
-    """Where an issue will be implemented instead of a new branch."""
+    """The open merge request an issue belongs with."""
     mr: MergeRequest
     issues: list[Issue]     # issues the MR already implements
     reason: str
-    how: str                # "label" | "model"
+    how: str                # "depends" | "label" | "model"
+    stack: bool = False     # True: its own merge request on top of `mr`; False: added to `mr`'s branch
+    wait: str = ""          # why the work can't start yet; "" = it can
+
+
+def stacking_on(cfg: Config) -> bool:
+    """A fork's merge request can't target another merge request's branch, so forks can't stack."""
+    G = cfg.grouping
+    return G.mode != "off" and G.stack_dependents and cfg.submission.mode == "merge_request"
+
+
+def not_ready(cfg: Config, mr: MergeRequest) -> str:
+    """Why nothing should be built on this merge request yet, or "". Needs a single-MR fetch (for the pipeline)."""
+    p = mr.head_pipeline
+    if p is None:
+        try:
+            changed = datetime.fromisoformat(mr.updated_at.replace("Z", "+00:00"))
+            age = (datetime.now(timezone.utc) - changed).total_seconds()
+        except (ValueError, TypeError):
+            return ""
+        return "its pipeline hasn't started yet" if 0 <= age < _PIPELINE_GRACE_SECONDS else ""
+    if p.status in BUSY_PIPELINE_STATUSES:
+        return f"its pipeline #{p.id} is still {p.status.replace('_', ' ')}"
+    if p.status in ("failed", "canceled") and cfg.grouping.skip_failed_pipelines:
+        return f"its pipeline #{p.id} {'failed' if p.status == 'failed' else 'was canceled'}"
+    return ""
+
+
+def implements(mr: MergeRequest) -> set[int]:
+    """Numbers of the issues in its own project that a merge request says it closes."""
+    return {iid for project, iid in linked_issue_refs(mr.description, mr.project_path) if project == mr.project_path}
+
+
+def top_of(needed: Iterable[MergeRequest], open_mrs: list[MergeRequest]) -> MergeRequest | None:
+    """The one of `needed` that has the work of all the others below it in its stack, or None."""
+    needed = list(needed)
+    by_branch = {m.source_branch: m for m in open_mrs}
+    for top in needed:
+        below, m = {top.iid}, by_branch.get(top.target_branch)
+        while m is not None and m.iid not in below:
+            below.add(m.iid)
+            m = by_branch.get(m.target_branch)
+        if all(n.iid in below for n in needed):
+            return top
+    return None
 
 
 def linked_issue_refs(description: str, default_project: int | str) -> list[tuple[int | str, int]]:
@@ -90,6 +175,8 @@ class IssueGrouper:
         self.cfg = config
         self.forge = forge
         self.llm = llm
+        # What the model decided, per issue text and set of merge requests: a waiting issue is looked at every poll.
+        self._decided: dict[Any, tuple[int, bool, str] | None] = {}
 
     # ------------------------------------------------------------------ candidates
     def _issues_of(self, mr: MergeRequest) -> list[Issue]:
@@ -103,6 +190,7 @@ class IssueGrouper:
 
     def candidates(self, issue: Issue) -> list[tuple[MergeRequest, list[Issue]]]:
         G, prefix = self.cfg.grouping, self.cfg.submission.branch_prefix
+        stacking = stacking_on(self.cfg)
         found = []
         for mr in self.forge.list_my_open_merge_requests():
             if mr.project_id != issue.project_id or not mr.source_branch.startswith(prefix):
@@ -115,22 +203,58 @@ class IssueGrouper:
             if len(issues) >= G.max_issues_per_branch:
                 log.debug("%s already implements %d issues; not adding more", mr.ref, len(issues))
                 continue
-            if G.skip_failed_pipelines:
+            if G.skip_failed_pipelines or stacking:
                 full = self.forge.get_merge_request(mr.project_id, mr.iid)
                 if self.cfg.labels.human_override in full.labels:
                     continue
-                if full.head_pipeline and full.head_pipeline.status == "failed":
-                    log.debug("%s has a failed pipeline; not adding work to it", mr.ref)
-                    continue
+                if not stacking and full.head_pipeline and full.head_pipeline.status == "failed":
+                    log.info("%s has a failed pipeline; not adding %s to it", mr.ref, issue.ref)
+                    continue                 # with stacking, an issue that belongs with it waits instead
                 mr = full
             found.append((mr, issues))
         return found
 
     # ------------------------------------------------------------------ decision
     def find_home(self, issue: Issue) -> Home | None:
-        G = self.cfg.grouping
-        if G.mode == "off":
+        """The open merge request this issue belongs with, or None for a branch of its own. Check `wait` first."""
+        if self.cfg.grouping.mode == "off":
             return None
+        if not stacking_on(self.cfg):
+            return self._choose(issue)
+        home = self._dependency(issue) or self._choose(issue)
+        if home and not home.wait:
+            home = replace(home, wait=not_ready(self.cfg, home.mr))
+        return home
+
+    def _dependency(self, issue: Issue) -> Home | None:
+        """The merge request with the work this issue was created to build on (the manager's `depends_on`)."""
+        from .manager.goals import depends_on      # the manager package imports this module
+
+        deps = depends_on(issue)
+        if not deps:
+            return None
+        prefix = self.cfg.submission.branch_prefix
+        mine = [m for m in self.forge.list_my_open_merge_requests()
+                if m.project_id == issue.project_id and m.source_branch.startswith(prefix)
+                and issue.iid not in implements(m)]
+        needed: dict[int, MergeRequest] = {}
+        for d in deps:
+            mr = next((m for m in mine if d in implements(m)), None)
+            if mr and self.forge.get_issue(issue.project_id, d).state != "closed":
+                needed[mr.iid] = mr
+        if not needed:
+            return None
+        names = ", ".join(f"#{d}" for d in deps)
+        top = top_of(needed.values(), mine)
+        if top is None:
+            refs = " and ".join(m.ref for m in needed.values())
+            return Home(next(iter(needed.values())), [], f"it depends on {names}", "depends", stack=True,
+                        wait=f"it needs both {refs}, which aren't stacked on each other, so one has to be merged first")
+        mr = self.forge.get_merge_request(top.project_id, top.iid)
+        return Home(mr, self._issues_of(mr), f"it depends on {names}", "depends", stack=True)
+
+    def _choose(self, issue: Issue) -> Home | None:
+        G = self.cfg.grouping
         cands = self.candidates(issue)
         if not cands:
             return None
@@ -147,42 +271,60 @@ class IssueGrouper:
         return self._ask_model(issue, cands)
 
     def _ask_model(self, issue: Issue, cands: list[tuple[MergeRequest, list[Issue]]]) -> Home | None:
-        G = self.cfg.grouping
+        G, stacking = self.cfg.grouping, stacking_on(self.cfg)
+        if self.llm is None:
+            return None
+        key = (issue.ref, issue.title, issue.description,
+               tuple((mr.iid, tuple(i.iid for i in issues)) for mr, issues in cands))
+        if key in self._decided:
+            decided = self._decided[key]
+            if decided is None:
+                return None
+            mr, issues = next(c for c in cands if c[0].iid == decided[0])
+            return Home(mr, issues, decided[2], "model", stack=decided[1])
         lines = [f"## New issue {issue.ref}: {issue.title}", f"Labels: {', '.join(issue.labels) or '(none)'}", "",
                  _clip(issue.description, 2000) or "(no description)", "", "## Merge requests in progress"]
-        for n, (mr, issues) in enumerate(cands, 1):
-            lines += ["", f"### {n}. {mr.ref}: {mr.title} (branch `{mr.source_branch}`)", "Implements:"]
+        for mr, issues in cands:
+            lines += ["", f"### Merge request {mr.iid} ({mr.ref}): {mr.title} (branch `{mr.source_branch}`)", "Implements:"]
             for i in issues:
                 lines.append(f"- {i.ref}: {i.title} — {_clip(i.description, 500) or '(no description)'}")
-        lines += ["", "Should the new issue go on one of these branches? Call `choose_branch`."]
-        messages = [{"role": "system", "content": GROUPING_SYSTEM}, {"role": "user", "content": "\n".join(lines)}]
+        lines += ["", ("Does the new issue belong with one of these, and how?" if stacking else
+                       "Should the new issue go on one of these branches?") + " Call `choose_branch`."]
+        messages = [{"role": "system", "content": STACKING_SYSTEM if stacking else GROUPING_SYSTEM}, {"role": "user", "content": "\n".join(lines)}]
         try:
-            turn = self.llm.chat(messages, [CHOOSE_TOOL], model=G.model or None, temperature=0,
+            turn = self.llm.chat(messages, [_stacking_tool() if stacking else CHOOSE_TOOL], model=G.model or None, temperature=0,
                                  metadata={"agent": self.cfg.agent.name, "role": "developer-grouping",
                                            "issue": issue.ref})
         except Exception:
             log.exception("Grouping check for %s failed; starting a new branch", issue.ref)
             return None
+        self._decided[key] = None
         args = self._choice(turn)
         if args is None:
             log.info("Grouping check for %s gave no usable answer; starting a new branch", issue.ref)
             return None
         try:
-            pick = int(args.get("merge_request") or 0)
+            pick = int(str(args.get("merge_request") or 0).strip().lstrip("!"))
         except (TypeError, ValueError):
             pick = 0
         confidence = str(args.get("confidence") or "low").lower()
         reason = _clip(str(args.get("reason") or ""), 500) or "the model judged them to be the same work"
-        if not 1 <= pick <= len(cands):
+        chosen = next((c for c in cands if c[0].iid == pick), None)
+        if chosen is None:
+            if pick:
+                log.warning("Grouping check for %s named !%d, which isn't one of the choices", issue.ref, pick)
             log.info("Grouping: %s gets its own branch (%s)", issue.ref, reason)
             return None
         if _CONFIDENCE.get(confidence, 0) < _CONFIDENCE[G.min_confidence]:
             log.info("Grouping: %s might belong with %s, but confidence is only %s (%s)", issue.ref,
-                     cands[pick - 1][0].ref, confidence, reason)
+                     chosen[0].ref, confidence, reason)
             return None
-        mr, issues = cands[pick - 1]
-        log.info("Grouping: adding %s to %s (%s)", issue.ref, mr.ref, reason)
-        return Home(mr, issues, reason, "model")
+        mr, issues = chosen
+        stack = stacking and str(args.get("how") or "").strip().lower() == "stack"
+        log.info("Grouping: %s %s %s (%s)", "stacking" if stack else "adding", issue.ref,
+                 f"on {mr.ref}" if stack else f"to {mr.ref}", reason)
+        self._decided[key] = (mr.iid, stack, reason)
+        return Home(mr, issues, reason, "model", stack=stack)
 
     @staticmethod
     def _choice(turn: Any) -> dict[str, Any] | None:

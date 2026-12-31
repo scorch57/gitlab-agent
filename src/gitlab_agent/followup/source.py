@@ -23,13 +23,13 @@ from typing import Any, Callable, ClassVar
 
 from ..config import Config
 from ..forge.base import Discussion, DiscussionNote, Forge, MergeRequest, Pipeline
+from ..grouping import BUSY_PIPELINE_STATUSES
 from ..review.prompts import MARKER_RX as REVIEW_MARKER_RX
 from ..state import StateStore
 
 log = logging.getLogger(__name__)
 
 FOLLOWUP_MARKER_RX = re.compile(r"<!--\s*gitlab-agent-followup\s+([^>]*?)\s*-->")
-BUSY_PIPELINE_STATUSES = {"created", "waiting_for_resource", "preparing", "pending", "running", "scheduled"}
 
 
 def parse_markers(body: str) -> list[dict[str, str]]:
@@ -206,11 +206,13 @@ class FollowUpSource:
 
     # ------------------------------------------------------------------ work source
     def find_work(self, active: set[str], limit: int) -> list[FollowUp]:
+        """Merge requests that need a round, failed pipelines first (see `_by_priority`)."""
         if not self.cfg.followup.enabled:
             return []
         prefix = self.cfg.submission.branch_prefix
         ready: list[FollowUp] = []
-        for summary in self.forge.list_my_open_merge_requests():
+        mine = self.forge.list_my_open_merge_requests()
+        for summary in mine:
             if summary.ref in active or not summary.source_branch.startswith(prefix):
                 continue
             if self.cfg.labels.human_override in summary.labels:
@@ -230,8 +232,24 @@ class FollowUpSource:
                 except Exception:
                     log.exception("Could not mark %s ready for review", mr.ref)
                 continue
-            log.info("Follow-up needed on %s: %s", mr.ref, why)
             ready.append(fu)
-            if len(ready) >= limit:
-                break
-        return ready
+        ready = self._by_priority(ready, mine)
+        for fu in ready[:limit]:
+            log.info("Follow-up needed on %s: %s", fu.ref, fu.describe())
+        if ready[limit:]:
+            log.info("Follow-up needed later on %s", ", ".join(fu.ref for fu in ready[limit:]))
+        return ready[:limit]
+
+    @staticmethod
+    def _by_priority(ready: list[FollowUp], mine: list[MergeRequest]) -> list[FollowUp]:
+        """Failed pipelines before review feedback; then a merge request before those stacked on it; then oldest first."""
+        by_branch = {(m.project_id, m.source_branch): m for m in mine}
+
+        def depth(mr: MergeRequest) -> int:
+            seen, m = {mr.ref}, by_branch.get((mr.project_id, mr.target_branch))
+            while m is not None and m.ref not in seen:
+                seen.add(m.ref)
+                m = by_branch.get((m.project_id, m.target_branch))
+            return len(seen)
+
+        return sorted(ready, key=lambda fu: (fu.pipeline is None, depth(fu.mr), fu.mr.iid))

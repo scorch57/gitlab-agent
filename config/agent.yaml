@@ -90,6 +90,8 @@ grouping:                   # put closely related issues on one branch / merge r
   min_confidence: high                 # model picks below this get their own merge request
   # model: ${GROUPING_MODEL}           # optional: a different model for the grouping check
   skip_failed_pipelines: true          # don't add work to a merge request whose pipeline failed
+  stack_dependents: true               # an issue that builds on an open merge request gets its own, stacked on it,
+                                       # and waits while that one's pipeline is failing or running
 
 followup:                   # keep working the merge requests this agent opened
   enabled: true
@@ -108,6 +110,12 @@ followup:                   # keep working the merge requests this agent opened
   one_error_at_a_time: true            # split failed pipelines into single errors; commit each confirmed fix
   max_fixes_per_round: 0               # push after this many fixes (0 = as many as the budget allows)
   max_partial_fix_rounds: 10           # rounds with confirmed fixes don't count towards the limit above, up to this
+
+acceptance:                 # before a request is opened, a separate session checks each acceptance criterion of the issue
+  enabled: true             # issues without criteria are not affected
+  max_fix_rounds: 3         # unmet criteria go back to the developer this often, then the issue fails without a request
+  max_iterations: 60        # tool-calling turns for one check
+  model: null               # null = the developer's model
 
 runner:
   max_iterations: 60

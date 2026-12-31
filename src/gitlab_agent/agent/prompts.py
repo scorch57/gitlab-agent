@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..checklist import criteria
 from ..forge.base import Issue
 from ..tasking import TaskingContext
 
@@ -150,6 +151,12 @@ def build_task_message(issue: Issue, tasking: TaskingContext, tool_names: list[s
         lines += ["", "## Discussion (oldest first)"]
         for n in issue.notes:
             lines += [f"**@{n.author_username}** ({n.created_at}):", n.body.strip(), ""]
+    if found := criteria(issue.description):
+        lines += ["", "## Acceptance criteria",
+                  "The issue is done only when each of these is really met. Before you call `finish`, check every one "
+                  "that your task covers by running the code and comparing the result with it, detail by detail. A "
+                  "separate session then checks them all, and no request is opened while one isn't met:",
+                  *[f"- {c.full()}" for c in found]]
     scripts = [t for t in tool_names if t.startswith("script_")]
     if scripts:
         lines += ["", "## Operator scripts available as tools", ", ".join(scripts)]

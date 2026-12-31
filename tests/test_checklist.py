@@ -83,6 +83,8 @@ def test_developer_updates_issue_checklist_end_to_end(build, gitlab):
         [("write_file", {"path": "greet.py", "content": "def greet(n):\n    return 'hi ' + n\n"})],
         [("update_checklist", {"check": ["hello", "goodbye", "all greetings"]})],
         [("finish", {"summary": "Added `greet.py`.", "commit_message": "feat: greet"})],
+        [("run_command", {"command": "cat greet.py"})],                        # the acceptance check (test_acceptance.py)
+        [("submit_acceptance", {"results": [{"criterion": 1, "verdict": "met", "evidence": "greet() is in greet.py"}]})],
     ]
     service, worker, forge, cfg, llm = build(script)
     outcomes = service.run_once()

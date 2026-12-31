@@ -243,6 +243,31 @@ Set `fetch: false` to always ask people. Limits: values shorter than `min_digits
 script writes to a file itself. The allowlist covers `fetch_reference` only: with `runner.allow_shell`, commands can
 reach whatever the container can, so restrict its network if that matters to you.
 
+## Issues that build on an open merge request are stacked (`grouping.stack_dependents`)
+
+When an issue needs code that is still in an open merge request (a `map` command for a CLI that merge request sets
+up), the developer gives it its own branch and merge request **on top of** that one:
+
+    main <- !12  agent/22-set-up-the-cli      (targets main)
+         <- !13  agent/24-add-the-map-mode    (targets agent/22-set-up-the-cli)
+
+* **What it stacks on.** If the manager created the issue with `depends_on` and an open merge request closes that
+  issue, that's the one. Otherwise the grouping check below picks between `stack`, `add` (same branch) and neither.
+* **It waits for a sound base.** While that merge request's pipeline is failing, running or about to start, the issue
+  isn't started, and the developer does other work. If the pipeline failed, the issue gets one comment saying what
+  it waits for. Unrelated issues aren't held up. If the developer has given up on that merge request, the issue
+  keeps waiting until a person gets it passing, merges it or closes it.
+* **Tests** that exist on the branch below are protected, like those on the default branch.
+* **Merge from the bottom up.** With `submission.remove_source_branch`, GitLab retargets the next merge request to
+  the default branch when the one below is merged. If the one below is *closed* instead, retarget the upper one by
+  hand. Later commits on the lower branch aren't merged into the upper one automatically.
+
+It needs `submission.mode: merge_request`, because a fork's merge request can't target another one's branch. With
+`stack_dependents: false`, an issue is only ever added to a related merge request or started from the default branch.
+
+**What the developer works on first:** failed pipelines on its own merge requests, then review feedback and comments on
+them, then new issues. Among merge requests of the same kind, one goes before those stacked on it, then the oldest.
+
 ## Related issues share a branch (`grouping`)
 
 Before starting an issue, the developer looks at its own open merge requests **in the same project**. If
@@ -261,9 +286,10 @@ How it decides (`grouping.mode`):
   conflict if done separately. Anything unclear or unparseable means a new merge request.
 * `labels` uses only the label; `off` never groups.
 
-Merge requests that already implement `grouping.max_issues_per_branch` issues (10), or whose pipeline
-failed (`grouping.skip_failed_pipelines`), aren't candidates. Follow-ups still run first, so a red
-merge request gets fixed before anything is added to it.
+Merge requests that already implement `grouping.max_issues_per_branch` issues (10) aren't candidates. An issue that
+belongs with one whose pipeline failed (`grouping.skip_failed_pipelines`) or is still running waits until it passes.
+Follow-ups run first, so a red merge request gets fixed before anything is added to it. (With
+`stack_dependents: false`, red merge requests are left out instead, and the issue starts from the default branch.)
 
 When an issue is added, the agent is told which issues the branch already implements and to build on
 that work. Its commit is pushed **fast-forward only**. The merge request description gets a
@@ -285,6 +311,36 @@ progress on the issue itself:
   fences, and re-reads the live description before every write, so edits by people in between survive.
 - Ticks persist across retries; the next attempt sees them in the issue and trusts them unless the code disagrees.
 - A failed GitLab update never stops the work. Set `runner.update_issue_checklist: false` to turn it off.
+
+## Acceptance criteria (`acceptance`)
+
+When an issue defines acceptance criteria, the developer has to meet all of them before its merge request is opened (or
+an existing one is extended). Criteria are the list items under a heading such as "Acceptance criteria" or "Definition
+of done", with or without a checkbox. Without such a heading, the issue's checkboxes count. Issues with neither work as
+before.
+
+1. The developer sees the criteria in its task and is told to try each one before it calls `finish`.
+2. Once the work is committed, a **separate session** checks every criterion. It doesn't see the developer's summary or
+   ticks, works on exactly what would be pushed, can run commands (its file changes are thrown away), and must give a
+   verdict with evidence for each one: `met`, `not_met`, or `cannot_check` for things outside the repository, such as
+   a person's approval.
+3. If any is not met, the developer gets the list with the evidence and fixes the branch. Then a **new session checks all
+   of them again from scratch**, since a fix can break something else. The request is opened only after a check in which
+   none is unmet.
+4. After `max_fix_rounds` without that, no request is opened: the issue gets `agent::failed` with the unmet criteria, the
+   work is saved, and the next attempt starts from that list.
+
+The checkboxes on the issue are set from the verdicts (a wrong tick is removed; needs `runner.update_issue_checklist`),
+and the merge request lists each criterion with its evidence. An issue split into parts is checked once, after its last
+part. Follow-up rounds on an open merge request don't repeat the check. Each check is a `*-acceptance.jsonl` transcript.
+
+```yaml
+acceptance:
+  enabled: true
+  max_fix_rounds: 3
+  max_iterations: 60      # for one check
+  model: null             # e.g. a stronger model; null = the developer's
+```
 
 ## Letting the developer adapt existing tests (`agent::allow-test-api-changes`)
 
@@ -445,7 +501,7 @@ Weaker or misconfigured models fail in recognisable ways, so the loop watches fo
 | A **tool call** cut off at that limit (often seen as a missing `path`, because the arguments after the long text are lost) | It's never run, even if it looks complete. The model is told the call was too long and to split it. After `runner.repeat_stop_threshold` (5) of these without the tool working in between, the round ends as **stuck** and names the output limit |
 | A **complete** tool call written as plain text (bare JSON, a ```` ```json ```` block, or `<tool_call>` tags) naming a real tool | It's run as a normal tool call, with the same checks (`runner.parse_text_tool_calls`) |
 | A partial or garbled text tool call, or one naming an unknown tool | The model is told to use the tool-calling interface. If the run ends this way with no changes, the issue is labelled `agent::failed` with a note that the **model's tool-calling setup** needs checking, not `agent::needs-info` |
-| `edit_file` can't find its text | The error says if the change is already in the file, or shows the closest matching lines to copy from |
+| `edit_file` can't find its text | If exactly one place differs only in indentation, and it's clear how the new text should shift, the edit is made there and the model is told. Otherwise the error names the wrong indentation, says if the change is already in the file, or shows the closest matching lines to copy from |
 | The model stops without calling `finish` | Its changes **must still pass** the tasking `verify` commands, or no merge request is opened |
 | In a follow-up, the model tries to `give_up` because of build/lint/test errors in its own code | The first `give_up` is refused with step-by-step "fix your errors" guidance; a second one (ideally quoting a genuinely unclear requirement) is accepted (`followup.challenge_first_give_up`) |
 | A reply that repeats the same text until the output limit | It's reported to the model as a loop, not as "too long", and dropped from the conversation. After `runner.loop_stop_threshold` (3) the round ends as **stuck**, or asks people when it was looping on a published value (see [Reference data](#reference-data-references)) |
@@ -612,13 +668,17 @@ Write a goal as the outcome plus acceptance criteria (see `tasking-manager/`).
   model call sees the proposal next to the project's issues and says whether one already covers it. An open issue
   always blocks the new one, also when it is stuck or waiting for information; the manager then raises it under
   the status issue's questions instead. For a closed one it has to name it (`follow_up_of`) and say what is
-  `still_missing`. If the check can't be answered, nothing is created that cycle;
+  `still_missing`. Work that only builds on another issue isn't a duplicate: when the proposal names that issue in
+  `depends_on`, a partial overlap with it doesn't block, only full coverage does. The same check names the open issues
+  the proposal can't be built without, and they're added to `depends_on` if the manager left them out. If the check can't be answered,
+  nothing is created that cycle;
 * descriptions must be substantial; `agent::*` and `agent-pm::*` labels are dropped (and with
   `allowed_labels` set, anything not in it, except group labels);
 * every created issue gets `agent-pm::created` plus `manager.labels`, and a hidden marker naming its goal.
 
 **Ordering.** `create_issue` takes `depends_on`. An issue whose dependencies are still open is created
-unassigned with `agent-pm::blocked`. Once they all close, the manager assigns it, removes the label
+unassigned with `agent-pm::blocked`. Once they are all closed, or in an open merge request of the developer that passes
+its pipeline and can be stacked on (`grouping.stack_dependents`), the manager assigns it, removes the label
 and comments, without a model call, so the developer never starts work out of order. The model can
 also give closely related issues one group label (`grouping.group_label_prefix`) so the developer puts
 them on one branch.

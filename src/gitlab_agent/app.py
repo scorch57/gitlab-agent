@@ -80,14 +80,16 @@ def build_app(cfg: Config) -> App:
         return App(cfg, forge, state, worker, service)
 
     from .followup import FollowUp, FollowUpWorker
+    from .grouping import IssueGrouper
     from .sources import DeveloperSource
     from .worker import IssueWorker
 
-    worker = IssueWorker(cfg, forge, runner, state)
+    grouper = IssueGrouper(cfg, forge, llm)        # shared, so the queue and the worker act on the same decision
+    worker = IssueWorker(cfg, forge, runner, state, grouper)
     followup_worker = FollowUpWorker(cfg, forge, runner, state)
 
     def dispatch(item: Any) -> Any:
         return followup_worker.process(item) if isinstance(item, FollowUp) else worker.process(item)
 
-    service = AgentService(cfg, DeveloperSource(cfg, forge, state, llm), dispatch, state)
+    service = AgentService(cfg, DeveloperSource(cfg, forge, state, llm, grouper), dispatch, state)
     return App(cfg, forge, state, worker, service, followup_worker)

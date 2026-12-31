@@ -80,7 +80,7 @@ CALC = "def add(a, b):\n    return a + b\n"
 CALC_NEW = "def add(a, b, mode):\n    return a + b\n"
 TEST_CALC = "from calc import add\n\n\ndef test_add():\n    assert add(2, 3) == 5\n"
 SECTION = permission_section(["tests/test_calc.py::test_add — add() gains a `mode` argument"], [], LABEL)
-ISSUE_TEXT = "Give add() a required `mode` argument.\n\n- [ ] add takes mode\n\n" + SECTION
+ISSUE_TEXT = "Give add() a required `mode` argument.\n\n- add takes mode\n\n" + SECTION
 
 WRITE_CODE = ("write_file", {"path": "calc.py", "content": CALC_NEW})
 MIGRATE = ("edit_file", {"path": "tests/test_calc.py", "old_string": "add(2, 3)", "new_string": 'add(2, 3, "sum")'})

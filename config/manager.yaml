@@ -71,6 +71,8 @@ manager:
 grouping:                          # the manager can give closely related issues one group label
   mode: auto
   group_label_prefix: "agent-group::"
+  stack_dependents: true           # hand over an issue once its dependencies are in a passing merge request it can be
+                                   # stacked on (false = once they close); must match the developer's setting
 
 learning:
   enabled: false                   # the manager has no feedback loop yet

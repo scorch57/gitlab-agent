@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .edits import indentation_match
 from .tools.base import Tool, ToolContext, ToolError
 
 log = logging.getLogger(__name__)
@@ -397,7 +398,12 @@ class ReferenceBook:
             text = path.read_text(encoding="utf-8")
         except (OSError, ValueError):
             return "", new
-        return text, text.replace(old, new) if isinstance(old, str) and old and old in text else new
+        if not isinstance(old, str) or not old:
+            return text, new
+        if old in text:
+            return text, text.replace(old, new)
+        match = indentation_match(text, old, new)      # edit_file applies these too
+        return text, match.result if match and match.result is not None else new
 
     def _changed_files(self) -> list[Path]:
         names: dict[str, None] = {}

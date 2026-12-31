@@ -6,7 +6,8 @@ import logging
 from typing import Any
 
 from ..config import Config
-from ..forge.base import Issue
+from ..forge.base import Issue, MergeRequest
+from ..grouping import implements, not_ready, stacking_on, top_of
 from ..state import StateStore
 from .answers import Question, find_questions
 from .duplicates import DuplicateReview, find_reviews
@@ -54,8 +55,10 @@ class ManagerSource:
     # ------------------------------------------------------------------ dependencies
     def release_unblocked(self, issues: list[Issue]) -> list[Issue]:
         """Issues created with open dependencies wait unassigned under the blocked label. Hand each one to
-        the assignees once every issue it depends on is closed. Cheap: no model call."""
+        the assignees once every issue it depends on is closed or, with stacking, is implemented by an open merge
+        request of the developers that is ready to be built on. Cheap: no model call."""
         m, released = self.cfg.manager, []
+        mrs: list[MergeRequest] | None = None
         by_iid = {i.iid: i for i in issues}
         for issue in issues:
             if issue.state != "opened" or m.blocked_label not in issue.labels:
@@ -63,8 +66,19 @@ class ManagerSource:
             if self.cfg.labels.human_override in issue.labels:
                 continue
             deps = depends_on(issue)
-            if any(d in by_iid and by_iid[d].state != "closed" for d in deps):
-                continue
+            waiting = [d for d in deps if d in by_iid and by_iid[d].state != "closed"]
+            base = None
+            if waiting:
+                if not stacking_on(self.cfg):
+                    continue
+                try:
+                    if mrs is None:
+                        mrs = self._developer_mrs(issue.project_id)
+                    base = self._base_for(waiting, mrs)
+                except Exception:
+                    log.exception("Could not check the merge requests %s depends on", issue.ref)
+                if base is None:
+                    continue
             try:
                 ids = list(self.assignee_ids())
                 reviewers: list[str] = []
@@ -76,16 +90,36 @@ class ManagerSource:
                 self.forge.update_labels(issue, add=[], remove=[m.blocked_label])
                 issue.labels = [l for l in issue.labels if l != m.blocked_label]
                 issue.assignees = list(m.assign_to) + reviewers
-                text = ("🤖 Every issue this one depends on is closed, so it's ready to be worked." +
+                text = ((f"🤖 The work this one depends on is in {base.web_url}, which is ready to be built on, so this "
+                         "can start as a merge request stacked on it." if base else
+                         "🤖 Every issue this one depends on is closed, so it's ready to be worked.") +
                         (f" Assigned to {', '.join('@' + u.lstrip('@') for u in m.assign_to)}." if m.assign_to else ""))
                 if reviewers:
                     text += ("\n\n" + approval_request(self.cfg, reviewers))
                 self.forge.comment(issue, text)
                 released.append(issue)
-                log.info("%s: dependencies closed; released", issue.ref)
+                log.info("%s: %s; released", issue.ref, f"can be stacked on {base.ref}" if base else "dependencies closed")
             except Exception:
                 log.exception("Could not release %s", issue.ref)
         return released
+
+    def _developer_mrs(self, project_id: int) -> list[MergeRequest]:
+        """The project's open merge requests that a developer agent could stack on: its own."""
+        team = {u.lstrip("@").lower() for u in self.cfg.manager.assign_to}
+        return [mr for mr in self.forge.list_open_merge_requests()
+                if mr.project_id == project_id and mr.author_username.lower() in team
+                and mr.source_branch.startswith(self.cfg.submission.branch_prefix)]
+
+    def _base_for(self, deps: list[int], mrs: list[MergeRequest]) -> MergeRequest | None:
+        """The merge request that has the work of all these issues and is ready to be built on, or None."""
+        found = [next((mr for mr in mrs if d in implements(mr)), None) for d in deps]
+        if None in found:
+            return None
+        top = top_of({mr.iid: mr for mr in found}.values(), mrs)
+        if top is None:
+            return None
+        mr = self.forge.get_merge_request(top.project_id, top.iid)
+        return None if not_ready(self.cfg, mr) else mr
 
     # ------------------------------------------------------------------ discovery
     def scan(self, project: str | int) -> tuple[list[Goal], list[Issue]]:

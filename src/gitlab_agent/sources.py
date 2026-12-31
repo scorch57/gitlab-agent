@@ -14,10 +14,12 @@ log = logging.getLogger(__name__)
 
 
 class IssueSource:
-    def __init__(self, config: Config, forge: Forge, state: StateStore, llm: Any = None):
+    def __init__(self, config: Config, forge: Forge, state: StateStore, llm: Any = None, grouper: Any = None):
         self.cfg = config
         self.forge = forge
         self.state = state
+        self.grouper = grouper              # finds the merge request an issue builds on; None = don't look
+        self._waiting: dict[str, str] = {}  # issue -> why it waits, as last logged
         self.llm = llm                      # used to check the model gateway before retrying temporary failures
 
     def auto_retry(self, issues: list[Issue]) -> list[Issue]:
@@ -82,6 +84,42 @@ class IssueSource:
             return False, "already running"
         return True, ""
 
+    def must_wait(self, issue: Issue, active: set[str]) -> bool:
+        """Does the issue belong with an open merge request that can't be built on yet? It's left alone until then,
+        and other issues go first. When a failed pipeline is the reason, the issue gets one comment saying so."""
+        if self.grouper is None:
+            return False
+        try:
+            home = self.grouper.find_home(issue)
+        except Exception:
+            log.exception("Could not check %s against open merge requests", issue.ref)
+            return False
+        why = home.wait if home else ""
+        if home and home.stack and not why and home.mr.ref in active:
+            why = "I'm still working on it"
+        if not (home and why):
+            self._waiting.pop(issue.ref, None)
+            return False
+        if self._waiting.get(issue.ref) != why:
+            log.info("%s waits for %s: %s", issue.ref, home.mr.ref, why)
+            self._waiting[issue.ref] = why
+            p = home.mr.head_pipeline
+            if p and p.status in ("failed", "canceled") and self.cfg.agent.post_status_comments:
+                self._say_waiting(issue, home, why)
+        return True
+
+    def _say_waiting(self, issue: Issue, home: Any, why: str) -> None:
+        mark = f"<!-- gitlab-agent-waiting mr={home.mr.iid} -->"
+        try:
+            me = self.forge.whoami().username
+            if any(mark in n.body and n.author_username == me for n in self.forge.load_notes(issue, 100)):
+                return
+            self.forge.comment(issue, (
+                f"⏸️ This belongs with {home.mr.web_url} ({home.reason}), and {why}. I'll start once that merge request "
+                f"passes, instead of building the same foundation a second time.\n\n{mark}"))
+        except Exception:
+            log.exception("Could not comment on %s", issue.ref)
+
     def find_work(self, active: set[str], limit: int) -> list[Issue]:
         ready = []
         issues = self.forge.list_assigned_issues()
@@ -93,6 +131,8 @@ class IssueSource:
             ok, why = self.is_eligible(issue, active)
             if not ok:
                 log.debug("Skipping %s: %s", issue.ref, why)
+                continue
+            if self.must_wait(issue, active):
                 continue
             ready.append(issue)
             if len(ready) >= limit:
@@ -114,33 +154,34 @@ class IssueSource:
 
 
 class DeveloperSource:
-    """Developer role work: follow-ups on the agent's own open MRs first, then new issues.
+    """Developer role work, in order of priority:
 
-    Finishing in-flight merge requests (failed pipelines, review feedback) takes priority over
-    starting new work, so one issue's MR is driven to green before the next issue starts.
+    1. failed pipelines on the agent's own open merge requests,
+    2. other follow-ups on them (review feedback, comments),
+    3. new issues. One that builds on an open merge request waits until that one's pipeline has passed.
+
+    Within 1 and 2, a merge request goes before the ones stacked on it, and older ones go first.
     """
 
-    def __init__(self, config: Config, forge: Forge, state: StateStore, llm: Any = None):
+    def __init__(self, config: Config, forge: Forge, state: StateStore, llm: Any = None, grouper: Any = None):
         from .followup import FollowUpSource
+        from .grouping import IssueGrouper
 
         self.cfg = config
         self.forge = forge
         self.llm = llm
-        self.issues = IssueSource(config, forge, state, llm)
+        self.grouper = grouper or IssueGrouper(config, forge, llm)
+        self.issues = IssueSource(config, forge, state, llm, self.grouper)
         self.followups = FollowUpSource(config, forge, state, queued_for=self.queued_for)
-        self._grouping_cache: dict[tuple[str, str, str], bool] = {}
 
     def queued_for(self, mr: MergeRequest) -> list[Issue]:
         """Eligible issues that haven't been started yet and that grouping would put on `mr`'s branch.
 
-        Asked before taking a draft out of draft, so related issues land before the review starts. Each
-        decision is cached per (issue, MR head commit): a poll doesn't repeat the model call, a new commit does.
+        Asked before taking a draft out of draft, so related issues land before the review starts. Issues that will be
+        stacked on it get their own merge request, so they don't hold it back.
         """
         if self.cfg.grouping.mode == "off" or (self.cfg.grouping.mode == "auto" and self.llm is None):
             return []
-        from .grouping import IssueGrouper
-
-        grouper = IssueGrouper(self.cfg, self.forge, self.llm)
         queued = []
         try:
             pending = [i for i in self.forge.list_assigned_issues()
@@ -149,16 +190,12 @@ class DeveloperSource:
             log.exception("Could not list queued issues for %s", mr.ref)
             return []
         for issue in pending:
-            key = (issue.ref, mr.ref, mr.sha)
-            if key not in self._grouping_cache:
-                try:
-                    home = grouper.find_home(issue)
-                    self._grouping_cache[key] = bool(home and home.mr.project_id == mr.project_id
-                                                     and home.mr.iid == mr.iid)
-                except Exception:
-                    log.exception("Grouping check of %s against %s failed", issue.ref, mr.ref)
-                    self._grouping_cache[key] = False
-            if self._grouping_cache[key]:
+            try:
+                home = self.grouper.find_home(issue)
+            except Exception:
+                log.exception("Grouping check of %s against %s failed", issue.ref, mr.ref)
+                continue
+            if home and not home.stack and home.mr.ref == mr.ref:
                 queued.append(issue)
         return queued
 

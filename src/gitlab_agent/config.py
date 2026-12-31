@@ -270,6 +270,16 @@ class PlanningSection(BaseModel):
     temperature: float | None = None
 
 
+class AcceptanceSection(BaseModel):
+    """Developer: before a merge request is opened or extended, a separate session checks every acceptance criterion of
+    the issue on the committed code (agent/acceptance.py). Unmet ones go back to the developer, and after a fix all
+    of them are checked again. Issues without criteria are not affected."""
+    enabled: bool = True
+    max_fix_rounds: int = Field(default=3, ge=0)      # then the issue fails with the unmet criteria, without a request
+    max_iterations: int = Field(default=60, ge=1)     # tool-calling turns for one check
+    model: str | None = None                          # None = the developer's model
+
+
 class ReferencesSection(BaseModel):
     """Developer: published values that must be exact, such as primes and test vectors (see agent/references.py)."""
     enabled: bool = True
@@ -338,6 +348,11 @@ class GroupingSection(BaseModel):
     min_confidence: Literal["high", "medium", "low"] = "high"   # model picks below this are ignored
     model: str | None = None                    # model for the grouping check (default: llm.model)
     skip_failed_pipelines: bool = True          # don't pile new work onto a merge request that is red
+    # An issue that builds on an open merge request gets its own merge request on top of it (targeting its branch)
+    # and waits while that one's pipeline is failing or running. For the manager: an issue held back by `depends_on`
+    # is handed over once its dependencies are in such a merge request, instead of when they close.
+    # Needs submission.mode: merge_request (a fork can't target another merge request's branch).
+    stack_dependents: bool = True
 
 
 class FollowUpSection(BaseModel):
@@ -473,7 +488,7 @@ class ManagerSection(BaseModel):
     allowed_labels: list[str] = Field(default_factory=list)   # labels the model may add (empty = any but agent::*)
     created_label: str = "agent-pm::created"
     status_label: str = "agent-pm::status"
-    blocked_label: str = "agent-pm::blocked"   # created with open dependencies; assigned once they close
+    blocked_label: str = "agent-pm::blocked"   # created with open dependencies; assigned once it can start
     max_new_issues_per_cycle: int = Field(default=3, ge=0)
     max_open_created_issues: int = Field(default=6, ge=0)   # per goal; no new issues while this many are open
     min_interval_minutes: int = Field(default=30, ge=0)     # never run a goal more often than this
@@ -631,6 +646,7 @@ class Config(BaseModel):
     skills: SkillsSection = Field(default_factory=SkillsSection)
     references: ReferencesSection = Field(default_factory=ReferencesSection)
     planning: PlanningSection = Field(default_factory=PlanningSection)
+    acceptance: AcceptanceSection = Field(default_factory=AcceptanceSection)
     manager: ManagerSection = Field(default_factory=ManagerSection)
     decisions: DecisionsSection = Field(default_factory=DecisionsSection)
     model_selection: ModelSelectionSection = Field(default_factory=ModelSelectionSection)

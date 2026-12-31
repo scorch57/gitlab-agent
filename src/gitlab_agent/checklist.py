@@ -12,7 +12,7 @@ Checkboxes inside fenced code blocks are ignored.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 PROGRESS_HEADING = "### Progress (kept up to date by the developer agent)"
@@ -187,3 +187,109 @@ class IssueChecklist:
             self.updates += 1
         self.issue.description = new
         return f"{report}.\n\nChecklist now:\n{render(new.replace(chr(13), '').split(chr(10)))}"
+
+    def record(self, verdicts: dict[str, bool]) -> None:
+        """Tick the acceptance criteria that were found met and untick those that weren't."""
+        fresh = self.forge.get_issue(self.issue.project_id, self.issue.iid)
+        new = mark_criteria(fresh.description or "", verdicts)
+        if new != (fresh.description or ""):
+            self.forge.update_issue_description(fresh, new)
+            self.updates += 1
+        self.issue.description = new
+
+
+# ----------------------------------------------------------------------------- acceptance criteria
+_HEADING = re.compile(r"^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$")
+_PLAIN_HEADING = re.compile(r"^(?:\*\*|__)(.+?)(?:\*\*|__)\s*:?\s*$|^([A-Za-z][A-Za-z ]{2,40}):\s*$")
+_CRITERIA_NAME = re.compile(r"\bacceptance\b|\bdefinition of done\b|\bsuccess criteria\b", re.I)
+_BULLET = re.compile(r"^(?P<indent>[ \t]*)(?:[-*+]|\d{1,3}[.)])[ \t]+(?:\[(?P<mark>[ xX])\][ \t]*)?(?P<text>.*?)\s*$")
+
+
+@dataclass
+class Criterion:
+    text: str
+    sub: list[str] = field(default_factory=list)      # nested items
+    lines: list[int] = field(default_factory=list)    # its line and the nested ones, in the description
+
+    def full(self) -> str:
+        return self.text + "".join(f"\n   - {s}" for s in self.sub)
+
+
+def _criteria_lines(lines: list[str]) -> tuple[set[int], bool]:
+    """(the lines that can hold criteria, whether there is a section for them)."""
+    inside: set[int] = set()
+    outside: set[int] = set()
+    level, found, in_fence, in_progress = 0, False, False, False   # level 0: not in a criteria section
+    for i, line in enumerate(lines):
+        if _FENCE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        h, plain = _HEADING.match(line), _PLAIN_HEADING.match(line)
+        if h or plain:
+            depth = len(h.group(1)) if h else 7               # a bold line is below every real heading
+            name = h.group(2) if h else plain.group(1) or plain.group(2)      # type: ignore[union-attr]
+            in_progress = line.strip() == PROGRESS_HEADING
+            if _CRITERIA_NAME.search(name):
+                level, found = depth, True
+            elif level and depth <= level:
+                level = 0
+            continue
+        if re.match(r"^ {0,3}(-{3,}|\*{3,}|_{3,})\s*$", line):
+            level = 0
+            continue
+        if level:
+            inside.add(i)
+        elif not in_progress:
+            outside.add(i)
+    return (inside, True) if found else (outside, False)
+
+
+def criteria(description: str) -> list[Criterion]:
+    """The issue's acceptance criteria: the list items under an "Acceptance criteria" heading, with or without a
+    checkbox. Without such a heading, the issue's checkboxes, except those in the developer's own progress section."""
+    lines = (description or "").replace("\r\n", "\n").split("\n")
+    usable, section = _criteria_lines(lines)
+    out: list[Criterion] = []
+    top, last = 0, -2
+    for i in sorted(usable):
+        line = lines[i]
+        m = _BULLET.match(line)
+        if m and m.group("text") and (section or m.group("mark")):
+            indent = _width(m.group("indent"))
+            if out and indent > top + 1:
+                out[-1].sub.append(m.group("text"))
+                out[-1].lines.append(i)
+            else:
+                out.append(Criterion(m.group("text"), lines=[i]))
+                top = indent
+            last = i
+        elif out and last == i - 1 and line.strip() and line[:1] in " \t":      # a wrapped item
+            c, last = out[-1], i
+            if c.sub:
+                c.sub[-1] += " " + line.strip()
+            else:
+                c.text += " " + line.strip()
+    return out
+
+
+def mark_criteria(description: str, verdicts: dict[str, bool]) -> str:
+    """Set the checkboxes of the criteria named in ``verdicts`` (text -> met). A met one's sub-items are ticked too."""
+    eol = "\r\n" if "\r\n" in description else "\n"
+    lines = description.replace("\r\n", "\n").split("\n")
+    want = {_norm(k): v for k, v in verdicts.items()}
+    for c in criteria(description):
+        met = want.get(_norm(c.text))
+        if met is None:
+            continue
+        for i in c.lines if met else c.lines[:1]:
+            if _ITEM.match(lines[i]):
+                lines[i] = re.sub(r"\[[ xX]\]", "[x]" if met else "[ ]", lines[i], count=1)
+    return eol.join(lines)
+
+
+def unticked(description: str) -> str:
+    """The description with every checkbox empty, for someone who should judge for themselves."""
+    return "\n".join(re.sub(r"\[[xX]\]", "[ ]", line, count=1) if _ITEM.match(line) else line
+                     for line in description.replace("\r\n", "\n").split("\n"))

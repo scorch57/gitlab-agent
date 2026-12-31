@@ -21,6 +21,7 @@ from ..config import Config
 from ..decisions import Decider
 from ..forge.base import Issue, MergeRequest
 from ..git_ops import GitIdentity, GitWorkspace
+from ..grouping import stacking_on
 from ..learning import LearningStore
 from ..llm import ToolCall
 from ..state import StateStore
@@ -87,7 +88,7 @@ CREATE_ISSUE_SCHEMA = {"type": "object", "properties": {
     "description": {"type": "string", "description": "Markdown: context, what to build, acceptance criteria, tests"},
     "labels": {"type": "array", "items": {"type": "string"}},
     "depends_on": {"type": "array", "items": {"type": "integer"},
-                   "description": "Issue numbers that must be closed before this one can start"},
+                   "description": "Issue numbers whose work this one builds on; it starts after them"},
     "follow_up_of": {"type": "integer", "description": "Only when a closed issue covered this work but left "
                      "something out: that issue's number"},
     "still_missing": {"type": "string", "description": "With follow_up_of: exactly what is still missing on the "
@@ -459,7 +460,7 @@ class ManagerWorker:
                 others = [i for i in issues if not STATUS_RX.search(i.description or "")
                           and (before is None or i.state == "opened")]
                 try:
-                    match = duplicates.find(title, description, others)
+                    match = duplicates.find(title, description, others, builds_on=deps)
                 except NoAnswer as exc:
                     transcript.write("steer", {"kind": "duplicate_check", "title": title, "error": str(exc)})
                     raise ToolError("Not created: I couldn't check whether an existing issue already covers this. Don't "
@@ -470,10 +471,20 @@ class ManagerWorker:
                     transcript.write("steer", {"kind": "duplicate_check", "title": title, "issue": match.issue.iid,
                                                "relation": match.relation, "reason": match.reason})
                     raise ToolError(refusal(match))
+                # The planner often forgets depends_on; without it the work would start from the default branch.
+                missed = [d for d in duplicates.needs if d not in deps]
+                if missed:
+                    log.info("%s: %r builds on %s; adding depends_on", goal.ref, title, ", ".join(f"#{d}" for d in missed))
+                    transcript.write("steer", {"kind": "depends_on_added", "title": title, "issues": missed})
+                    deps = sorted({*deps, *missed})
+                    blocked = [d for d in deps if by_iid[d].state != "closed"]
             kept = []
             protected = ("agent::", "agent-pm::")
             for label in labels or []:
                 label = str(label).strip()
+                prefix = cfg.grouping.group_label_prefix
+                if prefix.endswith("::") and label.startswith(prefix[:-1]) and not label.startswith(prefix):
+                    label = prefix + label[len(prefix) - 1:].strip()      # `agent-group:x`: one colon short
                 if not label:
                     continue
                 if (label.startswith(protected) or label == cfg.labels.human_override
@@ -534,7 +545,9 @@ class ManagerWorker:
             note = f"Created #{issue.iid}: {title}"
             if blocked:
                 note += (" — held back (unassigned, labelled " f"`{m.blocked_label}`) until "
-                         + ", ".join(f"#{d}" for d in blocked) + " close; it's handed over automatically then.")
+                         + ", ".join(f"#{d}" for d in blocked)
+                         + (" are closed or in an open merge request that it can be stacked on" if stacking_on(cfg)
+                            else " close") + "; it's handed over automatically then.")
             elif m.assign_to:
                 note += " — assigned to " + ", ".join("@" + u.lstrip("@") for u in m.assign_to)
             if test_entries:

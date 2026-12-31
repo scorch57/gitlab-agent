@@ -66,7 +66,40 @@ def test_open_issue_that_covers_the_work_blocks_a_new_one(build, gitlab, tmp_pat
 def test_partial_overlap_is_refused_with_advice(build, gitlab, tmp_path):
     gitlab.add_issue(1, 1, "Greeting core")
     o, result, _ = run(build, gitlab, tmp_path, PROPOSAL, says(1, "overlaps"))
-    assert o.created == [] and "Propose only the part #1 doesn't cover" in result
+    assert o.created == [] and "propose only the part #1 doesn't cover" in result
+    assert "`depends_on` including 1" in result
+
+
+def test_overlap_with_an_issue_it_builds_on_is_not_a_duplicate(build, gitlab, tmp_path):
+    """Issue 1 sets up a CLI and its first mode; the proposal adds the next mode on top."""
+    gitlab.add_issue(1, 1, "Greeting core")
+    o, _, llm = run(build, gitlab, tmp_path, PROPOSAL | {"depends_on": [1]}, says(1, "overlaps"))
+    assert o.created == ["#2"] and len(llm.overlap_requests) == 1
+
+
+def test_building_on_an_issue_does_not_hide_other_matches(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Greeting core")
+    gitlab.add_issue(1, 2, "Say hello")
+    seen = []
+
+    def overlap(req):
+        seen.append(req["messages"][1]["content"])
+        return says(1, "overlaps")(req) if len(seen) == 1 else says(2, "covered")(req)
+    o, result, _ = run(build, gitlab, tmp_path, PROPOSAL | {"depends_on": [1]}, overlap)
+    assert o.created == [] and "open issue #2 already covers this" in result
+    assert "Greeting core" in seen[0] and "Greeting core" not in seen[1]
+
+
+def test_depending_on_an_issue_that_covers_everything_still_blocks(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Greeting core")
+    o, result, _ = run(build, gitlab, tmp_path, PROPOSAL | {"depends_on": [1]}, says(1, "covered"))
+    assert o.created == [] and "open issue #1 already covers this" in result
+
+
+def test_overlap_with_closed_work_says_how_to_go_on(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "Greeting core", state="closed")
+    o, result, _ = run(build, gitlab, tmp_path, PROPOSAL, says(1, "overlaps"))
+    assert o.created == [] and "covered part of this" in result and "`depends_on` including 1" in result
 
 
 def test_different_work_is_created(build, gitlab, tmp_path):

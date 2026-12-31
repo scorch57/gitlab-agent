@@ -73,7 +73,7 @@ def test_developer_learns_from_review_feedback_and_uses_it_next_time(build, gitl
     gitlab.add_issue(1, 5, "Add mul", "mul(a, b)")
     service, _, _, _, llm = build([[("write_file", {"path": "m.py", "content": "x = 1\n"})],
                                    [("finish", {"summary": "Added.", "commit_message": "feat: mul"})]],
-                                  learning__enabled=True, learning__dir=str(tmp_path / "learn"))
+                                  grouping__mode="off", learning__enabled=True, learning__dir=str(tmp_path / "learn"))
     service.run_once()
     system = llm.requests[0]["messages"][0]["content"]
     assert "# Lessons from earlier feedback on this project" in system and LESSON in system
