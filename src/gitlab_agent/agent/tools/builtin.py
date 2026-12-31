@@ -11,6 +11,7 @@ from typing import Any
 
 from ..edits import indentation_match
 from .base import Tool, ToolContext, ToolError
+from .formatters import run_check
 
 FINISH = "finish"
 GIVE_UP = "give_up"
@@ -107,6 +108,25 @@ def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str, rep
     return f"Edited {path} ({count if replace_all else 1} replacement(s))"
 
 
+LONG_EDIT_LINES = 25
+
+
+def _where_it_differs(lines: list[str], want: list[str], start: int) -> str:
+    """For a long old_string: only the places that differ. The whole passage again would hide them."""
+    lo = max(0, start - 3)
+    found = lines[lo:start + len(want) + 3]
+    spots = []
+    for op, a1, a2, b1, b2 in difflib.SequenceMatcher(None, want, found, autojunk=False).get_opcodes():
+        if op == "equal" or (op == "insert" and (a1 == 0 or a1 == len(want))):      # only the margin around the passage
+            continue
+        yours = "\n".join(f"      | {l}" for l in want[a1:a2][:6]) or "      (nothing)"
+        file = "\n".join(f"{lo + b1 + n + 1:>6}\t{l}" for n, l in enumerate(found[b1:b2][:6])) or "      (nothing)"
+        spots.append(f"In your old_string:\n{yours}\nIn the file, at line {lo + b1 + 1}:\n{file}")
+    return (f"old_string was not found in the file. It is {len(want)} lines long and differs from the file in "
+            f"{len(spots)} place(s):\n" + "\n".join(spots[:4]) + "\nDon't send the whole passage again: replace only the few "
+            "lines that have to change, and copy them from the file (3 to 10 lines are enough).")
+
+
 def _not_found_hint(text: str, old: str, new: str) -> str:
     """Explain a failed edit: already applied, or show the closest matching lines to copy from."""
     lines = text.splitlines()
@@ -125,6 +145,8 @@ def _not_found_hint(text: str, old: str, new: str) -> str:
         ratio = difflib.SequenceMatcher(None, target, window, autojunk=False).ratio()
         if ratio > best_ratio:
             best, best_ratio = i, ratio
+    if best_ratio >= 0.5 and size > LONG_EDIT_LINES:
+        return _where_it_differs(lines, want, best)
     if best_ratio < 0.5 or not lines:
         return ("old_string was not found in the file, and nothing similar was found. If you already made this "
                 "change, move on; otherwise re-read the file and copy the exact text.")
@@ -234,13 +256,13 @@ def make_run_checks(commands: list[str]) -> Tool:
     def run_checks(ctx: ToolContext) -> str:
         parts, failed = [], 0
         for cmd in commands:
-            res = ctx.run(cmd)
+            res, note = run_check(ctx, cmd)
             if res.exit_code == 0:
-                parts.append(f"PASS  {cmd}")
+                parts.append(f"PASS  {cmd}" + (f"\n{note}" if note else ""))
             else:
                 failed += 1
                 status = "TIMED OUT" if res.timed_out else f"exit {res.exit_code}"
-                parts.append(f"FAIL  {cmd}  ({status})\n{condense_output(res.output)}")
+                parts.append(f"FAIL  {cmd}  ({status})\n{condense_output(res.output)}" + (f"\n{note}" if note else ""))
         head = "All checks pass." if not failed else f"{failed} of {len(commands)} checks failed."
         return head + "\n\n" + "\n\n".join(parts)
 

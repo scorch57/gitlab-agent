@@ -17,7 +17,7 @@ from ..agent.loop import TOOL_CALLING_PROBLEM
 from ..agent.tools import readonly_tools
 from ..config import Config
 from ..decisions import Decider, choice, customized, predicate
-from ..checks import REVIEW_COVERS, run_check
+from ..checks import REVIEW_COVERS, asks_for_nothing, run_check
 from ..forge.base import Forge, MergeRequest
 from ..git_ops import GitError, GitIdentity, GitWorkspace
 from ..learning import LearningStore
@@ -181,22 +181,7 @@ class ReviewWorker:
         """Indexes of the points that only note something normal or acceptable. A point is left out only on a clear answer:
         dropping a real problem would be worse than keeping a pointless remark, as a review without points approves."""
         gate = self.cfg.decisions.needs_change
-        if not (gate.enabled and points and self.decider.enabled):
-            return set()
-        result = self.decider.ask(f"# Merge request {mr.ref}: {mr.title}\n\n{(mr.description or '')[:3000]}", [predicate(
-            f"point_{i}",
-            f"A code review raised this point: «{p[:1500]}». Does it ask for something to be changed, or report something that "
-            "is wrong?",
-            true="it names a problem, a risk, something missing or something suspicious that someone should fix, decide or "
-                 "look into",
-            false="it only describes or notes something that is normal, expected or acceptable as it is, so nobody has to do "
-                  "anything") for i, p in enumerate(points)], purpose="review.needs_change", ref=mr.ref)
-        out = set()
-        for i in range(len(points)):
-            a = result.get(f"point_{i}") if result else None
-            if a is not None and a.probability is not None and not a.unusable and 1 - a.probability >= gate.threshold:
-                out.add(i)
-        return out
+        return asks_for_nothing(self.decider, gate, mr, points, "review.needs_change")
 
     def _repeats(self, mr: MergeRequest, points: list[str], earlier: list[str]) -> set[int]:
         """Indexes of the points that say the same as an earlier one of them or as one of `earlier`, also in other words."""
@@ -210,7 +195,7 @@ class ReviewWorker:
                 out.add(i)
             else:
                 unsure += [(i, j, o) for j, o in others if j not in out]
-        unsure = unsure[:30]
+        unsure = unsure[:60]
         if not (can_ask and unsure):
             return out
         result = self.decider.ask(f"# Merge request {mr.ref}: {mr.title}", [predicate(
@@ -671,8 +656,24 @@ class ReviewWorker:
         if doubts:
             still_open += [(f, ("not_confirmed", doubts[f.id])) for f, _st in settled if f.id in doubts]
             settled = [x for x in settled if x[0].id not in doubts]
-        earlier = [f.body for f, _st in still_open] + [f.body for f in unchecked]
-        again = self._repeats(mr, concerns, earlier)        # those are listed below, or already in this list
+        # Everything that will be listed is compared: threads and new line comments stay, then carried-over items, then new
+        # concerns. A point that repeats an earlier one of these is left out.
+        threads = [f.body for f, _st in still_open if f.thread] + [f.body for f in unchecked if f.thread]
+        minor = [c for c in comments if _SEVERITY_ORDER[c.severity] > _SEVERITY_ORDER["major"]]
+        if threads and minor:
+            twice = self._repeats(mr, [c.body for c in minor], threads)
+            dropped = {id(minor[i]) for i in twice}
+            if twice:
+                log.info("%s: left out %d line comment(s) that repeat an open thread", mr.ref, len(twice))
+            comments = [c for c in comments if id(c) not in dropped]
+        carried = [f for f, _st in still_open if not f.thread] + [f for f in unchecked if not f.thread]
+        n_carried = len(carried)
+        found = self._repeats(mr, [f.body for f in carried] + concerns, threads + [c.body for c in comments + overflow])
+        if gone_items := {id(carried[i]) for i in found if i < n_carried}:
+            log.info("%s: left out %d carried-over point(s) listed twice", mr.ref, len(gone_items))
+            still_open = [x for x in still_open if id(x[0]) not in gone_items]
+            unchecked = [f for f in unchecked if id(f) not in gone_items]
+        again = {i - n_carried for i in found if i >= n_carried}
         if again:
             log.info("%s: left out %d repeated point(s): %s", mr.ref, len(again),
                      " | ".join(" ".join(concerns[i].split())[:160] for i in sorted(again)))

@@ -55,6 +55,27 @@ ISSUE_ADVANCES = predicate(
     false=("the issue isn't needed for the goal, repeats or overlaps an existing issue, or is too vague to act on"))
 
 
+def asks_for_nothing(decider: Decider, gate: Any, mr: Any, points: list[str], purpose: str) -> set[int]:
+    """Indexes of the review points that only note something normal, right or acceptable. Only a clear answer counts:
+    dropping a real problem would be worse than keeping a pointless remark."""
+    if not (gate.enabled and points and decider.enabled):
+        return set()
+    result = decider.ask(f"# Merge request {mr.ref}: {mr.title}\n\n{(mr.description or '')[:3000]}", [predicate(
+        f"point_{i}",
+        f"A code review raised this point: «{p[:1500]}». Does it ask for something to be changed, or report something that "
+        "is wrong?",
+        true="it names a problem, a risk, something missing or something suspicious that someone should fix, decide or "
+             "look into",
+        false="it only describes or notes something that is normal, expected or acceptable as it is, so nobody has to do "
+              "anything") for i, p in enumerate(points)], purpose=purpose, ref=mr.ref)
+    out = set()
+    for i in range(len(points)):
+        a = result.get(f"point_{i}") if result else None
+        if a is not None and a.probability is not None and not a.unusable and 1 - a.probability >= gate.threshold:
+            out.add(i)
+    return out
+
+
 LABELS = {"review_check": "review check", "plan": "plan check", "result": "result check", "new_issues": "goal check"}
 
 

@@ -31,7 +31,9 @@ from ..agent.references import REQUEST, needs_reference
 from ..agent.tools import FINISH, GIVE_UP, builtin_tools, make_run_checks
 from ..agent.tools.base import Tool, truncate
 from ..checklist import IssueChecklist
+from ..checks import asks_for_nothing
 from ..config import Config
+from ..decisions import Decider
 from ..forge.base import Forge, Issue, Job, MergeRequest
 from ..git_ops import GitError, GitIdentity, GitWorkspace
 from ..progress import ProgressKeeper, wip_branch
@@ -50,6 +52,7 @@ from ..skills import attach_skills
 from .conflicts import CONTRADICTION, RESOLVED, resolve
 from .errors import ErrorTracker, split_errors
 from .prompts import FOLLOWUP_INSTRUCTIONS, ONE_ERROR_INSTRUCTIONS, build_followup_task
+from ..review.prompts import MARKER_RX as REVIEW_MARKER_RX
 from .source import FollowUp, followup_marker
 
 log = logging.getLogger(__name__)
@@ -76,6 +79,17 @@ GIVE_UP_PUSHBACK = (
     "again and quote the exact requirement that's unclear."
 )
 _MAX_LOGGED_JOBS = 4
+
+
+def review_points(body: str) -> list[str]:
+    """What an automated review's summary note says: its opening text and every item it lists."""
+    lines = body.splitlines()[1:]
+    end = next((i for i, l in enumerate(lines) if l.startswith(("**", "I left ", "<sub>", "---", "<!--"))), len(lines))
+    intro = " ".join(" ".join(lines[:end]).split())
+    return ([intro] if intro and intro != "(no summary)" else []) + [
+        l for l in lines[end:] if l.startswith("- ") or l.startswith("**Not reviewed:**")]
+
+
 NO_CHANGES_WITH_FEEDBACK = (
     "Not finished: reviewers raised {n} point(s), but you haven't changed any files. Assume they are right. Your "
     "workspace is exactly what was pushed: if something the description or an earlier comment mentions isn't in "
@@ -180,6 +194,7 @@ class FollowUpWorker:
         self.runner = runner
         self.state = state
         self.progress = ProgressKeeper.from_config(config)
+        self.decider = Decider(config, getattr(runner, "llm", None))
 
     # ------------------------------------------------------------------ helpers
     def _save(self, gw: GitWorkspace | None, reason: str, dry_run: bool) -> str:
@@ -224,6 +239,25 @@ class FollowUpWorker:
 
     def _upto(self, fu: FollowUp) -> int | None:
         return max((n.id for n in fu.comments), default=None)
+
+    def _nothing_asked(self, fu: FollowUp) -> bool:
+        """Whether all the feedback is from the automated reviewer and none of it asks for a change. What a person
+        wrote always counts, and so does anything the reviewer calls major or a blocker."""
+        me, points = self.forge.whoami().username, []
+        for d in fu.threads:
+            notes = [n for n in d.notes if not n.system]
+            if not notes or "automated review of `" not in notes[0].body or \
+                    any(n.author_username not in (me, notes[0].author_username) for n in notes):
+                return False
+            points.append(re.sub(r"\s*<sub>.*?</sub>\s*$", "", notes[0].body, flags=re.S).strip())
+        for c in fu.comments:
+            if not REVIEW_MARKER_RX.search(c.body):
+                return False
+            points += review_points(c.body)
+        if not points or any(re.search(r"\*\*(?:blocker|major)\*\*", p) for p in points):
+            return False
+        return len(asks_for_nothing(self.decider, self.cfg.decisions.needs_change, fu.mr, points,
+                                    "followup.needs_change")) == len(points)
 
     def _linked_issues(self, mr: MergeRequest) -> list[Issue]:
         """Issues the MR implements (several when related issues were grouped onto one branch)."""
@@ -835,6 +869,14 @@ class FollowUpWorker:
         # ---- check out the MR's existing branch
         me = self.forge.whoami()
         host = urlparse(cfg.gitlab.url).hostname or "gitlab.local"
+        praise = self._nothing_asked(fu)
+        if praise and not (failed_jobs or fu.conflict):
+            log.info("%s: the automated review asks for no change; no round needed", fu.ref)
+            self._reply_all(fu, {}, "Nothing to change here: this describes the code as it is.", dry_run)
+            self._note(fu, "### 🤖 Follow-up: nothing to change\n\nThe automated review describes the change but doesn't ask for "
+                       "anything, so I left the code as it is. If something should be different, say so in a comment.\n\n"
+                       f"{self._footer()}\n" + followup_marker(action=RESPONDED, sha=mr.sha, upto=self._upto(fu)), dry_run)
+            return FollowUpOutcome(DRY_RUN if dry_run else RESPONDED, fu.ref, mr.sha, detail="the review asks for no change")
         repo = self.forge.get_repo(mr.source_project_id or mr.project_id)
         gw = GitWorkspace(
             cfg.agent.workspace_dir / f"followup-{project_dir_name(mr.project_path)}-{mr.iid}-{int(time.time())}",
@@ -944,6 +986,7 @@ class FollowUpWorker:
         people += [n.body for d in fu.threads for n in d.notes] + [c.body for c in fu.comments]
         task += self.runner.add_references(
             ctx, tools, tasking, [t for t in people if t and "🤖" not in t], task)
+        restored = None
         previous = self.state.load_handoff(fu.ref)
         if previous:
             task += f"\n\n## Notes from the previous attempt (it ran out of budget)\n{previous}"
@@ -959,7 +1002,7 @@ class FollowUpWorker:
         verify_left = [tasking.max_verify_attempts]
 
         pushed_back = [False]
-        feedback = len(fu.threads) + len(fu.comments)
+        feedback = 0 if praise else len(fu.threads) + len(fu.comments)
         claims = {"pushed_back": False, "left": 2, "unverified": set()}
 
         def check_claims(a: dict[str, Any]) -> Control | None:
@@ -1092,7 +1135,8 @@ class FollowUpWorker:
                                    "scope": fu.describe(), "tools": list(tools), "tasking": tasking.describe(),
                                    "errors": [e.item.key for e in tracker.errors] if tracker else None})
         plan = None
-        if cfg.planning.for_followups:
+        # With re-applied work the plan is mostly carried out; planning again would start from nothing.
+        if cfg.planning.for_followups and not (restored and restored.applied):
             plan = self.runner.plan(task=task, workspace=gw.path, item=mr, tasking=tasking, planning=cfg.planning,
                                     transcript=transcript, metadata={"merge_request": mr.ref})
             if plan:

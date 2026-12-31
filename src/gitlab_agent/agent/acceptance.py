@@ -85,6 +85,7 @@ class Verdict:
     criterion: Criterion
     verdict: str
     evidence: str
+    number: int = 0
 
     def line(self) -> str:
         mark = {MET: "✅", NOT_MET: "❌"}.get(self.verdict, "❔")
@@ -127,6 +128,11 @@ _COLOUR = re.compile(r"\b(black|red|green|yellow|blue|magenta|cyan|white|orange|
 _ANSI = re.compile(r"(?:\x1b|\\x1b|\\u\{?0*1b\}?|\\033|\\e)?\[(?:[01];)?([39][0-7])m", re.I)
 
 
+# "the pipeline is green" isn't about what the program prints
+_CI_COLOUR = re.compile(r"\b(?:pipelines?|ci|builds?|tests?|jobs?)\b(?:\s+\w+){0,3}\s+(?:green|red)\b|"
+                        r"\b(?:green|red)\s+(?:pipelines?|ci|builds?|tests?|jobs?)\b", re.I)
+
+
 def colour_codes(text: str) -> dict[str, str]:
     """The basic terminal colour codes in a text and the colour each one shows: {"33": "yellow"}."""
     return {c: _BASIC[int(c[1])] for c in _ANSI.findall(text)}
@@ -147,9 +153,22 @@ def _wrong_detail(d: Any) -> str:
     return ""
 
 
+def _colours(text: str) -> set[str]:
+    return {c.lower() for c in _COLOUR.findall(text)}
+
+
+def _about_colours(v: Verdict, results: Any) -> bool:
+    """Whether a criterion is about colours, going by its text or by what the check itself wrote about it."""
+    text = v.criterion.full() + " " + v.evidence
+    for r in results if isinstance(results, list) else []:
+        if isinstance(r, dict) and str(r.get("criterion")).strip().strip("#.") == str(v.number):
+            text += " " + json.dumps(r.get("details") or "", ensure_ascii=False)
+    return bool(re.search(r"colou?r", text, re.I) or _colours(text) or colour_codes(text))
+
+
 def _colours_unchecked(asked: str, results: Any) -> list[str]:
     """Colours the issue asks for that no `details` entry compares with something the code does."""
-    wanted = list(dict.fromkeys(c.lower() for c in _COLOUR.findall(asked)))
+    wanted = list(dict.fromkeys(c.lower() for c in _COLOUR.findall(_CI_COLOUR.sub(" ", asked))))
     seen: set[str] = set()
     for r in results if isinstance(results, list) else []:
         for d in (r.get("details") if isinstance(r, dict) and isinstance(r.get("details"), list) else []):
@@ -169,14 +188,19 @@ def _explain_colours(tool: Tool) -> Tool:
     return replace(tool, handler=handler)
 
 
-def _parse(raw: Any, criteria: list[Criterion]) -> tuple[list[Verdict], str]:
-    """(verdicts in order, what is wrong with the submission or '')."""
-    found: dict[int, Verdict] = {}
+def _as_list(raw: Any) -> list[Any]:
     if isinstance(raw, str):                                    # some models send the list as text
         try:
             raw = json.loads(raw)
         except ValueError:
             raw = []
+    return raw if isinstance(raw, list) else []
+
+
+def _parse(raw: Any, criteria: list[Criterion]) -> tuple[list[Verdict], str]:
+    """(usable verdicts in order, what is wrong with the submission or '')."""
+    found: dict[int, Verdict] = {}
+    raw = _as_list(raw)
     for r in raw if isinstance(raw, list) else []:
         if not isinstance(r, dict):
             continue
@@ -193,13 +217,17 @@ def _parse(raw: Any, criteria: list[Criterion]) -> tuple[list[Verdict], str]:
             if verdict != CANNOT_CHECK and (wrong := [w for d in details if (w := _wrong_detail(d))]):
                 verdict = NOT_MET                               # its own comparison says otherwise
                 evidence = f"Not as the issue asks: {'; '.join(wrong)}. {evidence}"[:900]
-            found[n] = Verdict(criteria[n - 1], verdict, evidence)
+            found[n] = Verdict(criteria[n - 1], verdict, evidence, n)
     missing = [n for n in range(1, len(criteria) + 1) if n not in found]
+    problem = ""
     if missing:
-        return [], ("Not accepted: give every criterion a `verdict` (met, not_met or cannot_check) and `evidence` "
-                    "saying what you ran or read and what it showed. Missing or incomplete: "
-                    + ", ".join(str(n) for n in missing) + ".")
-    return [found[n] for n in sorted(found)], ""
+        problem = ("Not accepted: give every criterion a `verdict` (met, not_met or cannot_check) and `evidence` "
+                   "saying what you ran or read and what it showed. Missing or incomplete: "
+                   + ", ".join(str(n) for n in missing) + ".")
+        if found:
+            problem += (" The others are kept (" + ", ".join(str(n) for n in sorted(found)) + "): send only the missing ones, "
+                        "in one short call.")
+    return [found[n] for n in sorted(found)], problem
 
 
 def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, tasking: TaskingContext,
@@ -215,7 +243,8 @@ def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, task
     transcript = Transcript(transcript_path)
     report = Report()
     pushed_back = [False]
-    colours_asked = [False]
+    colours_asked = [0]
+    kept: dict[int, list[Any]] = {}            # criterion -> its usable entries; a later submission replaces them
     head = ctx.run(["git", "rev-parse", "HEAD"]).output.strip()
 
     def own_files() -> list[str]:
@@ -228,7 +257,13 @@ def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, task
     messages: list[dict[str, Any]] = []
 
     def on_submit(call: ToolCall) -> Control:
-        verdicts, problem = _parse(call.arguments.get("results"), criteria)
+        sent: dict[int, list[Any]] = {}
+        for r in _as_list(call.arguments.get("results")):
+            for v in _parse([r], criteria)[0]:
+                sent.setdefault(v.number, []).append(r)
+        kept.update(sent)
+        results = [r for n in sorted(kept) for r in kept[n]]
+        verdicts, problem = _parse(results, criteria)
         if problem:
             return Control(problem, False)
         met = " ".join(v.evidence for v in verdicts if v.verdict == MET)
@@ -243,15 +278,24 @@ def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, task
             return Control("Not accepted yet: you haven't " + ("run anything" if can_run else "read any file")
                            + ", so nothing shows that these criteria are met. Check them, then submit again. If there "
                              "is really nothing to run, say so in the evidence.", False)
-        open_colours = _colours_unchecked(issue.description or "", call.arguments.get("results"))
-        if open_colours and not colours_asked[0] and any(v.verdict == MET for v in verdicts):
-            colours_asked[0] = True
+        open_colours = _colours_unchecked(issue.description or "", results)
+        if open_colours and colours_asked[0] < 2 and any(v.verdict == MET for v in verdicts):
+            colours_asked[0] += 1
             return Control("Not accepted yet: the issue names colours, and your `details` don't say what the code really does for: "
                            + ", ".join(open_colours) + ". For each one find the line that sets it. Add an entry to `details` of the "
                            "criterion it belongs to: `required` quotes the issue, `actual` quotes that line of code or the escape "
                            "code (31 red, 32 green, 33 yellow, 34 blue; `.yellow()` is yellow). Another colour, also a similar "
-                           "one, doesn't match, and then the criterion is not met. Then submit all criteria again. If a colour "
-                           "word isn't about the program's output, leave it out.", False)
+                           "one, doesn't match, and then the criterion is not met. The other criteria are "
+                           "kept: submit only that one again. If a colour word isn't about the program's output, leave it out.", False)
+        # Asked twice and still not compared: a criterion about colours isn't shown to be met. Unless people asked for other
+        # colours since, which the check judges by their comments.
+        if open_colours and not _colours(" ".join([later, *(n.body for n in people)])) - _colours(issue.description or ""):
+            for v in verdicts:
+                if v.verdict == MET and _about_colours(v, results):
+                    v.verdict = NOT_MET
+                    v.evidence = (f"The issue asks for {', '.join(open_colours)}, and the check didn't show which code prints "
+                                  f"{'that colour' if len(open_colours) == 1 else 'each of those colours'}, so compare them with what the "
+                                  f"code sets. {v.evidence}")[:900]
         report.verdicts = verdicts
         return Control("Accepted.", True)
 

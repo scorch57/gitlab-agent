@@ -357,6 +357,9 @@ acceptance:
   recheck_followups: true # check again before a later round's changes are pushed
 ```
 
+**Colours have to be compared.** If the issue names a colour, the check has to say which code prints it. After two reminders without an
+answer, a criterion about colours counts as not met. (Colour words about CI, such as "the pipeline is green", don't count.)
+
 **Later rounds check again** (`recheck_followups`). When review feedback, a failed pipeline or resolved conflicts change the
 code of a merge request whose criteria were checked, all of them are checked again before the push, and unmet ones go back
 to the developer as above. If they still aren't met, nothing is pushed: the note lists them and the work is saved.
@@ -570,6 +573,7 @@ When a developer run **fails, gives up or is interrupted**, its work isn't throw
 * **The issue's branch already exists** with no merge request (for example the push worked but creating
   the merge request failed, or a person started the work). The agent continues on that branch, keeping its
   commits, and only fast-forwards it. A branch whose merge request was closed or merged isn't reused.
+* The model is shown what the re-applied work changes. A follow-up round then skips planning, as the plan is mostly carried out.
 * **Saved unfinished work** (WIP branch, or the local copy) is re-applied to the current branch as
   uncommitted changes, with a three-way merge so it survives new commits. The model is told which files
   were restored, that they're unverified, and **which commits landed on the branch since** (by whom), so it
@@ -801,7 +805,8 @@ model can call or talk its way around. Off by default (`decisions.enabled: false
 |---|---|---|---|
 | `decisions.approve` | reviewer | Is this MR safe to approve as is? (asked only when the review found nothing) | `mode: advisory` (default): approved as before; the score is logged, and with `post_advisory_scores` the summary adds a "Second opinion (advisory)" paragraph. `mode: gate`: no approval; the summary says it needs a human to approve, why, and what to do (nothing from the author); label `agent-review::needs-human` (`review.labels.held`); `review.request_reviewers_on_approve` / `mention_on_approve` are used; status `held` |
 | `decisions.resolved` | reviewer | For each thread the review calls fixed: do the changes since the last review fix it? (fixed / partly / not fixed) | The thread stays open with "🤔 Not confirmed fixed" and the score; it counts as an open item, so no approval |
-| `decisions.needs_change` | reviewer | For each minor comment, general concern and carried-over concern: does it ask for a change or report something wrong? | At least `threshold` (0.9) sure that it doesn't: the point is left out of the review and not carried over; the log lists it. Blocker and major comments are never left out, and without a usable answer the point stays |
+| `decisions.needs_change` | reviewer, developer | For each minor comment, general concern and carried-over concern: does it ask for a change or report something wrong? | At least `threshold` (0.9) sure that it doesn't: the point is left out of the review and not carried over; the log lists it. Blocker and major comments are never left out, and without a usable answer the point stays |
+| | developer | The same question about the automated review's feedback before a round starts | If none of it asks for a change, the developer replies and no round runs. A person's comment, a blocker or a major point always gets a round |
 | `decisions.same_point` | reviewer | Do two points describe the same problem in other words? | At least `threshold` (0.9) sure that they do: it is listed once. Unsure: both stay |
 | `decisions.split` | developer | Should this issue be several smaller merge requests? | One merge request, as before |
 | `decisions.review_check` | reviewer | Does this review actually cover the changes? | See "Checking each step" below |
@@ -1105,6 +1110,7 @@ instances, because `scope=all` includes every public and internal project the us
 | `runner.forbidden_paths` | `.gitlab-ci.yml`, CODEOWNERS… (example) | Changes here are discarded before commit |
 | `runner.denied_command_patterns` | push/remote/credential regexes | Shell commands the agent may not run |
 | `runner.passthrough_env` / `command_env` | – | Deliberately expose env vars to agent commands |
+| `runner.auto_format` | true | When a `verify` check that only checks formatting fails (`cargo fmt`, `black`, `isort`, `ruff format`, `prettier`), run that formatter and check again. Test files the agent hasn't touched are left alone |
 | `runner.save_progress_on_failure` | true | Push a failed or interrupted run's unfinished work to `agent/wip/…` (see [Unfinished work](#unfinished-work-is-pushed-and-picked-up-again)) |
 | `runner.resume_from_remote` | true | Before continuing, resume an existing issue branch and re-apply saved work |
 | `runner.rebase_on_push_rejection` | true | Replay onto commits pushed meanwhile instead of failing the push |

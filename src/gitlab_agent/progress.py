@@ -30,6 +30,7 @@ from .git_ops import GitError, GitIdentity, GitWorkspace
 
 log = logging.getLogger(__name__)
 
+MAX_DIFF_CHARS = 12_000
 BASE_TRAILER = "Progress-Base"
 _BASE_RX = re.compile(rf"^{BASE_TRAILER}: ([0-9a-f]{{7,40}})$", re.M)
 
@@ -63,6 +64,7 @@ class Restored:
     saved_at: str = ""
     remote_changes: list[str] = field(default_factory=list)   # commits on the branch since the save
     error: str = ""
+    diff: str = ""              # what was re-applied
 
     def context(self) -> str:
         """The section added to the model's task."""
@@ -74,6 +76,11 @@ class Restored:
                          + ", ".join(f"`{f}`" for f in self.files[:40]) + (" …" if len(self.files) > 40 else "")
                          + ". They are unverified: read them, keep what is right, fix what isn't, and finish the "
                          "task. Don't start over unless they're wrong.")
+            if self.diff.strip():
+                cut = len(self.diff) > MAX_DIFF_CHARS
+                lines += ["", "What they change compared with the branch" + (" (shortened; `git_diff` shows all of it)" if cut
+                                                                            else "") + ". A request may already be done by them:",
+                          "~~~~diff", self.diff[:MAX_DIFF_CHARS].rstrip("\n"), "~~~~"]
         else:
             lines.append(f"The previous attempt left unfinished changes{when} on {self.source}, but they no longer "
                          f"apply to the current code ({self.error[:300]}), so you are starting from the current "
@@ -212,7 +219,8 @@ class ProgressKeeper:
                             error=(problem.splitlines() or ["conflicts"])[-1])
         gw.git("reset", "-q")         # leave the changes unstaged, like the model's own edits
         log.info("Restored unfinished work for %s from %s (%d files)", key, source, len(files))
-        return Restored(source, files, applied=True, saved_at=saved_at, remote_changes=remote_changes)
+        return Restored(source, files, applied=True, saved_at=saved_at, remote_changes=remote_changes,
+                        diff=patch.decode(errors="replace"))
 
     # ------------------------------------------------------------------ clear
     def clear(self, gw: GitWorkspace | None, *, key: str, url: str | None, branch: str) -> None:

@@ -230,6 +230,8 @@ class RunnerSection(BaseModel):
     existing_test_policy: Literal["additive", "strict"] = "additive"
     # Files treated as test files, for languages whose test functions aren't parsed (Rust, Python and Go are):
     # in these, existing lines may not be removed or changed. Matched against the path and the file name.
+    # A failing formatter check (cargo fmt, black, isort, ruff format, prettier) runs the formatter and checks again.
+    auto_format: bool = True
     test_file_patterns: list[str] = Field(default_factory=lambda: [
         "tests/*", "test/*", "spec/*", "*/tests/*", "*/test/*", "*/__tests__/*", "*_test.*", "test_*.*",
         "*.test.*", "*.spec.*", "*Test.java", "*Tests.java", "*Test.kt", "*Tests.cs"])
@@ -630,6 +632,7 @@ class DecisionsSection(BaseModel):
     log: bool = True                      # every decision -> <state_dir>/decisions.jsonl (for checking thresholds)
     approve: ApproveGate = Field(default_factory=ApproveGate)       # reviewer: second check before approving
     resolved: DecisionGate = Field(default_factory=DecisionGate)    # reviewer: confirm "fixed" before resolving
+    # developer: answer automated feedback that asks for no change without a round of work (`needs_change`, too).
     # reviewer: leave out points that ask for no change ("X needs Y installed, which is standard"). `threshold` is how sure
     # the check has to be that nothing is asked for; without a usable answer the point stays.
     needs_change: DecisionGate = Field(default_factory=lambda: DecisionGate(threshold=0.9))

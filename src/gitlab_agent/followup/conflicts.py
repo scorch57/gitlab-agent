@@ -50,7 +50,7 @@ place, such as each adding an argument, an import, a dependency or a function. T
 `f(a)`, `f(a, b)` on one side and `f(a, c)` on the other become `f(a, b, c)`, and every caller fits that.
 - If one side renamed, moved or rewrote something the other uses, apply the other side's change to the new form.
 - Never drop a side's work to make the conflict go away. Don't weaken or remove tests.
-- Remove every marker line. Then run the checks and fix what the merge broke. Change nothing that has no part in this.
+- Remove every marker line. Then run the checks and fix what the merge broke, with small edits. Change nothing that has no part in this.
 - Don't run `git merge`, `git commit`, `git checkout`, `git reset` or `git stash`; the merge is committed for you.
 
 Then call `merge_done`. Call `report_contradiction` only if the two sides follow **instructions that can't both be followed**, \

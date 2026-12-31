@@ -25,6 +25,7 @@ from .claims import missing_mentions
 from .references import REQUEST, ReferenceBook, literals, needs_reference
 from .repetition import find_repetition
 from .prompts import build_permission_section, build_system_prompt, build_task_message
+from .tools.formatters import STATE as AUTO_FORMAT, run_check
 from .tools import (FINISH, GIVE_UP, Tool, ToolContext, ToolError, builtin_tools, make_checklist_tool, make_run_checks,
                     readonly_tools,
                     tasking_tools)
@@ -348,6 +349,8 @@ class AgentRunner:
             env=scrubbed_env(self.cfg.passthrough_env, {**self.cfg.command_env, **tasking.env}),
             command_timeout=self.cfg.command_timeout_seconds,
             max_output_chars=self.cfg.max_tool_output_chars,
+            state={AUTO_FORMAT: self.cfg.test_file_patterns if self.cfg.protect_existing_tests else []}
+            if self.cfg.auto_format else {},
         )
 
     def add_references(self, ctx: ToolContext, tools: dict[str, Tool], tasking: TaskingContext, sources: list[str],
@@ -505,6 +508,7 @@ class AgentRunner:
         seen: dict[tuple[str, str, str], int] = {}  # (tool, args, output) -> times seen
         warned_repeats: set[tuple[str, str, str]] = set()
         error_streak = 0
+        refused: dict[str, int] = {}    # file -> edits in a row whose old text wasn't in it
         lost = reads = 0                # replies lost without a tool call; new reads since the last of them
         cut_offs: dict[str, int] = {}   # tool -> cut off at the output limit since it last worked
         loops: dict[str, int] = {}      # the same, for those that were repeating themselves
@@ -638,6 +642,12 @@ class AgentRunner:
                     if seen[key] >= self.cfg.repeat_warning_threshold:
                         repeat_hits.append((call.name, seen[key]))
                     error_streak = error_streak + 1 if output.startswith("Error") else 0
+                    if call.name in ("edit_file", "write_file") and isinstance(call.arguments, dict):
+                        file = str(call.arguments.get("path"))
+                        if "old_string was not found" in output[:200]:
+                            refused[file] = refused.get(file, 0) + 1
+                        elif not output.startswith("Error"):
+                            refused.pop(file, None)
             if done:
                 result.status = DONE
                 break
@@ -674,6 +684,12 @@ class AgentRunner:
                           "each time, so repeating it won't help. If an edit can't find its text, the change may "
                           "already be done or the file differs from what you think: re-read the relevant lines, "
                           "run the checks, and try a different approach. Otherwise finish or give up.", "repeat")
+            elif (file := next((f for f, n in refused.items() if n == self.cfg.repeat_warning_threshold), None)) and \
+                    output.startswith("Error"):
+                steer(f"{refused[file]} edits of `{file}` in a row were refused, because their old text isn't in the file. Don't "
+                      "send another variation. Read the lines you want to change, then replace only those few lines, or "
+                      "overwrite the file with `write_file`. If only the formatting is wrong, run the project's formatter.",
+                      "refused_edits")
             elif error_streak >= self.cfg.consecutive_error_warning:
                 steer(f"Your last {error_streak} tool calls all failed. Stop and re-read the errors carefully. "
                       "Re-read the files you're editing and run the checks before trying again.", "errors")
@@ -706,8 +722,8 @@ class AgentRunner:
     def run_verify(self, ctx: ToolContext, commands: list[str]) -> tuple[bool, str]:
         reports = []
         for cmd in commands:
-            res = ctx.run(cmd)
-            reports.append(f"$ {cmd}\n{res.render()}")
+            res, note = run_check(ctx, cmd)
+            reports.append(f"$ {cmd}\n{res.render()}" + (f"\n{note}" if note else ""))
             if res.exit_code != 0:
                 return False, "\n\n".join(reports)
         return True, "\n\n".join(reports)
