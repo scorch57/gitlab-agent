@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
+from gitlab_agent.agent.loop import repeat_text
 from gitlab_agent.agent.tools.base import ToolContext
 from gitlab_agent.agent.tools.builtin import make_run_checks
 from gitlab_agent.agent.tools.formatters import STATE, fixer, run_check
-from gitlab_agent.followup.worker import review_points
+from gitlab_agent.followup.worker import count_points, review_points, suggestions_of
 
 from .fakes import git
 from .test_acceptance import FIX, ISSUE, LOOK, RIGHT, checks, verdicts
 from .test_decisions import ON, answers, questions_of
 from .test_edits import edit
 from .test_followup import agent_mr
-from .test_monitoring_fixes import GOOD, same
+from .test_grouping import green
+from .test_monitoring_fixes import GOOD, opened, same  # noqa: F401  (opened is a fixture)
 from .test_progress import FINISH, fail_once, retry, task_text
 from .test_review import gl, push_branch, reviewer  # noqa: F401  (gl is a fixture)
 from .test_review_complete import CALC, calc_mr, comment, submit
@@ -217,3 +221,101 @@ def test_restored_work_is_shown(build, gitlab):
     o, llm, _ = retry(build, gitlab, [[FINISH]])
     task = task_text(llm)
     assert o.status == "mr_opened" and "~~~~diff" in task and "+def greet(name):" in task
+
+
+# ---------------------------------------------------------------------------------- the same failing command again and again
+BROKEN = ("[exit code 101]\n   Compiling x v0.1.0\nerror[E0599]: no method named `orange` found for struct `String`\n"
+          "  --> src/bin/dh_tool.rs:93:47")
+
+
+def test_a_repeated_failing_command_is_answered_with_its_error():
+    text = repeat_text("run_command", 3, BROKEN)
+    assert "identical `run_command` call 3 times" in text and "`orange`" in text and "dh_tool.rs:93:47" in text
+    assert "Compiling" not in text and "find its text" not in text
+    assert "find its text" in repeat_text("edit_file", 3, "Error: old_string was not found")
+
+
+def same_command(n):
+    return [[("run_command", {"command": "cat missing.txt"})]] * n
+
+
+def test_a_command_that_cannot_change_is_stopped_early(build, gitlab):
+    gitlab.add_issue(1, 1, "Greeting", "Add greet().")
+    service, *_, llm = build(same_command(20), runner__repeat_stop_threshold=15)
+    (o,) = service.run_once()
+    assert "repeated the same `run_command` call 6 times" in o.detail
+    assert sum("identical `run_command` call" in t for t in {*told(llm)}) == 2                 # at 3 and at 5
+
+
+def test_changes_in_between_start_that_count_again(build, gitlab):
+    gitlab.add_issue(1, 1, "Greeting", "Add greet().")
+    script = [turn for i in range(8) for turn in (write("greet.py", RIGHT + f"# {i}\n"), same_command(1)[0])]
+    service, *_ = build(script + [finish("Greets")], runner__repeat_stop_threshold=15)
+    assert service.run_once()[0].status == "mr_opened"
+
+
+# ---------------------------------------------------------------------------------- planning small rounds, long replies
+def plan_for(build, gitlab, tmp_path, points, **extra):
+    mr = agent_mr(gitlab, tmp_path, pipeline="success", jobs=[])
+    for i in range(points):
+        gitlab.add_thread(mr, gitlab.alice, f"Point {i}.")
+    service, *_, llm = build([finish("Looked.")] * 8, planning__model="planner-xl", **extra)
+    service.run_once()
+    return any(r["model"] == "planner-xl" for r in llm.requests)
+
+
+@pytest.mark.parametrize("points, extra, planned", [(1, {}, False), (4, {}, False), (5, {}, True),
+                                                    (1, {"planning__followup_min_points": 1}, True)])
+def test_small_review_rounds_are_not_planned(build, gitlab, tmp_path, points, extra, planned):
+    assert plan_for(build, gitlab, tmp_path, points, **extra) is planned
+
+
+def test_an_automated_summary_counts_by_its_items():
+    note = SimpleNamespace(body=SUMMARY.format(sha="a" * 40).replace("I left 1", "**General concerns**\n- One.\n- Two.\n\nI left 1"))
+    assert count_points([], [note, SimpleNamespace(body="Why?")]) == 3
+    assert suggestions_of([], [note, SimpleNamespace(body="Why?")]) == "- One.\n- Two."
+
+
+def test_replies_of_the_acceptance_check_are_limited(build, gitlab):
+    gitlab.add_issue(1, 1, "Greeting", ISSUE)
+    service, *_, llm = build(GOOD + [LOOK, verdicts("met", "met")], acceptance__max_reply_tokens=4000)
+    service.run_once()
+    assert checks(llm)[0]["max_tokens"] == 4000 and llm.requests[0].get("max_tokens") != 4000
+
+
+# ---------------------------------------------------------------------------------- suggestions that go against the issue
+def suggested(gitlab, mr):
+    gitlab.refresh_mr(mr)
+    green(gitlab, mr)
+    body = f"**minor**: Stop when the name is long.\n\n<sub>🤖 automated review of `{mr['sha'][:8]}`</sub>"
+    mr["discussions"].append({"id": "d1", "notes": [gitlab.note(gitlab.alice, body, resolvable=True)]})
+
+
+DONE = [("finish", {"summary": "Checked.", "commit_message": "fix: names", "pipeline_assessment": "not_applicable"})]
+
+
+def doubts(*found):
+    """The decision model finds the first changes going against the issue, as given; every other answer is no."""
+    left = list(found)
+    return lambda req: answers(**{q["name"]: 0.99 if q["name"] == "fewer_results" and left and left.pop(0) else 0.02
+                                  for q in questions_of(req)})(req)
+
+
+@pytest.mark.parametrize("found, flagged", [((True, False), False), ((True, True), True)])
+def test_a_suggestion_that_goes_against_the_issue_goes_back_once(build, gitlab, opened, found, flagged):
+    opened["notes"].clear()
+    suggested(gitlab, opened)
+    service, *_, llm = build([write("greet.py", RIGHT + "# stops\n"), DONE, write("greet.py", RIGHT + "# error\n"), DONE,
+                              LOOK, verdicts("met", "met")], **ON, decisions__needs_change={"enabled": False})
+    llm.decide = doubts(*found)
+    (o,) = service.run_once()
+    assert o.status == "fixed", o.detail
+    assert any("than the issue asks for, for example by stopping early" in t for t in told(llm)) and len(checks(llm)) == 1
+    assert ("Please look at this change" in opened["notes"][-1]["body"]) is flagged
+
+
+def test_what_a_person_asks_for_is_not_held_against_the_issue(build, gitlab, opened):
+    service, *_, llm = build([write("greet.py", RIGHT + "# x\n"), DONE, LOOK, verdicts("met", "met")], **ON)
+    llm.decide = doubts(True)
+    (o,) = service.run_once()
+    assert o.status == "fixed" and not any("by stopping early" in t for t in told(llm))

@@ -55,7 +55,7 @@ COVERAGE_PUSHBACK = (
 FINAL_CHECK = (
     "Before this review is posted: you've reported {n} item(s). Go through the changed files once more. Is there "
     "anything you would raise on a later review of this merge request? Raise it now: anything you leave for "
-    "later costs another round of fixes. Call `submit_review` again with only the additional items, or with "
+    "later costs another round of fixes. Only faults count: don't add items to confirm that something is right. Call `submit_review` again with only the additional items, or with "
     "empty lists if there's nothing more. What you already submitted is kept."
 )
 

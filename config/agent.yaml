@@ -107,6 +107,7 @@ followup:                   # keep working the merge requests this agent opened
   update_from_base: true               # stacked and failing: first merge newer commits of the branch below
   resolve_conflicts: true              # GitLab can't merge it into its target: merge the target in and resolve that
   conflict_max_idle_days: 7            # not for merge requests nobody touched for this long (0 = no limit)
+  rebase_on_request: true              # "rebase this now that the one below is merged" in a comment: done as its own task
   max_automated_review_rounds: 3       # rounds of answering the reviewer agent per merge request; then a person decides (0 = no limit)
   push_partial_progress: true          # out of budget but checks improved: push a WIP commit
   challenge_first_give_up: true        # don't accept 'can't fix my own build errors' on the first try
@@ -120,6 +121,7 @@ acceptance:                 # before a request is opened, a separate session che
   enabled: true             # issues without criteria are not affected
   max_fix_rounds: 3         # unmet criteria go back to the developer this often, then the issue fails without a request
   max_iterations: 60        # tool-calling turns for one check
+  max_reply_tokens: 6000    # output limit per reply of the check
   model: null               # null = the developer's model
   recheck_followups: true   # check them again before a later round's changes are pushed
 
@@ -136,6 +138,7 @@ runner:
   budget_warning_fractions: [0.75, 0.9] # tell the model how much budget is left
   repeat_warning_threshold: 3           # identical tool call + result this often: warn
   repeat_stop_threshold: 5              # ...this often: end the round as stuck (with a hand-off note)
+  repeat_stop_unchanged: 6              # ...or this often with nothing changed or newly run in between
   loop_stop_threshold: 3                # replies lost to repetition or the output limit: end the round after this many
   consecutive_error_warning: 6
   handoff_on_exhaustion: true           # out of budget/stuck: write a hand-off note for humans and the next try
@@ -169,6 +172,7 @@ planning:                   # optional: a separate planning model (read-only exp
   model: null               # e.g. planner-large; null = no planning step. Per project: `planner_model:` in config.yaml
   for_issues: true          # plan before working a new issue
   for_followups: true       # plan before each follow-up round on a merge request
+  followup_min_points: 5    # rounds with only review feedback: plan from this many points on
   max_iterations: 15        # planner budget (read-only tool calls)
   max_plan_chars: 8000
   max_runtime_minutes: 15   # past this the work goes ahead without a plan

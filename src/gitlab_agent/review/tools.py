@@ -52,14 +52,15 @@ SUBMIT_REVIEW_TOOL = Tool(
             "summary": {"type": "string", "description": "2-6 sentence overall assessment for the human reviewer"},
             "comments": {
                 "type": "array",
-                "description": "Concerns about specific changed lines",
+                "description": "Faults on specific changed lines. Empty if you found none",
                 "items": {
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "File path (new path for renames)"},
                         "line": {"type": "integer", "description": "Line number in the new version of the file"},
                         "severity": {"type": "string", "enum": ["blocker", "major", "minor", "question"]},
-                        "body": {"type": "string", "description": "What is wrong and what to do about it"},
+                        "body": {"type": "string", "description": "What is wrong, in which case, and what to do about it. "
+                                                                   "Never for what is right: put that in `summary`"},
                     },
                     "required": ["path", "line", "body"],
                 },

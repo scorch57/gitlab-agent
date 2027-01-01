@@ -72,3 +72,15 @@ def test_an_old_note_is_not_carried_over_as_still_open(build, gl, tmp_path):
     (o,) = service.run_once()
     body = mr["notes"][-1]["body"]
     assert o.status == "approved" and "cargo" not in body and "still open" not in body
+
+
+def test_praise_never_becomes_a_thread(build, gl, tmp_path):
+    """!16: "The code correctly implements the requirements" was posted as a minor comment and held up the approval."""
+    praise = "The code correctly implements the requirements. Tests cover all these scenarios."
+    mr = calc_mr(gl, tmp_path, {"calc.py": FIXED})
+    service, *_, llm = reviewer(build, [submit(comments=[comment(2, praise, severity="minor")])] * 2, **ON)
+    llm.decide = lambda req: answers(**FINE, **{q["name"]: 0.02 for q in questions_of(req) if q["name"].startswith("point_")})(req)
+    (o,) = service.run_once()
+    assert o.status == "approved" and not mr["discussions"]
+    system = llm.requests[0]["messages"][0]["content"]
+    assert "never use one to say that the code is correct" in system and "never use one" in system

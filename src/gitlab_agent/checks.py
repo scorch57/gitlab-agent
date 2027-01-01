@@ -56,24 +56,44 @@ ISSUE_ADVANCES = predicate(
 
 
 def asks_for_nothing(decider: Decider, gate: Any, mr: Any, points: list[str], purpose: str) -> set[int]:
-    """Indexes of the review points that only note something normal, right or acceptable. Only a clear answer counts:
+    """Indexes of the review points that name no fault: praise, notes, and "this is correct, but consider ...". Only a clear answer counts:
     dropping a real problem would be worse than keeping a pointless remark."""
     if not (gate.enabled and points and decider.enabled):
         return set()
     result = decider.ask(f"# Merge request {mr.ref}: {mr.title}\n\n{(mr.description or '')[:3000]}", [predicate(
         f"point_{i}",
-        f"A code review raised this point: «{p[:1500]}». Does it ask for something to be changed, or report something that "
-        "is wrong?",
-        true="it names a problem, a risk, something missing or something suspicious that someone should fix, decide or "
-             "look into",
-        false="it only describes or notes something that is normal, expected or acceptable as it is, so nobody has to do "
-              "anything") for i, p in enumerate(points)], purpose=purpose, ref=mr.ref)
+        f"A code review raised this point: «{p[:1500]}». Does it name something that is actually wrong, missing or risky in the "
+        "code as it is?",
+        true="it says what goes wrong, is missing, insecure, untested or not as asked, and in which case, even if politely "
+             "worded",
+        false="it says the code is right or works, praises or describes it, only wonders whether something might be a problem "
+              "or might be needed ('is correct, but consider whether ...') without naming a case where it goes wrong, or only "
+              "prefers another way to write the same thing") for i, p in enumerate(points)], purpose=purpose, ref=mr.ref)
     out = set()
     for i in range(len(points)):
         a = result.get(f"point_{i}") if result else None
         if a is not None and a.probability is not None and not a.unusable and 1 - a.probability >= gate.threshold:
             out.add(i)
     return out
+
+
+def quietly_changes_results(decider: Decider, gate: Any, ref: str, issue: Any, diff: str, people: str = "") -> bool:
+    """Whether a change made for an automated reviewer's suggestion quietly gives users fewer or other results than the issue
+    promises. Such a suggestion can sound sensible, and the criteria's examples often don't reach the case it changes."""
+    if not (gate.enabled and decider.enabled and diff.strip()):
+        return False
+    text = f"# Issue: {issue.title}\n\n{(issue.description or '')[:8000]}\n\n"
+    if people:
+        text += f"# What people asked for since (this counts like the issue)\n\n{people[:3000]}\n\n"
+    result = decider.ask(text + f"# The change\n\n```diff\n{diff[:8000]}\n```", [predicate(
+        "fewer_results",
+        "Look at every condition, limit or early exit this change adds. When one takes effect, does the user get fewer or other "
+        "results than the issue promises, without an error message?",
+        true="the change adds a `break`, `return`, clamp, default or skip that quietly changes the result",
+        false="it adds no such thing, or the program then prints an error and exits non-zero")],
+        purpose="followup.keeps_to_issue", ref=ref)
+    a = result.get("fewer_results") if result else None
+    return bool(a is not None and a.probability is not None and not a.unusable and a.probability >= gate.threshold)
 
 
 LABELS = {"review_check": "review check", "plan": "plan check", "result": "result check", "new_issues": "goal check"}

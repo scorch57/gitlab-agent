@@ -57,7 +57,25 @@ NO_CALL_NUDGE = (
     "think it all through in one response. Decide on one small next step and make one short tool call now{or_submit}."
 )
 WRITING_TOOLS = {"write_file", "edit_file", "delete_file", "run_command", "commit_fix"}   # these move the work forward
+_FAILED_COMMAND = re.compile(r"\[exit code (?!0\])")
 _READS_THAT_COUNT = 10   # or this many new reads and searches in a row
+
+
+_ERROR_LINES = (re.compile(r"\berror\b|\bpanicked\b|Traceback|Exception", re.I), re.compile(r"\bfailed\b|\bnot found\b", re.I))
+
+
+def repeat_text(name: str, times: int, output: str) -> str:
+    """What to say about a call that keeps giving the same result, with the error it keeps giving."""
+    text = f"You have made the identical `{name}` call {times} times and got the same result each time, so repeating it won't help. "
+    lines = output.splitlines()
+    at = next((i for rx in _ERROR_LINES for i, l in enumerate(lines) if rx.search(l)), None)
+    if name in ("run_command", "run_checks") and at is not None:
+        return text + ("It will fail the same way until you change the cause. This is what it reports:\n\n```\n"
+                       + "\n".join(lines[at:at + 12])[:1000] + "\n```\n\nDon't run it again now. Open the file it names at that "
+                       "line and change it with an edit. If it says that a function, method or name doesn't exist, use one that "
+                       "does, or do it another way without it. Then run the checks.")
+    return text + ("If an edit can't find its text, the change may already be done or the file differs from what you think: "
+                   "re-read the relevant lines, run the checks, and try a different approach. Otherwise finish or give up.")
 
 
 def truncated_nudge(tools: Any, controls: Any) -> str:
@@ -506,7 +524,7 @@ class AgentRunner:
         warn_at = sorted({max(1, int(max_iterations * f)) for f in self.cfg.budget_warning_fractions
                           if 0 < f < 1})
         seen: dict[tuple[str, str, str], int] = {}  # (tool, args, output) -> times seen
-        warned_repeats: set[tuple[str, str, str]] = set()
+        unchanged: dict[tuple[str, str, str], int] = {}   # the same, since something was last changed or newly run
         error_streak = 0
         refused: dict[str, int] = {}    # file -> edits in a row whose old text wasn't in it
         lost = reads = 0                # replies lost without a tool call; new reads since the last of them
@@ -600,7 +618,7 @@ class AgentRunner:
                 messages[-1] = turn.as_message()
 
             done = False
-            repeat_hits: list[tuple[str, int]] = []
+            repeat_hits: list[tuple[str, int, int, str]] = []   # tool, times seen, times unchanged, output
             for call in turn.tool_calls:
                 if done:
                     output = "Skipped: the run is already complete."
@@ -639,8 +657,12 @@ class AgentRunner:
                         reads += 1
                         if call.name in WRITING_TOOLS or reads >= _READS_THAT_COUNT:
                             lost = 0      # really moving again; one more search between two lost replies isn't
+                    if seen[key] == 1 and call.name in WRITING_TOOLS and not output.startswith("Error") and \
+                            not (call.name == "run_command" and _FAILED_COMMAND.match(output)):
+                        unchanged.clear()
+                    unchanged[key] = unchanged.get(key, 0) + 1
                     if seen[key] >= self.cfg.repeat_warning_threshold:
-                        repeat_hits.append((call.name, seen[key]))
+                        repeat_hits.append((call.name, seen[key], unchanged[key], output))
                     error_streak = error_streak + 1 if output.startswith("Error") else 0
                     if call.name in ("edit_file", "write_file") and isinstance(call.arguments, dict):
                         file = str(call.arguments.get("path"))
@@ -672,18 +694,16 @@ class AgentRunner:
                                  "writing too much in one call; split the task into smaller parts or raise the limit")
                 break
             worst = max(repeat_hits, key=lambda h: h[1], default=None)
-            if worst and worst[1] >= self.cfg.repeat_stop_threshold:
+            still = max(repeat_hits, key=lambda h: h[2], default=None)
+            if still and still[2] >= self.cfg.repeat_stop_unchanged:
+                worst = still
+            if worst and (worst[1] >= self.cfg.repeat_stop_threshold or worst is still and still[2] >= self.cfg.repeat_stop_unchanged):
                 result.status = STUCK
                 result.detail = (f"Stuck: repeated the same `{worst[0]}` call {worst[1]} times with the same result")
                 break
-            if worst:
-                key_marker = next(k for k, v in seen.items() if k[0] == worst[0] and v == worst[1])
-                if key_marker not in warned_repeats:
-                    warned_repeats.add(key_marker)
-                    steer(f"You have made the identical `{worst[0]}` call {worst[1]} times and got the same result "
-                          "each time, so repeating it won't help. If an edit can't find its text, the change may "
-                          "already be done or the file differs from what you think: re-read the relevant lines, "
-                          "run the checks, and try a different approach. Otherwise finish or give up.", "repeat")
+            if worst:                      # at the threshold and at every second repeat after it
+                if (worst[1] - self.cfg.repeat_warning_threshold) % 2 == 0:
+                    steer(repeat_text(worst[0], worst[1], worst[3]), "repeat")
             elif (file := next((f for f, n in refused.items() if n == self.cfg.repeat_warning_threshold), None)) and \
                     output.startswith("Error"):
                 steer(f"{refused[file]} edits of `{file}` in a row were refused, because their old text isn't in the file. Don't "

@@ -27,6 +27,9 @@ deserialization, overly broad permissions.
 - Risky areas: data migrations, concurrency, resource leaks, breaking public API or config changes.
 - Mismatches between what the description says and what the diff does.
 
+A comment opens a thread that holds up the merge request until someone answers it, so never use one to say that the code is \
+correct, meets the requirements or is well tested: that belongs in `summary`.
+
 Do not comment on formatting or style that linters handle, naming preferences, code outside this diff, \
 or speculative "you might consider" ideas. If you're unsure whether something is a real problem, read \
 the surrounding code before raising it. Fewer, accurate comments beat many weak ones.
@@ -71,6 +74,10 @@ blocking finding.
 it closes) says that the diff doesn't actually do.
 - Risky areas: data migrations, concurrency, resource leaks, breaking public API or config changes.
 - Documentation, comments or error messages that the change makes wrong.
+
+Every comment opens a thread that holds up the merge request until someone answers it. So never use one to say that the \
+code is correct, meets the requirements or is well tested (that belongs in `summary`), and don't write "this is correct, but \
+consider ...": name the case in which it goes wrong, or leave it out. No comments at all is a good review of good code.
 
 Do not comment on formatting or style that linters handle, naming preferences, code this merge request doesn't \
 touch, or vague "you might consider" ideas. Every item must be a real problem with a concrete fix. Leave out \

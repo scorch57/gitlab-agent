@@ -109,6 +109,8 @@ class GitWorkspace:
         self.branch: str | None = None
         self.base_sha: str | None = None
         self.pushed_sha: str | None = None   # last commit pushed to the branch by this workspace
+        self._rebase: tuple[str, str, str] = ('', '', '')    # (old tip, target, start) while one is in progress
+        self.replaces: str | None = None     # after a rebase: the commit the remote branch must still be at to be replaced
 
     # ------------------------------------------------------------------ plumbing
     @staticmethod
@@ -283,6 +285,77 @@ class GitWorkspace:
         self.git("merge-base", "--is-ancestor", "refs/agent/target", "HEAD")     # raises unless it really is that merge
         return self.git("rev-parse", "HEAD")
 
+    # ------------------------------------------------------------------ rebase
+    def own_work_start(self, url: str, target_branch: str, merged: list[int]) -> tuple[str, int | None]:
+        """(commit after which this branch's own work starts, the merge request below it or None).
+
+        Usually that is where the branch left `target_branch`. If it was stacked on a merge request that has been merged since
+        (one of `merged`), it is the last commit taken from that one: after a squash merge the target has the same work as a
+        different commit, so git alone would count the lower merge request's commits as this one's."""
+        self.git("fetch", "--no-tags", url, f"+refs/heads/{target_branch}:refs/agent/target", authenticated=True)
+        best, below = self.git("merge-base", "refs/agent/target", "HEAD"), None
+        left = int(self.git("rev-list", "--count", f"{best}..HEAD"))
+        for iid in merged:
+            try:
+                self.git("fetch", "--no-tags", url, f"+refs/merge-requests/{iid}/head:refs/agent/below", authenticated=True)
+                start = self.git("merge-base", "refs/agent/below", "HEAD")
+            except GitError:
+                continue                        # no longer there, or no common history
+            n = int(self.git("rev-list", "--count", f"{start}..HEAD"))
+            if n < left:
+                best, left, below = start, n, iid
+        return best, below
+
+    def start_rebase(self, start: str, target_branch: str) -> list[str]:
+        """Put what this branch changed since `start` on top of the target (fetched by `own_work_start`). Returns the files
+        that conflict; then a merge is in progress. End it with `finish_rebase` or `abort_rebase`.
+
+        Both sides are first written as one commit on `start`, so git compares them with what they really have in common."""
+        old, onto = self.git("rev-parse", "HEAD"), self.git("rev-parse", "refs/agent/target")
+        ours = self.git("commit-tree", "HEAD^{tree}", "-p", start, "-m", f"{self.branch}")
+        theirs = self.git("commit-tree", f"{onto}^{{tree}}", "-p", start, "-m", target_branch)
+        self._rebase = (old, onto, start)
+        self.git("update-ref", "refs/agent/target", theirs)
+        try:
+            self.git("reset", "-q", "--hard", ours)
+            return self.merge_target(target_branch)
+        except GitError:
+            self.abort_rebase()
+            raise
+
+    def finish_rebase(self, message: str) -> bool:
+        """Commit the result on the target; `push` then replaces the branch. The branch's own commits are kept if replaying
+        them gives the same files, otherwise the result is one commit. False if nothing of its own is left."""
+        old, onto, start = self._rebase
+        resolved = self.merging()
+        if resolved:
+            self.git("add", "-A")
+            self.git("commit", "--no-verify", "-m", "rebase")
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        self.git("update-ref", "refs/agent/target", onto)
+        if tree == self.git("rev-parse", f"{onto}^{{tree}}"):
+            self.abort_rebase()
+            return False
+        kept = False
+        if not resolved:
+            self.git("reset", "-q", "--hard", old)
+            proc = subprocess.run(["git", "-c", "core.hooksPath=.git/hooks", "rebase", "--onto", onto, start],
+                                  cwd=self.path, env=self._env(False), capture_output=True, text=True)
+            if proc.returncode != 0:
+                self.git("rebase", "--abort", check=False)
+            kept = proc.returncode == 0 and self.git("rev-parse", "HEAD^{tree}") == tree
+        if not kept:
+            self.git("reset", "-q", "--hard", self.git("commit-tree", tree, "-p", onto, "-m", message))
+        self.base_sha, self.replaces = onto, old
+        return True
+
+    def abort_rebase(self) -> None:
+        """Back to the branch as it was before `start_rebase`."""
+        old, onto, _start = self._rebase
+        self.abort_merge()
+        self.git("update-ref", "refs/agent/target", onto)
+        self.git("reset", "-q", "--hard", old)
+
     def merge_base_with(self, url: str, target_branch: str) -> str | None:
         """The commit this branch forked from `target_branch` (fetched from `url`), or None if unknown."""
         try:
@@ -391,6 +464,9 @@ class GitWorkspace:
         that is rejected because the branch moved on the remote fetches the remote branch, replays
         this run's new commits on top of it and pushes again; if they conflict, nothing is pushed
         and GitError is raised. Returns a description of what was replayed, or None.
+
+        After a rebase the branch has to be replaced, which is only done while it is still at the commit
+        that was rebased (``replaces``): commits pushed meanwhile make the push fail instead.
         """
         self.verify_before_push()
         assert self.branch is not None
@@ -398,10 +474,11 @@ class GitWorkspace:
         # to an explicit URL.
         self.install_guard_hook()
         refspec = f"{'+' if force else ''}HEAD:refs/heads/{self.branch}"
+        lease = [f"--force-with-lease=refs/heads/{self.branch}:{self.replaces}"] if self.replaces and not force else []
         try:
-            self.git("push", "--porcelain", url, refspec, authenticated=True)
+            self.git("push", "--porcelain", *lease, url, refspec, authenticated=True)
         except GitError as exc:
-            if force or not rebase_on_reject or not _REJECTED_RX.search(str(exc)):
+            if force or lease or not rebase_on_reject or not _REJECTED_RX.search(str(exc)):
                 raise
             note = self.rebase_onto_remote(url, self.branch)
             self.verify_before_push()
@@ -409,7 +486,7 @@ class GitWorkspace:
             self.pushed_sha = self.git("rev-parse", "HEAD")
             log.info("Pushed %s after replaying onto the remote branch (%s)", self.branch, note)
             return note
-        self.pushed_sha = self.git("rev-parse", "HEAD")
+        self.pushed_sha, self.replaces = self.git("rev-parse", "HEAD"), None
         log.info("Pushed %s", self.branch)
         return None
 

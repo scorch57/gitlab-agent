@@ -33,6 +33,10 @@ written, committed or pushed. For every point:
    - Only if the files show it's already handled (or the request is wrong), reply without changing code and put \
 the exact line(s) that prove it in `evidence` (`path` + the `text` copied from that file). Replies are checked \
 against the files.
+   - The original issue comes before an **automated** reviewer's suggestion. If following one would make the program do \
+something else than the issue says for any input (stop early, leave out results, limit what the user asked for), don't do it \
+that way: find a way that keeps to the issue, such as a clear error for input that can't work, or reply and quote the \
+issue's sentence. What a person asks for on the merge request does change the issue.
    - You never resolve threads. In each reply say what you changed and where (`where`: file and line), so the \
 reviewer can check it and resolve the thread itself.
 3. Keep changes focused on the failures and feedback. Don't rework unrelated code.

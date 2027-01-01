@@ -270,6 +270,13 @@ up), the developer gives it its own branch and merge request **on top of** that 
   of the developer's merge requests, for example into `main` after a sibling was merged, it merges the target in the same
   way, whatever the pipeline says, after failed pipelines and feedback. Merge requests without any activity for
   `followup.conflict_max_idle_days` (7) are left alone. It waits while the merge request below is failing or running.
+* **Ask for a rebase in a comment** (`followup.rebase_on_request`, on by default), such as "rebase this now that the one
+  below is merged". This is done as a task of its own, by git, even if the pipeline passes and GitLab reports no conflict. If
+  the merge request was stacked on one that has been merged since, also squashed, the commits that came from there are left
+  out and only its own changes go on top of the target. Conflicts are resolved as below, and the project's `verify` commands
+  have to pass before anything is pushed; what the rebase broke is fixed first. The branch is replaced only while nobody
+  else has pushed to it. The reply says what was done, or why it wasn't. If the comment asks for something else too, that
+  follows in the next round.
 * **The developer resolves conflicts itself.** It sees both versions, what they started from and what each side was asked to
   do, and keeps both sides' work, such as two arguments added on the same line. The result counts only without conflict
   markers, with the existing tests intact and with the project's `verify` commands passing. The note says how the sides were
@@ -353,12 +360,18 @@ acceptance:
   enabled: true
   max_fix_rounds: 3
   max_iterations: 60      # for one check
+  max_reply_tokens: 6000  # output limit per reply of the check (llm.max_tokens if that is lower)
   model: null             # e.g. a stronger model; null = the developer's
   recheck_followups: true # check again before a later round's changes are pushed
 ```
 
 **Colours have to be compared.** If the issue names a colour, the check has to say which code prints it. After two reminders without an
 answer, a criterion about colours counts as not met. (Colour words about CI, such as "the pipeline is green", don't count.)
+
+**Suggestions don't outrank the issue.** Before changes made for an automated reviewer are pushed, the decision model is
+asked whether they quietly give fewer or other results than the issue promises (`decisions.keeps_to_issue`), which the criteria's
+examples often don't reach. For example, a range check that silently stops early when the issue asks for `n` results goes back to
+the developer once. If the check still objects after that, the change is pushed and the note asks people to look at it.
 
 **Later rounds check again** (`recheck_followups`). When review feedback, a failed pipeline or resolved conflicts change the
 code of a merge request whose criteria were checked, all of them are checked again before the push, and unmet ones go back
@@ -528,7 +541,7 @@ Weaker or misconfigured models fail in recognisable ways, so the loop watches fo
 
 | Symptom | What happens |
 |---|---|
-| The same tool call returns the same result `runner.repeat_warning_threshold` (3) times | The model is told to stop repeating it and to re-read and re-check. At `runner.repeat_stop_threshold` (5) the round ends as **stuck** instead of using up the budget |
+| The same tool call returns the same result `runner.repeat_warning_threshold` (3) times | The model is told to stop repeating it and to re-read and re-check. For a failing command or check it gets the error quoted and is told to change the cause. It is told again at every second repeat. At `runner.repeat_stop_threshold` (5) the round ends as **stuck** instead of using up the budget, and in any case after `runner.repeat_stop_unchanged` (6) times without a new change or a newly run command in between |
 | `runner.consecutive_error_warning` (6) tool errors in a row | The model is told to stop and re-read the errors |
 | Budget running low (75% and 90% of `max_iterations` by default) | The model is told how many steps are left and to finish with what works, or explain what's blocking it |
 | A response cut off at the output-token limit | The model is told what happened and to write large files in smaller pieces, or, if it can't write files, to make one short tool call |
@@ -661,6 +674,7 @@ planning:
   model: planner-large      # a gateway alias; unset = no planning step (the default)
   for_issues: true          # plan before new issues
   for_followups: true       # plan before follow-up rounds (pipeline fixes, review feedback)
+  followup_min_points: 5    # rounds with only review feedback: plan from this many points on
   max_iterations: 15        # the planner's read-only budget
   max_plan_chars: 8000
   max_runtime_minutes: 15   # past this the work goes ahead without a plan
@@ -805,9 +819,10 @@ model can call or talk its way around. Off by default (`decisions.enabled: false
 |---|---|---|---|
 | `decisions.approve` | reviewer | Is this MR safe to approve as is? (asked only when the review found nothing) | `mode: advisory` (default): approved as before; the score is logged, and with `post_advisory_scores` the summary adds a "Second opinion (advisory)" paragraph. `mode: gate`: no approval; the summary says it needs a human to approve, why, and what to do (nothing from the author); label `agent-review::needs-human` (`review.labels.held`); `review.request_reviewers_on_approve` / `mention_on_approve` are used; status `held` |
 | `decisions.resolved` | reviewer | For each thread the review calls fixed: do the changes since the last review fix it? (fixed / partly / not fixed) | The thread stays open with "🤔 Not confirmed fixed" and the score; it counts as an open item, so no approval |
-| `decisions.needs_change` | reviewer, developer | For each minor comment, general concern and carried-over concern: does it ask for a change or report something wrong? | At least `threshold` (0.9) sure that it doesn't: the point is left out of the review and not carried over; the log lists it. Blocker and major comments are never left out, and without a usable answer the point stays |
+| `decisions.needs_change` | reviewer, developer | For each minor comment, general concern and carried-over concern: does it name something wrong, missing or risky? Praise and "this is correct, but consider …" don't | At least `threshold` (0.9) sure that it doesn't: the point is left out of the review and not carried over; the log lists it. Blocker and major comments are never left out, and without a usable answer the point stays |
 | | developer | The same question about the automated review's feedback before a round starts | If none of it asks for a change, the developer replies and no round runs. A person's comment, a blocker or a major point always gets a round |
 | `decisions.same_point` | reviewer | Do two points describe the same problem in other words? | At least `threshold` (0.9) sure that they do: it is listed once. Unsure: both stay |
+| `decisions.keeps_to_issue` | developer | Does a change made for an automated reviewer quietly give fewer or other results than the issue promises? | Below `threshold` (0.9) or without a usable answer: it is pushed as usual |
 | `decisions.split` | developer | Should this issue be several smaller merge requests? | One merge request, as before |
 | `decisions.review_check` | reviewer | Does this review actually cover the changes? | See "Checking each step" below |
 | `decisions.plan` | developer | Will the planning model's plan fully resolve the issue? | See below |

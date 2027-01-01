@@ -63,6 +63,9 @@ class FollowUp:
     conflict_tried: bool = False   # said in the note, so the same commit isn't tried again without an answer
     merged: str = ""            # what this round merged in locally; pushed together with the round's own changes
     unmet: str = ""             # acceptance criteria that merge broke, for the task
+    settled: int = 0            # newest general comment that was dealt with and taken out of `comments`
+    rebase_waiting: bool = False    # a rebase stopped at a question to a person, and this is the answer
+    rebase_done: str = ""       # said in the task when a rebase was asked for along with other things
     base_conflict: str = ""     # newer commits of the branch below that couldn't be merged in, for the note and the task
 
     @property
@@ -158,6 +161,7 @@ class FollowUpSource:
             fu.conflict = not tried or any(not REVIEW_MARKER_RX.search(n.body) for n in fu.comments)  # maybe the decision
         if not (fu.pipeline or fu.threads or fu.comments or fu.conflict):
             return None, REVIEW_LIMIT if left else "nothing to follow up"
+        fu.rebase_waiting = any(m.get("rebase") and m.get("sha") == mr.sha for m in agent_markers)
         if fu.pipeline:
             progress = {m["sha"] for m in agent_markers
                         if m.get("sha") and (m.get("action") == "updated"      # only merged the branch below in

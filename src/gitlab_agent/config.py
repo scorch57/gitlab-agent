@@ -196,6 +196,8 @@ class RunnerSection(BaseModel):
     # threshold the round ends as "stuck" (with a hand-off note) instead of burning the budget.
     repeat_warning_threshold: int = 3
     repeat_stop_threshold: int = 5
+    # Sooner than that if nothing was changed or newly run in between, so the result can't be another one.
+    repeat_stop_unchanged: int = Field(default=6, ge=2)
     # Lost replies (stuck repeating themselves, or cut off at the output limit before a tool call): after this many
     # the round ends as "stuck". Reading or searching a little in between doesn't start the count again.
     loop_stop_threshold: int = Field(default=3, ge=1)
@@ -271,6 +273,8 @@ class PlanningSection(BaseModel):
     model: str | None = None             # e.g. a stronger model through the same gateway; None = no planning step
     for_issues: bool = True
     for_followups: bool = True           # also plan follow-up rounds (pipeline failures, review feedback)
+    # A round with only review feedback is planned from this many points on; for fewer, planning costs more than the work.
+    followup_min_points: int = Field(default=5, ge=1)
     max_iterations: int = Field(default=15, ge=1)   # read-only exploration turns for the planner
     max_plan_chars: int = 8000
     temperature: float | None = None
@@ -286,6 +290,7 @@ class AcceptanceSection(BaseModel):
     enabled: bool = True
     max_fix_rounds: int = Field(default=3, ge=0)      # then the issue fails with the unmet criteria, without a request
     max_iterations: int = Field(default=60, ge=1)     # tool-calling turns for one check
+    max_reply_tokens: int = Field(default=6000, ge=500)   # output limit per reply (llm.max_tokens if that is lower)
     # Check them again when a later round (review feedback, a failed pipeline, resolved conflicts) changes the code of a
     # merge request whose criteria were checked when it was opened, before the change is pushed.
     recheck_followups: bool = True
@@ -404,6 +409,9 @@ class FollowUpSection(BaseModel):
     # Only when something happened on the merge request in the last days; older ones are left alone until someone comments
     # or pushes, so turning the agent loose on a project doesn't revive everything ever left open. 0 = no limit.
     conflict_max_idle_days: int = Field(default=7, ge=0)
+    # A person's comment that asks to rebase the branch (or bring it up to date with its target) is carried out as a task of
+    # its own, also when the pipeline passes and nothing conflicts. The branch is replaced, but only if nobody pushed since.
+    rebase_on_request: bool = True
     max_attempts: int = 3                # per MR head commit, when a round errors or hits limits
     # Rounds of answering an automated reviewer on one merge request; what it raises after that is left to a person,
     # so two agents can't keep each other busy. People's comments always count. 0 = no limit.
@@ -638,6 +646,9 @@ class DecisionsSection(BaseModel):
     needs_change: DecisionGate = Field(default_factory=lambda: DecisionGate(threshold=0.9))
     # reviewer: whether two points say the same thing in other words, so a point isn't listed twice. Unsure: both stay.
     same_point: DecisionGate = Field(default_factory=lambda: DecisionGate(threshold=0.9))
+    # developer: a change made for an automated reviewer's suggestion that quietly gives fewer or other results than the
+    # issue asks for goes back once before it is pushed; if it stays, the note asks people to look at it.
+    keeps_to_issue: DecisionGate = Field(default_factory=lambda: DecisionGate(threshold=0.9))
     split: SplitGate = Field(default_factory=SplitGate)             # developer: split a big issue into stacked MRs
     review_check: CheckGate = Field(default_factory=CheckGate)      # reviewer: does the review cover the changes?
     plan: CheckGate = Field(default_factory=CheckGate)              # developer: will the plan resolve the issue?

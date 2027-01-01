@@ -232,7 +232,7 @@ def _parse(raw: Any, criteria: list[Criterion]) -> tuple[list[Verdict], str]:
 
 def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, tasking: TaskingContext,
                      criteria: list[Criterion], base: str, model: str | None = None, max_iterations: int = 60,
-                     transcript_path: Path | None = None, later: str = "") -> Report:
+                     transcript_path: Path | None = None, later: str = "", max_reply_tokens: int | None = None) -> Report:
     """One fresh session that judges all ``criteria`` on the code in ``workspace``."""
     tools = {t.name: t for t in readonly_tools(runner.cfg.allow_shell, runner.cfg.denied_command_patterns)
              if t.name not in tasking.disabled_tools}
@@ -317,7 +317,7 @@ def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, task
                  {"role": "user", "content": "\n".join(task)}]
     transcript.write("start", {"role": "acceptance", "item": issue.ref, "criteria": [c.text for c in criteria]})
     loop = runner.run_loop(messages=messages, tools=tools, controls={SUBMIT: on_submit}, ctx=ctx, transcript=transcript,
-                           max_iterations=max_iterations, model=model or tasking.model,
+                           max_iterations=max_iterations, model=model or tasking.model, max_tokens=max_reply_tokens,
                            metadata={"agent": runner.agent_name, "role": "developer", "phase": "acceptance",
                                      "issue": issue.ref},
                            nudge=f"Keep checking the criteria with the tools, then call `{SUBMIT}`.")
@@ -355,7 +355,7 @@ def check_issue(forge: Any, state: Any, runner: AgentRunner, cfg: Any, *, issue:
     try:
         return check_acceptance(runner, issue=issue, workspace=gw.path, tasking=tasking, criteria=found,
                                 base=getattr(gw, "tests_base", None) or gw.base_sha, model=cfg.model,
-                                max_iterations=cfg.max_iterations, later=later,
+                                max_iterations=cfg.max_iterations, later=later, max_reply_tokens=cfg.max_reply_tokens,
                                 transcript_path=path.with_name(f"{path.stem}-acceptance.jsonl"))
     finally:
         clean()
