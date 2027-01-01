@@ -8,12 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from gitlab_agent.agent import build_files, references, sections
-from gitlab_agent.agent.loop import commands_not_in
+from gitlab_agent.agent import build_files, references, rewrites, sections
+from gitlab_agent.agent.loop import commands_not_in, missing_arguments, repeat_text
 from gitlab_agent.agent.references import clean_document
 from gitlab_agent.agent.tools import ToolError
 from gitlab_agent.agent.tools.base import ToolContext
-from gitlab_agent.agent.tools.builtin import CHECK_BUILT, CONFIRM_REWRITES, make_run_checks, write_file
+from gitlab_agent.agent.tools.builtin import (CHECK_BUILT, CONFIRM_REWRITES, EARLIER_WORK, builtin_tools, edit_file, make_checklist_tool,
+                                              make_run_checks, uncommitted_files, write_file)
 from gitlab_agent.agent.tools.loader import _argument_list
 from gitlab_agent.checklist import _find, parse
 from gitlab_agent.forge.base import Issue
@@ -499,3 +500,127 @@ def test_a_busy_gateway_is_tried_again(build, gl, tmp_path, monkeypatch):  # noq
     service, *_ = proving(build, [submit(comments=[comment(2, "add() subtracts.")]), busy, busy, claims("shown")])
     service.run_once()
     assert "**Case:**" in mr["discussions"][0]["notes"][0]["body"]
+
+
+# ------------------------------------------------------------------------------------ the AES run: long edits
+SOURCE = "".join(f"    let value_number_{i} = compute({i});\n" for i in range(300))
+
+
+def test_an_edit_that_repeats_the_file_is_stopped_and_shows_the_difference(build, gitlab, tmp_path):
+    gitlab.add_issue(1, 1, "X", "Do x.")
+    whole = SOURCE.replace("compute(5)", "calculate(5)")
+    service, *_, llm = build([[("write_file", {"path": "a.rs", "content": SOURCE})],
+                              [("edit_file", {"new_string": whole, "path": "a.rs", "old_string": SOURCE})],
+                              [("edit_file", {"path": "a.rs", "old_string": "compute(5)", "new_string": "calculate(5)"})], DONE])
+    (o,) = service.run_once()
+    assert o.status == "mr_opened", o.detail
+    answer = tool_results(llm.requests[2])[-1]
+    assert "stopped on purpose" in answer and "`a.rs`" in answer
+    assert "At line 6 the file has:" in answer and "calculate(5)" in answer and "value_number_7 " not in answer
+    assert len(str(llm.requests[2]["messages"][-2])) < 2000                 # what it wrote isn't sent back every turn
+
+
+@pytest.mark.parametrize("name, new, limit", [
+    ("edit_file", "".join(f"    let other_thing_{i} = make({i});\n" for i in range(300)), 6000),      # new code
+    ("edit_file", SOURCE[:3000], 6000),                                                             # short
+    ("write_file", SOURCE, 6000), ("edit_file", SOURCE, 0)])
+def test_other_long_calls_are_left_alone(tmp_path, name, new, limit):
+    import json
+    repo(tmp_path, {"a.rs": SOURCE})
+    assert not rewrites.RewriteWatch(tmp_path, limit)(name, json.dumps({"path": "a.rs", "new_string": new, "old_string": ""}))
+
+
+def test_the_same_text_says_there_is_nothing_to_change():
+    assert rewrites.differences(SOURCE[:5000], SOURCE) == ""
+
+
+def test_a_damaged_long_call_is_not_asked_for_again():
+    edit = next(t for t in builtin_tools(False, []) if t.name == "edit_file")
+    long = missing_arguments(edit, {"new_string": "x" * 9000, "path": "a.rs"})
+    assert "don't send the same one again" in long and "1 to 10 lines" in long and "Send the call again" not in long
+    assert "Send the call again" in missing_arguments(edit, {"new_string": "x", "path": "a.rs"})
+
+
+def test_edits_without_effect_are_errors(tmp_path):
+    repo(tmp_path, {"a.rs": "use x;\nfn a() {}\n"})
+    ctx = context(tmp_path)
+    with pytest.raises(ToolError, match="Nothing changed"):
+        edit_file(ctx, "a.rs", "use x;", "use x;")
+    with pytest.raises(ToolError, match="already has exactly this content"):
+        write_file(ctx, "a.rs", "use x;\nfn a() {}\n")
+
+
+# ------------------------------------------------------------------------------------ the AES run: lost work
+def test_restored_work_is_guarded_like_committed_work(tmp_path):
+    repo(tmp_path, {"lib.rs": "".join(f"pub mod part_{i};\n" for i in range(12))})
+    add(tmp_path, {"aes.rs": SOURCE})
+    ctx = context(tmp_path, **{CONFIRM_REWRITES: True, EARLIER_WORK: uncommitted_files(tmp_path)})
+    with pytest.raises(ToolError, match="work of an earlier attempt.*300 of its 300"):
+        write_file(ctx, "aes.rs", "fn aes() {}\n")
+    with pytest.raises(ToolError, match="committed work.*12 of its 12"):             # short files of declarations count too
+        write_file(ctx, "lib.rs", "pub mod aes;\n")
+
+
+MODULES = {**CRATE, "src/lib.rs": "pub mod error;\npub mod hash;\n", "src/hash/mod.rs": "mod sha1;\n", "src/hash/sha1.rs": "\n",
+           "src/never.rs": "\n"}
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_files_that_dropped_out_of_the_build_are_reported(tmp_path, committed):
+    repo(tmp_path, MODULES)
+    git("remote", "add", "origin", "nowhere", cwd=tmp_path)
+    assert build_files.problem(tmp_path) == ""
+    add(tmp_path, {"src/lib.rs": "pub mod aes;\n", "src/aes.rs": "\n"})
+    if committed:
+        commit(tmp_path)
+    assert build_files.dropped(tmp_path) == ["src/error.rs", "src/hash/mod.rs", "src/hash/sha1.rs"]
+    text = build_files.problem(tmp_path)
+    assert "took files out of the build" in text and "never.rs" not in text and "new files" not in text
+    (tmp_path / "src/error.rs").unlink()                                             # deleting a file is a decision
+    assert "src/error.rs" not in build_files.dropped(tmp_path)
+
+
+def test_a_leftover_copy_is_named(tmp_path):
+    repo(tmp_path, CRATE)
+    add(tmp_path, {"src/lib.rs": "mod error;\nmod aes;\n", "src/aes.rs": SOURCE, "src/aes_ops.rs": SOURCE})
+    assert "`src/aes_ops.rs` is nearly the same as `src/aes.rs`" in build_files.problem(tmp_path)
+
+
+def test_the_repeat_note_starts_with_the_build_problem():
+    out = ("Not done: the checks ran, but not on everything.\n\nFAIL  files in the build\nThese new files are not part of the build: "
+           "`src/b.rs`.\n\nFAIL  cargo clippy  (exit 101)\nerror: unused import: `x`\n")
+    text = repeat_text("run_checks", 3, out)
+    assert text.index("`src/b.rs`") < text.index("unused import")
+    only = repeat_text("run_checks", 3, out.split("FAIL  cargo")[0] + "PASS  cargo test")
+    assert "`src/b.rs`" in only and "old text" not in only
+
+
+def test_restored_work_that_gutted_a_file_says_so(build, gitlab, tmp_path):
+    lib = "".join(f"pub mod part_{i};\n" for i in range(12))
+    gitlab.add_issue(1, 1, "X", "Do x.")
+    bare_repo = bare(gitlab)
+    work = tmp_path / "seed"
+    git("clone", "-q", str(bare_repo), str(work), cwd=tmp_path)
+    add(work, {"lib.rs": lib})
+    commit(work)
+    git("push", "-q", "origin", "HEAD:main", cwd=work)
+    service, *_ = build([[("write_file", {"path": "lib.rs", "content": "pub mod aes;\n"})]] * 2, runner__max_iterations=2)
+    service.run_once()
+    gitlab.issues[(1, 1)]["labels"] = []
+    service, *_, llm = build([DONE])
+    service.run_once()
+    task = task_of(llm.requests[0])
+    assert "Look at these first" in task and "`lib.rs` (12 of 12 lines gone)" in task
+
+
+def test_nothing_is_ticked_while_the_checks_fail(tmp_path):
+    repo(tmp_path, CRATE)
+    ticked = []
+    ctx = context(tmp_path, checklist=SimpleNamespace(update=lambda **kw: ticked.append(kw) or "ok"))
+    tick = make_checklist_tool().handler
+    make_run_checks(["false"]).handler(ctx)
+    with pytest.raises(ToolError, match="Nothing was ticked"):
+        tick(ctx, check=["a"])
+    tick(ctx, add=["b"])
+    make_run_checks(["true"]).handler(ctx)
+    assert tick(ctx, check=["a"]) == "ok" and len(ticked) == 2

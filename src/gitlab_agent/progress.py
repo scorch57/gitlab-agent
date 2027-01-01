@@ -36,6 +36,21 @@ RESTORED_WORK = "have been re-applied to the working tree"      # in the task of
 _BASE_RX = re.compile(rf"^{BASE_TRAILER}: ([0-9a-f]{{7,40}})$", re.M)
 
 
+def gutted(gw: GitWorkspace) -> list[str]:
+    """Committed files that the uncommitted changes took most lines from."""
+    out = []
+    for name in gw.git("-c", "core.quotepath=off", "diff", "--name-only", "--diff-filter=M", "HEAD").splitlines():
+        old = [l.strip() for l in gw.git("show", f"HEAD:{name}", check=False).splitlines() if len(l.strip()) > 2]
+        try:
+            kept = {l.strip() for l in (gw.path / name).read_text("utf-8", "replace").splitlines()}
+        except OSError:
+            continue
+        lost = sum(l not in kept for l in old)
+        if len(old) >= 5 and lost >= 0.6 * len(old):
+            out.append(f"`{name}` ({lost} of {len(old)} lines gone)")
+    return out
+
+
 def wip_branch(prefix: str, kind: str, iid: int) -> str:
     return f"{prefix}wip/{kind}-{iid}"
 
@@ -66,6 +81,7 @@ class Restored:
     remote_changes: list[str] = field(default_factory=list)   # commits on the branch since the save
     error: str = ""
     diff: str = ""              # what was re-applied
+    gutted: list[str] = field(default_factory=list)   # committed files that the saved work lost most of
 
     def context(self) -> str:
         """The section added to the model's task."""
@@ -77,6 +93,10 @@ class Restored:
                          + ", ".join(f"`{f}`" for f in self.files[:40]) + (" …" if len(self.files) > 40 else "")
                          + ". They are unverified: read them, keep what is right, fix what isn't, and finish the "
                          "task. Don't start over unless they're wrong.")
+            if self.gutted:
+                lines += ["", "**Look at these first.** The saved work dropped most of these committed files, probably by mistake: "
+                          + "; ".join(self.gutted) + ". Everything that is gone from them is missing now. Unless this task asks for "
+                          "that, restore each one with `git checkout HEAD -- <file>` and make only the change it needs."]
             if self.diff.strip():
                 cut = len(self.diff) > MAX_DIFF_CHARS
                 lines += ["", "What they change compared with the branch" + (" (shortened; `git_diff` shows all of it)" if cut
@@ -221,7 +241,7 @@ class ProgressKeeper:
                             error=(problem.splitlines() or ["conflicts"])[-1])
         gw.git("reset", "-q")         # leave the changes unstaged, like the model's own edits
         log.info("Restored unfinished work for %s from %s (%d files)", key, source, len(files))
-        return Restored(source, files, applied=True, saved_at=saved_at, remote_changes=remote_changes,
+        return Restored(source, files, applied=True, saved_at=saved_at, remote_changes=remote_changes, gutted=gutted(gw),
                         diff=patch.decode(errors="replace"))
 
     @staticmethod

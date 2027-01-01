@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from openai import APIError, APIStatusError, BadRequestError, OpenAI
 
@@ -20,6 +20,7 @@ from .spending import SPENT, BudgetSpent, SpendTracker, is_spent
 log = logging.getLogger(__name__)
 
 REPETITION = "repetition"   # finish reason of a reply we stopped because it kept repeating itself
+REWRITE = "rewrite"         # finish reason of a tool call the caller's `watch` stopped (see agent/rewrites.py)
 _CHECK_EVERY = 500          # characters between two looks at a reply that is being written
 
 
@@ -136,8 +137,10 @@ class LLMClient:
         user: str | None = None,
         tool_choice: str = "auto",
         max_tokens: int | None = None,
+        watch: Callable[[str, str], bool] | None = None,
     ) -> AssistantTurn:
-        """One reply. ``max_tokens`` lowers llm.max_tokens for this call; it never raises it."""
+        """One reply. ``max_tokens`` lowers llm.max_tokens for this call; it never raises it. ``watch`` sees each tool call
+        while it is written (name, JSON so far) and returns True to stop it."""
         if self.spending is not None:
             self.spending.check(model)
         params: dict[str, Any] = {"model": model or self.cfg.model, "messages": messages}
@@ -159,7 +162,7 @@ class LLMClient:
         if extra_body:
             params["extra_body"] = extra_body
 
-        return self._guarded(lambda: (self._stream and self._chat_streaming(params)) or self._complete(params))
+        return self._guarded(lambda: (self._stream and self._chat_streaming(params, watch)) or self._complete(params))
 
     def _complete(self, params: dict[str, Any]) -> AssistantTurn:
         raw = None
@@ -185,7 +188,7 @@ class LLMClient:
         return AssistantTurn(content=msg.content, tool_calls=calls, finish_reason=choice.finish_reason, usage=usage,
                              model=getattr(resp, "model", None) or None)
 
-    def _chat_streaming(self, params: dict[str, Any]) -> AssistantTurn | None:
+    def _chat_streaming(self, params: dict[str, Any], watch: Any = None) -> AssistantTurn | None:
         """The same reply, read while it is written, so one that gets stuck repeating itself is stopped after seconds
         instead of running to the output limit. None if this gateway or model can't stream (then it isn't tried again)."""
         for attempt in range(self.cfg.max_retries + 1):
@@ -199,7 +202,7 @@ class LLMClient:
                 self._stream = False
                 return None
             try:
-                turn = self._read_stream(stream, params["model"])
+                turn = self._read_stream(stream, params["model"], watch)
             except APIStatusError:
                 raise
             except Exception as exc:
@@ -213,7 +216,7 @@ class LLMClient:
             return turn
         return None
 
-    def _read_stream(self, stream: Any, asked: str) -> AssistantTurn | None:
+    def _read_stream(self, stream: Any, asked: str, watch: Any = None) -> AssistantTurn | None:
         from .agent.repetition import stuck_while_writing      # the agent package imports this module
 
         text, calls = "", {}
@@ -251,6 +254,12 @@ class LLMClient:
                         finish = REPETITION
                         if last:
                             last["arguments"] = _closed(last["arguments"])
+                        break
+                    if last and watch and watch(last["name"], last["arguments"]):
+                        log.info("Stopped a `%s` call of %s after %d characters: it was only repeating a file", last["name"],
+                                 asked, size)
+                        finish = REWRITE
+                        last["arguments"] = _closed(last["arguments"])
                         break
         finally:
             stream.close()

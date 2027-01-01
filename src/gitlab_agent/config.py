@@ -241,6 +241,9 @@ class RunnerSection(BaseModel):
     check_files_are_built: bool = True
     # Overwriting a committed file with a text that drops most of its lines is refused once, with the advice to edit it.
     confirm_rewrites: bool = True
+    # Stop an edit_file call while it is being written once it is this long (characters) and only repeats a file, and tell the
+    # model to change just the lines that differ. Needs llm.stream. 0 = never.
+    stop_long_edits: int = Field(default=6000, ge=0)
     test_file_patterns: list[str] = Field(default_factory=lambda: [
         "tests/*", "test/*", "spec/*", "*/tests/*", "*/test/*", "*/__tests__/*", "*_test.*", "test_*.*",
         "*.test.*", "*.spec.*", "*Test.java", "*Tests.java", "*Test.kt", "*Tests.cs"])

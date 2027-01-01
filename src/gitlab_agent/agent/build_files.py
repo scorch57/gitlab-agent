@@ -1,12 +1,15 @@
-"""New source files that the build never compiles.
+"""New source files that the build never compiles, and existing ones it no longer does.
 
 Cargo ignores a file that no `mod` line leads to, so its errors stay invisible and "all checks pass" says nothing about it.
 Only Rust needs this: Go compiles whole directories, and a Python file without an import is often meant to be that way.
 """
 from __future__ import annotations
 
+import io
 import re
 import subprocess
+import tarfile
+import tempfile
 from pathlib import Path
 
 _COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
@@ -56,11 +59,11 @@ def _compiled(package: Path) -> set[Path]:
     return seen
 
 
-def not_built(workspace: Path) -> list[str]:
-    """New Rust files under a package's src/ that no `mod` line leads to."""
+def _not_compiled(workspace: Path, names: list[str]) -> list[str]:
+    """Those of the files under a package's src/ that no `mod` line leads to."""
     root = workspace.resolve()
     out, packages = [], {}
-    for name in _new_files(workspace):
+    for name in names:
         file = (root / name).resolve()
         package = next((d for d in file.parents if (d / "Cargo.toml").is_file() and (d == root or root in d.parents)), None)
         if package is None or package / "src" not in file.parents:
@@ -72,15 +75,67 @@ def not_built(workspace: Path) -> list[str]:
     return out
 
 
+def not_built(workspace: Path) -> list[str]:
+    """New Rust files that the build doesn't compile."""
+    return _not_compiled(workspace, _new_files(workspace))
+
+
+def dropped(workspace: Path) -> list[str]:
+    """Rust files that the build compiled before this branch's work and no longer does, although they are still there."""
+    if not _git(workspace, "ls-files", "--", "*.rs"):
+        return []
+    new = set(_new_files(workspace))
+    now = _not_compiled(workspace, [n for n in _git(workspace, "ls-files", "--", "*.rs")
+                                    if n not in new and (workspace / n).is_file()])
+    if not now:
+        return []
+    own = _git(workspace, "rev-list", "HEAD", "--not", "--remotes=origin") if _git(workspace, "remote") else []
+    base = f"{own[-1]}~1" if own else "HEAD"
+    if not _git(workspace, "rev-parse", "--verify", "-q", base):
+        return []
+    res = subprocess.run(["git", "archive", base], cwd=workspace, capture_output=True, timeout=60)
+    if res.returncode != 0:
+        return []
+    with tempfile.TemporaryDirectory() as tmp:
+        with tarfile.open(fileobj=io.BytesIO(res.stdout)) as tar:
+            wanted = [m for m in tar.getmembers() if m.isfile() and (m.name.endswith(".rs") or m.name.endswith("Cargo.toml"))]
+            tar.extractall(tmp, members=wanted, filter="data")
+        before = [n for n in now if (Path(tmp) / n).is_file()]
+        never = set(_not_compiled(Path(tmp), before))
+    return [n for n in before if n not in never]
+
+
+def _copy_of(workspace: Path, name: str) -> str:
+    """Another source file with nearly the same lines, or ''."""
+    def lines(file: str) -> set[str]:
+        try:
+            return {l.strip() for l in (workspace / file).read_text("utf-8", "replace").splitlines() if len(l.strip()) > 12}
+        except OSError:
+            return set()
+
+    mine = lines(name)
+    others = [n for n in _git(workspace, "ls-files", "-co", "--exclude-standard", "--", "*.rs") if n != name]
+    return next((n for n in others if len(mine) >= 20 and len(mine & lines(n)) >= 0.9 * len(mine)), "")
+
+
 def problem(workspace: Path) -> str:
     """What to tell the model about them, or ''."""
     try:
-        files = not_built(workspace)
-    except (OSError, subprocess.SubprocessError):
+        files, gone = not_built(workspace), dropped(workspace)
+        copies = [(f, c) for f in files[:20] if (c := _copy_of(workspace, f))]
+    except (OSError, subprocess.SubprocessError, tarfile.TarError):
         return ""
+    text = ""
+    if gone:
+        text = ("Your changes took files out of the build that were part of it before: " + ", ".join(f"`{f}`" for f in gone[:20])
+                + ". Their code and tests no longer run, and `crate::` paths to them no longer exist. Put the `mod` lines that lead "
+                "to them back (`git diff HEAD -- src/lib.rs` shows what a file lost) and keep everything else that was there. ")
     if not files:
-        return ""
-    return ("These new files are not part of the build, so nothing in them was compiled, linted or tested, and the checks say "
+        return text.strip()
+    if copies:
+        text += "".join(f"`{f}` is nearly the same as `{c}`: if it's a leftover copy, delete one of the two and keep the other in "
+                        "the build. " for f, c in copies)
+    return text + ("These new files are not part of the build, so nothing in them was compiled, linted or tested, and the checks say "
             "nothing about them: " + ", ".join(f"`{f}`" for f in files[:20]) + ". Declare each one with a `mod` line in its "
             "parent module (for example `pub mod hash;` in `src/lib.rs`), or delete it if it isn't needed. Then run the "
             "checks again: errors that were hidden so far will show up.")

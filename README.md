@@ -548,8 +548,13 @@ Weaker or misconfigured models fail in recognisable ways, so the loop watches fo
 |---|---|
 | The same tool call returns the same result `runner.repeat_warning_threshold` (3) times | The model is told to stop repeating it and to re-read and re-check. For a failing command or check it gets the error quoted and is told to change the cause. It is told again at every second repeat. At `runner.repeat_stop_threshold` (5) the round ends as **stuck** instead of using up the budget, and in any case after `runner.repeat_stop_unchanged` (6) times without a new change or a newly run command in between |
 | A file is put back to an earlier version of itself | That doesn't count as a change. The model is told after 3 times, and after `runner.repeat_stop_same_version` (6) the round ends as **stuck**, unless the checks passed in between |
-| `write_file` would drop most of a committed file | It's refused once, with the advice to change only what's needed with `edit_file`. The same call again goes through (`runner.confirm_rewrites`) |
-| The checks pass, but a new Rust file isn't part of the build (no `mod` line leads to it) | The checks and `finish` don't count as passed until it's declared or deleted (`runner.check_files_are_built`) |
+| `write_file` would drop most of a committed file, or of work restored from an earlier attempt | It's refused once, with the advice to change only what's needed with `edit_file`. The same call again goes through (`runner.confirm_rewrites`) |
+| The checks pass, but a new Rust file isn't part of the build (no `mod` line leads to it), or a file that was part of it no longer is | The checks and `finish` don't count as passed until it's declared or deleted (`runner.check_files_are_built`). A leftover copy of another file is named as one |
+| An `edit_file` call sends a whole file again to change a few lines | It's stopped while it is being written, once it has `runner.stop_long_edits` (6000) characters and 70% of its lines are already in one file. The model is shown where its text differed from the file and told to change only those lines. Needs `llm.stream` |
+| A long call arrives damaged (arguments missing, or the JSON breaks off) | The model is told not to send the same call again, and how to make it short |
+| An edit or a write that changes nothing | It's refused, so the model doesn't take it for a fix |
+| Restored work had dropped most of a committed file | The next attempt is told which files, and how to get them back |
+| The model ticks checklist items after the checks failed | It's refused until the checks pass |
 | A session gets stuck, but its work passes the checks and the issue has acceptance criteria | It goes on to the [acceptance check](#acceptance-criteria-acceptance), which decides, instead of being thrown away |
 | `runner.consecutive_error_warning` (6) tool errors in a row | The model is told to stop and re-read the errors |
 | Budget running low (75% and 90% of `max_iterations` by default) | The model is told how many steps are left and to finish with what works, or explain what's blocking it |
@@ -1181,8 +1186,9 @@ instances, because `scope=all` includes every public and internal project the us
 | `runner.denied_command_patterns` | push/remote/credential regexes | Shell commands the agent may not run |
 | `runner.passthrough_env` / `command_env` | – | Deliberately expose env vars to agent commands |
 | `runner.auto_format` | true | When a `verify` check that only checks formatting fails (`cargo fmt`, `black`, `isort`, `ruff format`, `prettier`), run that formatter and check again. Test files the agent hasn't touched are left alone |
-| `runner.check_files_are_built` | true | New Rust source files that no `mod` line leads to fail the checks, which would otherwise pass without compiling them |
-| `runner.confirm_rewrites` | true | Refuse once to overwrite a committed file with a text that drops most of its lines |
+| `runner.check_files_are_built` | true | New Rust source files that no `mod` line leads to, and files that dropped out of the build, fail the checks, which would otherwise pass without compiling them |
+| `runner.confirm_rewrites` | true | Refuse once to overwrite a committed file, or work restored from an earlier attempt, with a text that drops most of its lines |
+| `runner.stop_long_edits` | 6000 | Stop an `edit_file` call that only repeats a file once it is this long (characters). 0 = never |
 | `runner.save_progress_on_failure` | true | Push a failed or interrupted run's unfinished work to `agent/wip/…` (see [Unfinished work](#unfinished-work-is-pushed-and-picked-up-again)) |
 | `runner.resume_from_remote` | true | Before continuing, resume an existing issue branch and re-apply saved work |
 | `runner.rebase_on_push_rejection` | true | Replay onto commits pushed meanwhile instead of failing the push |

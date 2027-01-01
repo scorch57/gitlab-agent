@@ -20,19 +20,20 @@ from typing import Any, Callable
 from ..config import RunnerSection
 from ..context import ContextBudget
 from ..forge.base import Issue
-from ..llm import LLMClient, ToolCall
+from ..llm import REWRITE, LLMClient, ToolCall
 from ..tasking import TaskingContext
 from . import build_files
 from .claims import missing_mentions
 from .references import REQUEST, ReferenceBook, literals, needs_reference
 from .repetition import find_repetition
+from .rewrites import RewriteWatch
 from .prompts import build_permission_section, build_system_prompt, build_task_message
 from .tools.formatters import STATE as AUTO_FORMAT, run_check
 from .tools import (FINISH, GIVE_UP, Tool, ToolContext, ToolError, builtin_tools, make_checklist_tool, make_run_checks,
                     readonly_tools,
                     tasking_tools)
 from .tools.base import scrubbed_env, truncate
-from .tools.builtin import CHECK_BUILT, CONFIRM_REWRITES
+from .tools.builtin import CHECK_BUILT, CONFIRM_REWRITES, EARLIER_WORK, uncommitted_files
 
 log = logging.getLogger(__name__)
 
@@ -67,9 +68,16 @@ _READS_THAT_COUNT = 10   # or this many new reads and searches in a row
 _ERROR_LINES = (re.compile(r"\berror\b|\bpanicked\b|Traceback|Exception", re.I), re.compile(r"\bfailed\b|\bnot found\b", re.I))
 
 
+_UNBUILT = re.compile(r"^FAIL  files in the build\n(.+?)(?=\n\n|\Z)", re.M | re.S)
+
+
 def repeat_text(name: str, times: int, output: str) -> str:
     """What to say about a call that keeps giving the same result, with the error it keeps giving."""
     text = f"You have made the identical `{name}` call {times} times and got the same result each time, so repeating it won't help. "
+    unbuilt = _UNBUILT.search(output) if name == "run_checks" else None
+    if unbuilt:          # first: until this is solved the other results don't cover the new files
+        text += f"One of the things it reports is not an error in the code:\n\n> {unbuilt.group(1).strip()}\n\n"
+        output = output[unbuilt.end():]
     lines = output.splitlines()
     at = next((i for rx in _ERROR_LINES for i, l in enumerate(lines) if rx.search(l)), None)
     if name in ("run_command", "run_checks") and at is not None:
@@ -77,6 +85,8 @@ def repeat_text(name: str, times: int, output: str) -> str:
                        + "\n".join(lines[at:at + 12])[:1000] + "\n```\n\nDon't run it again now. Open the file it names at that "
                        "line and change it with an edit. If it says that a function, method or name doesn't exist, use one that "
                        "does, or do it another way without it. Then run the checks.")
+    if unbuilt:
+        return text + "Do what it says now, before anything else, and then run the checks."
     return text + ("If an edit can't find its text, the change may already be done or the file differs from what you think: "
                    "re-read the relevant lines, run the checks, and try a different approach. Otherwise finish or give up.")
 
@@ -112,6 +122,9 @@ def truncated_nudge(tools: Any, controls: Any) -> str:
     return NO_CALL_NUDGE.format(or_submit=f", or call {names} with what you know and say what is still open" if names else "")
 
 
+SMALL_EDIT = ("Don't send the whole file or function again: put only the 1 to 10 lines that have to change in `old_string`, copied "
+              "from the file, and what comes in their place in `new_string`. Use a separate call for each place.")
+LONG_CALL = 3000     # characters of arguments from which a call that arrived damaged gets advice to be shorter
 _CUT_OFF_KEEP = 300  # characters of each argument of a cut-off call to keep in the conversation
 
 
@@ -121,8 +134,9 @@ def cut_off_output(call: ToolCall) -> str:
     return (f"Error: this `{call.name}` call was not run. Your reply hit the output limit after about {size} characters "
             "of arguments, so the rest of the call, including any arguments that come after the long text, was lost. "
             "The tool works and the format of your arguments is fine; the call was too long. The same call will be "
-            f"cut off again, so split the work: write the first part of the file (under {max(500, size // 3)} "
-            "characters), then add each further part with its own short edit_file call.")
+            "cut off again. " + (SMALL_EDIT if call.name == "edit_file" else
+                                 f"Split the work: write the first part of the file (under {max(500, size // 3)} "
+                                 "characters), then add each further part with its own short edit_file call."))
 
 
 def longest_text(call: ToolCall) -> str:
@@ -147,7 +161,7 @@ def shorten_cut_off(call: ToolCall) -> None:
     call.raw_arguments = json.dumps(call.arguments)
 
 
-CUT_OFF = ("length", "repetition")   # finish reasons: output limit, or the server stopped a repeating reply
+CUT_OFF = ("length", "repetition", REWRITE)   # finish reasons: output limit, a repeating reply, or an edit that only repeats a file
 LOST_DETAIL = ("Stuck: {n} replies hit the output limit before they got to a tool call, so nothing in them could be used. "
                "The task may need smaller steps, more information or a stronger model")
 LOOPING_DETAIL = ("Stuck: {n} replies got caught repeating the same text. A higher output limit "
@@ -161,8 +175,19 @@ def missing_arguments(t: Tool, args: dict[str, Any]) -> str:
         return ""
     got = ", ".join(f"`{str(k)[:40]}` ({len(str(v))} characters)" for k, v in list(args.items())[:6]) or "nothing"
     return (f"Error: invalid arguments for {t.name}: {', '.join(f'`{m}`' for m in missing)} did not arrive. "
-            f"What arrived: {got}. Part of the call was lost or garbled before it got here. Send the call again with "
-            "all required arguments; if a text argument is long, split the work into several shorter calls.")
+            f"What arrived: {got}. Part of the call was lost or garbled before it got here. "
+            + (too_long(t.name) if sum(len(str(v)) for v in args.values()) >= LONG_CALL else
+               "Send the call again with all required arguments; if a text argument is long, split the work into several "
+               "shorter calls."))
+
+
+def too_long(name: str) -> str:
+    """Advice after a long call that arrived damaged: the same call again is damaged again."""
+    return "This happens to long calls, so don't send the same one again. " + (
+        SMALL_EDIT if name == "edit_file" else
+        "If the file exists, change only the lines that have to change, with short `edit_file` calls. If it is new, write a "
+        "first part of it (under 3000 characters) and add the rest in further short calls." if name == "write_file" else
+        "Split the work into several shorter calls.")
 
 
 TOOL_CALLING_PROBLEM = (
@@ -396,6 +421,7 @@ class AgentRunner:
             command_timeout=self.cfg.command_timeout_seconds,
             max_output_chars=self.cfg.max_tool_output_chars,
             state={CHECK_BUILT: self.cfg.check_files_are_built, CONFIRM_REWRITES: self.cfg.confirm_rewrites,
+                   **({EARLIER_WORK: uncommitted_files(workspace)} if self.cfg.confirm_rewrites else {}),
                    **({AUTO_FORMAT: self.cfg.test_file_patterns if self.cfg.protect_existing_tests else []}
                       if self.cfg.auto_format else {})},
         )
@@ -577,9 +603,11 @@ class AgentRunner:
                 result.detail = f"Runtime limit of {minutes} minutes reached"
                 break
             self._compact(messages, last_prompt_tokens, budget)
+            watch = RewriteWatch(ctx.workspace, self.cfg.stop_long_edits if "edit_file" in tools else 0)
             try:
                 turn = self.llm.chat(messages, schemas, model=model, temperature=temperature,
-                                     metadata=metadata, user=user, **({"max_tokens": max_tokens} if max_tokens else {}))
+                                     metadata=metadata, user=user, watch=watch,
+                                     **({"max_tokens": max_tokens} if max_tokens else {}))
             except Exception as exc:
                 log.exception("Model gateway call failed")
                 result.status, result.detail = ERROR, f"Model gateway error: {type(exc).__name__}: {exc}"
@@ -636,7 +664,11 @@ class AgentRunner:
             if cut_off:
                 cut_off_text = cut_off_output(cut_off)
                 written = longest_text(cut_off)
-                unit = find_repetition(written)
+                unit = None if turn.finish_reason == REWRITE else find_repetition(written)
+                if turn.finish_reason == REWRITE:
+                    cut_off_text = watch.explain(cut_off.raw_arguments)
+                    transcript.write("stopped_edit", {"file": watch.found[0] if watch.found else "",
+                                                      "characters": len(cut_off.raw_arguments)})
                 if unit:
                     loops[cut_off.name] = loops.get(cut_off.name, 0) + 1
                     values = literals(written, 160)
@@ -659,6 +691,8 @@ class AgentRunner:
                     cut_offs[call.name] = cut_offs.get(call.name, 0) + 1
                 elif call.parse_error:
                     output = f"Error: {call.parse_error}. Raw arguments: {call.raw_arguments[:500]}"
+                    if len(call.raw_arguments) >= LONG_CALL:
+                        output += f"\n\n{too_long(call.name)}"
                 elif call.name in controls:
                     try:
                         ctl = controls[call.name](call)

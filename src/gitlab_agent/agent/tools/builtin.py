@@ -83,7 +83,27 @@ def read_file(ctx: ToolContext, path: str, start_line: int = 1, end_line: int | 
 
 
 CHECK_BUILT = "check_files_are_built"       # in ToolContext.state, set from the runner section
-CONFIRM_REWRITES = "confirm_rewrites"       # the same; then a dict of the rewrites already questioned
+CONFIRM_REWRITES = "confirm_rewrites"       # the same
+EARLIER_WORK = "earlier_work"               # uncommitted files when the run started: {path: text}
+CHECKS_FAILED = "checks_failed"             # whether the last run_checks failed
+
+
+def uncommitted_files(workspace: Path) -> dict[str, str]:
+    """Changed and new files that no commit has yet: the restored work of an earlier attempt."""
+    names = []
+    try:
+        for args in (["diff", "--name-only", "HEAD"], ["ls-files", "-o", "--exclude-standard"]):
+            res = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=workspace, capture_output=True, timeout=60)
+            names += res.stdout.decode("utf-8", "replace").splitlines() if res.returncode == 0 else []
+        files = [(n, workspace / n) for n in names[:500]]
+        return {n: f.read_text("utf-8", "replace") for n, f in files
+                if f.is_file() and not f.is_symlink() and f.stat().st_size < 400_000}
+    except (OSError, subprocess.SubprocessError):
+        return {}
+
+
+def _significant(text: str) -> list[str]:
+    return [l.strip() for l in text.splitlines() if len(l.strip()) > 2]
 
 
 def _loses_committed_work(ctx: ToolContext, target: Path, content: str) -> str:
@@ -95,13 +115,19 @@ def _loses_committed_work(ctx: ToolContext, target: Path, content: str) -> str:
     if name in asked:
         return ""
     res = subprocess.run(["git", "show", f"HEAD:{name}"], cwd=ctx.workspace, capture_output=True)
-    old = [l.strip() for l in res.stdout.decode("utf-8", "replace").splitlines() if len(l.strip()) > 2] if res.returncode == 0 else []
+    versions = [("finished, committed work", res.stdout.decode("utf-8", "replace"), 10)] if res.returncode == 0 else []
+    if earlier := ctx.state.get(EARLIER_WORK, {}).get(name):
+        versions.append(("work of an earlier attempt", earlier, 30))
     kept = {l.strip() for l in content.splitlines()}
-    lost = sum(l not in kept for l in old)
-    if len(old) < 30 or lost < 0.6 * len(old):
+    for what, text, at_least in versions:
+        old = _significant(text)
+        lost = sum(l not in kept for l in old)
+        if len(old) >= at_least and lost >= 0.6 * len(old):
+            break
+    else:
         return ""
     asked.add(name)
-    return (f"Not written yet: {name} is finished, committed work, and this text would drop {lost} of its {len(old)} lines. "
+    return (f"Not written yet: {name} is {what}, and this text would drop {lost} of its {len(old)} lines. "
             "Don't write a file again from memory to change a part of it: read it, and change only the lines you need with "
             "`edit_file`. If the whole file really has to be replaced, send the same call again and it will be written.")
 
@@ -112,8 +138,15 @@ def write_file(ctx: ToolContext, path: str, content: str) -> str:
         raise ToolError(why)
     target.parent.mkdir(parents=True, exist_ok=True)
     existed = target.exists()
+    if existed and target.is_file() and target.read_bytes() == content.encode():
+        raise ToolError(f"Nothing changed: {path} already has exactly this content. If you meant to change something, change it "
+                        "with `edit_file`; otherwise move on to the next step.")
     target.write_text(content)
     return f"{'Overwrote' if existed else 'Created'} {path} ({len(content)} chars)"
+
+
+_NO_EFFECT = ("Nothing changed: old_string and new_string are the same, so {path} is as it was and an error in it is still "
+              "there. Decide what the lines should say instead. If they are right, the cause is somewhere else.")
 
 
 def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
@@ -127,11 +160,15 @@ def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str, rep
         if match is None or match.result is None:
             hint = _not_found_hint(text, old_string, new_string)
             raise ToolError(f"{hint}\n{match.problem}" if match and "already in the file" not in hint else hint)
+        if match.result == text:
+            raise ToolError(_NO_EFFECT.format(path=path))
         target.write_text(match.result)
         return (f"Edited {path} (1 replacement(s)) at line {match.line}. old_string had different indentation from the "
                 "file, so new_string was re-indented to fit; check it if indentation matters here.")
     if count > 1 and not replace_all:
         raise ToolError(f"old_string occurs {count} times; add surrounding context or set replace_all=true")
+    if old_string == new_string:
+        raise ToolError(_NO_EFFECT.format(path=path))
     target.write_text(text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1))
     return f"Edited {path} ({count if replace_all else 1} replacement(s))"
 
@@ -291,7 +328,9 @@ def make_run_checks(commands: list[str]) -> Tool:
                 failed += 1
                 status = "TIMED OUT" if res.timed_out else f"exit {res.exit_code}"
                 parts.append(f"FAIL  {cmd}  ({status})\n{condense_output(res.output)}" + (f"\n{note}" if note else ""))
+        ctx.state[CHECKS_FAILED] = bool(failed)
         if ctx.state.get(CHECK_BUILT) and (unbuilt := build_files.problem(ctx.workspace)):
+            ctx.state[CHECKS_FAILED] = True
             return (f"Not done: the checks {'pass' if not failed else 'ran'}, but not on everything.\n\nFAIL  files in the build\n"
                     f"{unbuilt}\n\n" + "\n\n".join(parts))
         head = "All checks pass." if not failed else f"{failed} of {len(commands)} checks failed."
@@ -394,6 +433,9 @@ def make_checklist_tool() -> Tool:
         sync = ctx.state.get("checklist")
         if sync is None:
             return "Checklist updates are not available for this task."
+        if check and ctx.state.get(CHECKS_FAILED):
+            raise ToolError("Nothing was ticked: the checks failed the last time they ran, so none of this is done yet. Get "
+                            "`run_checks` to pass first, then tick what it confirms.")
         try:
             return sync.update(add=add, under=under, check=check, uncheck=uncheck)
         except ChecklistError as exc:
