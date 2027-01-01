@@ -24,6 +24,7 @@ from ..git_ops import GitIdentity, GitWorkspace
 from ..grouping import implements, stacking_on
 from ..learning import LearningStore
 from ..llm import ToolCall
+from ..spending import is_spent
 from ..state import StateStore
 from ..model_select import apply_selection
 from ..tasking import project_dir_name, resolve_tasking
@@ -176,7 +177,7 @@ class ManagerWorker:
         except Exception as exc:
             log.exception("Project manager cycle for %s failed", goal.ref)
             outcome = ManagerOutcome(FAILED, goal.ref, detail=self._redact(f"{type(exc).__name__}: {exc}"))
-            if not dry_run:
+            if not dry_run and not is_spent(exc):        # without budget the cycle is simply still due
                 self.store.update(goal.state_key, last_run=now(), last_error=outcome.detail[-500:])
         gw = holder.get("gw")
         if gw and not (self.cfg.runner.keep_workspaces or dry_run):

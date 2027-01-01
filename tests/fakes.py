@@ -73,6 +73,8 @@ class _JSONHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        for k, v in getattr(self.server.app, "extra_headers", {}).items():  # type: ignore[attr-defined]
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
@@ -525,6 +527,8 @@ class FakeLLM(_Server):
         self.group_info: list[dict[str, Any]] | None = None
         self.model_info: list[dict[str, Any]] | None = None
         self.catalog_gets: list[str] = []
+        self.extra_headers: dict[str, str] = {}      # e.g. LiteLLM's spend and budget of the key
+        self.key_info: dict[str, Any] | None = None  # GET /key/info; None: the key may not call it
         # The tool-calling probe (a request offering only `report_check`): callable(model) -> a script step,
         # answered without touching the script. None: probes are served from the script like any request.
         self.probe: Any = None
@@ -599,6 +603,8 @@ class _LLMHandler(_JSONHandler):
             return self._send(200, {"object": "list", "data": [{"id": m, "object": "model"} for m in app.model_ids]})
         if self.path == "/model_group/info" and app.group_info is not None:
             return self._send(200, {"data": app.group_info})
+        if self.path == "/key/info" and app.key_info is not None:
+            return self._send(200, {"info": app.key_info})
         if self.path == "/model/info" and app.model_info is not None:
             return self._send(200, {"data": app.model_info})
         return self._send(404 if not self.path.endswith("/info") else 403, {"error": "not found"})
@@ -631,6 +637,8 @@ class _LLMHandler(_JSONHandler):
         """The same reply as server-sent events, in small pieces."""
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        for k, v in app.extra_headers.items():
+            self.send_header(k, v)
         self.send_header("Connection", "close")
         self.end_headers()
         choice, size = out["choices"][0], app.piece

@@ -55,7 +55,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -81,6 +81,8 @@ class ModelInfo:
     max_output: int | None = None
     tools: bool | None = None           # supports tool calling (None: unknown, the probe decides)
     mode: str | None = None             # chat, embedding, ...
+    cost_in: float | None = None        # dollars per prompt token, if the gateway gives a price
+    cost_out: float | None = None       # dollars per reply token
     tags: set[str] = field(default_factory=set)
     exclude: bool = False
     sources: list[str] = field(default_factory=list)
@@ -93,6 +95,8 @@ class ModelInfo:
     def describe(self) -> str:
         bits = [f"context {self.context:,}" if self.context else "context ?",
                 "tools" if self.tools else "no tools" if self.tools is False else "tools ?"]
+        if self.cost_in is not None and self.cost_out is not None:
+            bits.append(f"${self.cost_in * 1e6:g}/${self.cost_out * 1e6:g} per million tokens")
         if self.mode and self.mode != "chat":
             bits.append(self.mode)
         if self.tags:
@@ -266,6 +270,10 @@ def fetch_catalog(gw: Gateway, use_info: bool = True) -> tuple[dict[str, ModelIn
         e.tags |= set(_as_list(info.get("agent_tags")))
         # One name can cover several deployments, and the group reports the largest; a request may reach any of them.
         e.context = min((c for c in (e.context, _int(info.get("max_input_tokens"))) if c), default=None)
+        for attr, key in (("cost_in", "input_cost_per_token"), ("cost_out", "output_cost_per_token")):
+            cost = info.get(key)                     # the dearest deployment counts; 0 is a price, None isn't
+            if isinstance(cost, (int, float)):
+                setattr(e, attr, max(float(cost), getattr(e, attr) or 0.0))
         if info.get("supports_function_calling"):
             e.tools = True
         e.mode = e.mode or info.get("mode")
@@ -274,8 +282,7 @@ def fetch_catalog(gw: Gateway, use_info: bool = True) -> tuple[dict[str, ModelIn
 
 def apply_rules(cat: dict[str, ModelInfo], rules: Rules) -> dict[str, ModelInfo]:
     """Add the rules file's facts. A model only the rules name is added too (the gateway may not list aliases)."""
-    out = {k: ModelInfo(v.name, v.context, v.max_output, v.tools, v.mode, set(v.tags), v.exclude, list(v.sources))
-           for k, v in cat.items()}
+    out = {k: replace(v, tags=set(v.tags), sources=list(v.sources)) for k, v in cat.items()}
     for name in rules.models:
         if not any(ch in name for ch in "*?[") and name not in out:
             out[name] = ModelInfo(name)
@@ -443,6 +450,7 @@ class ModelSelector:
             return (explicit_rank(m.name) if explicit else 0, -pref, m.name != configured, -(m.context or 0), m.name)
 
         candidates.sort(key=score)
+        saving = self._save_money(step, rule, candidates, bool(explicit))
         do_probe = (rule.probe if rule.probe is not None else self.ms.probe) if probe is None else probe
         for m in candidates:
             if needs_tools and do_probe:
@@ -451,6 +459,8 @@ class ModelSelector:
                     rejected.append((m.name, why))
                     continue
             reason = self._reason(m, rule, configured, explicit_rank(m.name) if explicit else -1)
+            if saving:
+                reason += f"; cheaper models first: {saving}"
             sel = Selection(step, m.name, reason, rejected)
             self._note(sel)
             return sel
@@ -458,6 +468,26 @@ class ModelSelector:
                         else "the gateway listed no models, so the configured model is used", rejected)
         self._note(sel)
         return sel
+
+    def _save_money(self, step: str, rule: StepRule, candidates: list[ModelInfo], explicit: bool) -> str:
+        """Put the cheapest first when the gateway's budget is running low (spending.py). Only among the models the
+        step's rule names (its list, or a required or preferred tag): a price alone doesn't make a model fit for the work."""
+        from .spending import STEP_KIND, tracker_for
+
+        tracker = tracker_for(self.cfg)
+        if tracker is None or step not in STEP_KIND or not candidates:
+            return ""
+        why = tracker.saving(STEP_KIND[step], candidates[0].name)
+        named = [m for m in candidates if (explicit or rule.require or any(t in m.tags for t in rule.prefer))
+                 and m.cost_in is not None and m.cost_out is not None]
+        if not why or len(named) < 2:
+            return ""
+        rows = tracker.history.get(STEP_KIND[step], [])           # the usual mix of prompt and reply tokens
+        prompt = sum(r["prompt"] for r in rows) or 10
+        reply = sum(r["completion"] for r in rows) or 1
+        named.sort(key=lambda m: prompt * m.cost_in + reply * m.cost_out)
+        candidates[:] = named + [m for m in candidates if m not in named]
+        return why
 
     @staticmethod
     def _reason(m: ModelInfo, rule: StepRule, configured: str | None, rank: int) -> str:

@@ -54,6 +54,7 @@ def cmd_process(cfg: Config, args: argparse.Namespace) -> int:
 def cmd_check(cfg: Config, args: argparse.Namespace) -> int:
     from .forge.gitlab import GitLabForge
     from .llm import LLMClient
+    from .spending import tracker_for
 
     ok = True
     if cfg.agent.role == "manager":
@@ -86,8 +87,16 @@ def cmd_check(cfg: Config, args: argparse.Namespace) -> int:
         print(f"GitLab FAILED: {type(exc).__name__}: {exc}")
     if not args.skip_llm:
         try:
-            reply = LLMClient(cfg.llm).ping()
+            llm = LLMClient(cfg.llm)
+            llm.spending = tracker = tracker_for(cfg)
+            if tracker:
+                tracker.status.refused = False       # ask the gateway, whatever it said before
+                tracker.status.limit = None
+            reply = llm.ping()
             print(f"Model gateway OK: {cfg.llm.base_url} model={cfg.llm.model} replied {reply[:40]!r}")
+            if tracker:
+                tracker.read_key_info()
+                print(f"Model budget: {tracker.status.describe()}")
         except Exception as exc:
             ok = False
             print(f"Model gateway FAILED: {type(exc).__name__}: {exc}")

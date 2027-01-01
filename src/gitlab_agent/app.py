@@ -11,6 +11,8 @@ from .context import context_budget
 from .forge.gitlab import GitLabForge
 from .llm import LLMClient
 from .service import AgentService
+from .service import NO_REPOLL_STATUSES
+from .spending import metered, tracker_for
 from .state import StateStore
 
 
@@ -61,6 +63,11 @@ def build_app(cfg: Config) -> App:
     state = StateStore(cfg.agent.state_dir)
     forge = GitLabForge(cfg)
     llm = LLMClient(cfg.llm)
+    spending = llm.spending = tracker_for(cfg)
+
+    def service_for(source: Any, handler: Any, kind_of: Any) -> AgentService:
+        return AgentService(cfg, source, metered(spending, kind_of, handler, NO_REPOLL_STATUSES | {"needs_info", "partial"}), state, llm)
+
     runner = AgentRunner(llm, cfg.runner, cfg.agent.name, cfg.agent.instance_id,
                          permission_label=cfg.labels.allow_test_changes, references=cfg.references,
                          budget_for=lambda model: context_budget(cfg, model))
@@ -69,14 +76,14 @@ def build_app(cfg: Config) -> App:
 
         source = ManagerSource(cfg, forge, state)
         worker = ManagerWorker(cfg, forge, runner, state, source)
-        service = AgentService(cfg, source, worker.process, state)
+        service = service_for(source, worker.process, lambda _item: "manager")
         return App(cfg, forge, state, worker, service)
     if cfg.agent.role == "reviewer":
         from .review import ReviewSource, ReviewWorker
 
         worker: Any = ReviewWorker(cfg, forge, runner, state)
         source: Any = ReviewSource(cfg, forge, state, llm)
-        service = AgentService(cfg, source, worker.process, state)
+        service = service_for(source, worker.process, lambda _item: "review")
         return App(cfg, forge, state, worker, service)
 
     from .followup import FollowUp, FollowUpWorker
@@ -91,5 +98,6 @@ def build_app(cfg: Config) -> App:
     def dispatch(item: Any) -> Any:
         return followup_worker.process(item) if isinstance(item, FollowUp) else worker.process(item)
 
-    service = AgentService(cfg, DeveloperSource(cfg, forge, state, llm, grouper), dispatch, state)
+    service = service_for(DeveloperSource(cfg, forge, state, llm, grouper), dispatch,
+                          lambda item: "followup" if isinstance(item, FollowUp) else "issue")
     return App(cfg, forge, state, worker, service, followup_worker)

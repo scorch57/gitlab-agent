@@ -25,6 +25,7 @@ from ..skills import attach_skills
 from ..llm import ToolCall
 from ..state import StateStore
 from ..model_select import apply_selection
+from ..spending import is_spent
 from ..tasking import project_dir_name, resolve_tasking
 from .diff import ParsedDiff, parse_diff
 from .prompts import (MARKER_RX, Finding, PreviousReview, build_review_system_prompt,
@@ -297,6 +298,8 @@ class ReviewWorker:
     def _failed(self, mr: MergeRequest, detail: str, dry_run: bool) -> ReviewOutcome:
         if dry_run:
             return ReviewOutcome(FAILED, mr.ref, mr.sha, detail=detail)
+        if is_spent(detail):                 # reviewed once there is budget again; not a failed attempt
+            return ReviewOutcome(RETRY, mr.ref, mr.sha, detail=detail)
         attempts = self.state.bump_attempts(f"{mr.ref}@{mr.sha}")
         if attempts < self.cfg.review.max_attempts:
             log.warning("Review of %s failed (attempt %d/%d), will retry: %s", mr.ref, attempts,

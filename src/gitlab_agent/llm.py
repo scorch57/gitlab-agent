@@ -15,6 +15,7 @@ from typing import Any
 from openai import APIError, APIStatusError, BadRequestError, OpenAI
 
 from .config import LLMSection
+from .spending import SPENT, BudgetSpent, SpendTracker, is_spent
 
 log = logging.getLogger(__name__)
 
@@ -92,6 +93,7 @@ class LLMClient:
             default_headers=cfg.extra_headers or None,
         )
         self._stream = cfg.stream
+        self.spending: SpendTracker | None = None     # set by build_app: counts replies and stops when the budget is used up
 
     def reachable(self, timeout: float = 10.0) -> bool:
         """Does the model gateway answer at all? (Lists models; doesn't run one, unlike `ping`.)"""
@@ -100,6 +102,28 @@ class LLMClient:
             return True
         except Exception:
             return False
+
+    def probe_budget(self) -> None:
+        """One token, to read the key's spend from the reply's headers. Goes out even if the budget looked used up."""
+        self._guarded(lambda: self._complete({"model": self.cfg.model, "max_tokens": 1,
+                                              "messages": [{"role": "user", "content": "ok"}]}))
+
+    def _guarded(self, call: Any) -> Any:
+        try:
+            return call()
+        except APIStatusError as exc:
+            if self.spending is None or not is_spent(exc):
+                raise
+            self.spending.refused(str(exc))
+            raise BudgetSpent(f"{SPENT}: {str(exc)[:300]}") from exc
+
+    def _count(self, resp: Any, usage: dict[str, int], model: str, *, streamed: bool) -> None:
+        if self.spending is None:
+            return
+        try:
+            self.spending.reply(getattr(resp, "headers", None), usage, model, streamed=streamed)
+        except Exception:                # bookkeeping never costs a reply
+            log.warning("Could not record what a reply cost", exc_info=True)
 
     def chat(
         self,
@@ -114,6 +138,8 @@ class LLMClient:
         max_tokens: int | None = None,
     ) -> AssistantTurn:
         """One reply. ``max_tokens`` lowers llm.max_tokens for this call; it never raises it."""
+        if self.spending is not None:
+            self.spending.check(model)
         params: dict[str, Any] = {"model": model or self.cfg.model, "messages": messages}
         if tools:
             params["tools"] = tools
@@ -133,9 +159,15 @@ class LLMClient:
         if extra_body:
             params["extra_body"] = extra_body
 
-        if self._stream and (turn := self._chat_streaming(params)):
-            return turn
-        resp = self.client.chat.completions.create(**params)
+        return self._guarded(lambda: (self._stream and self._chat_streaming(params)) or self._complete(params))
+
+    def _complete(self, params: dict[str, Any]) -> AssistantTurn:
+        raw = None
+        if self.spending is not None:
+            raw = self.client.chat.completions.with_raw_response.create(**params)
+            resp = raw.parse()
+        else:
+            resp = self.client.chat.completions.create(**params)
         if not resp.choices:
             raise RuntimeError("Model gateway returned no choices")
         choice = resp.choices[0]
@@ -149,6 +181,7 @@ class LLMClient:
                 "prompt_tokens": resp.usage.prompt_tokens or 0,
                 "completion_tokens": resp.usage.completion_tokens or 0,
             }
+        self._count(raw, usage, params["model"], streamed=False)
         return AssistantTurn(content=msg.content, tool_calls=calls, finish_reason=choice.finish_reason, usage=usage,
                              model=getattr(resp, "model", None) or None)
 
@@ -225,6 +258,7 @@ class LLMClient:
             return None
         if not usage:                                        # stopped before the usage arrived; a chunk is about a token
             usage = {"completion_tokens": chunks}
+        self._count(getattr(stream, "response", None), usage, asked, streamed=True)
         return AssistantTurn(content=text or None, finish_reason=finish, usage=usage, model=model, tool_calls=[
             _tool_call(c["id"] or f"call_{i}", c["name"], c["arguments"]) for i, c in sorted(calls.items())])
 

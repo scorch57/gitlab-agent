@@ -45,7 +45,8 @@ from ..agent.claims import check_evidence, missing_mentions
 from ..test_permission import current_permission
 from ..agent.test_guard import (POLICY_NOTE_ADDITIVE, PROTECTED_TESTS_REFUSAL, RESTORED_NOTICE, TESTS_RULE,
                                 TESTS_RULE_ADDITIVE)
-from ..failures import TEMPORARY, classify_exception
+from ..failures import SPEND, TEMPORARY, classify_exception
+from ..spending import is_spent
 from ..grouping import linked_issue_refs
 from ..learning import LearningStore, Reflector, is_agent_note, trusted
 from ..skills import attach_skills
@@ -381,7 +382,10 @@ class FollowUpWorker:
             log.exception("Follow-up on %s failed", fu.ref)
             kind, _ = classify_exception(exc)
             saved = self._save(holder.get("gw"), f"error: {type(exc).__name__}", dry_run)
-            if (kind == TEMPORARY and not dry_run and self.cfg.auto_retry.enabled
+            if kind == SPEND and not dry_run:            # the service starts nothing until there is budget again
+                log.info("%s: the model budget is used up; continuing later without counting an attempt", fu.ref)
+                outcome = FollowUpOutcome(RETRY, fu.ref, fu.mr.sha, detail=f"no model budget: {exc}")
+            elif (kind == TEMPORARY and not dry_run and self.cfg.auto_retry.enabled
                     and self.cfg.auto_retry.check_services_first and not self._services_ok()):
                 # The gateway or GitLab is down: try again later without using up one of the round's attempts.
                 log.info("%s: a service is unavailable; retrying later without counting an attempt", fu.ref)
@@ -726,6 +730,8 @@ class FollowUpWorker:
             report = check_issue(self.forge, self.state, self.runner, cfg, issue=issue, gw=gw, tasking=tasking, later=later)
             if report is None:
                 continue
+            if report.status != DONE and is_spent(report.detail):       # checked and pushed when there is budget again
+                raise RuntimeError(report.detail)
             if report.status != DONE:
                 log.warning("%s: could not check the acceptance criteria of %s again: %s", fu.ref, issue.ref, report.detail)
                 notes.append(f"⚠️ I couldn't check the acceptance criteria of {issue.ref} again: {report.detail[:300]}")

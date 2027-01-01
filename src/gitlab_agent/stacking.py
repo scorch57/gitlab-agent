@@ -125,12 +125,16 @@ def developer_note(tokens: int) -> str:
 
 
 def decide_split(cfg: Any, decider: Decider, llm: Any, issue: Any, gate: Any = None,
-                 deliver: str = "stacked", model: str | None = None) -> SplitPlan:
+                 deliver: str = "stacked", model: str | None = None, forced: bool = False) -> SplitPlan:
     """Ask whether to split, and if so, plan the parts (sized for the developer `model`). Always returns a plan (split=False when not splitting)."""
     gate = gate or cfg.decisions.split
     tokens = context_tokens(cfg, gate, model)
     text = issue_text(issue) + "\n\n" + developer_note(tokens)
     now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
+    if forced:            # it used a whole budget cycle without getting finished (spending.py): no need to ask
+        parts = plan_parts(cfg, llm, text, gate.max_parts, tokens=tokens, deliver=deliver)
+        return SplitPlan(len(parts) > 1, parts=parts if len(parts) > 1 else [], created=now, deliver=deliver,
+                         source="it needs more than one budget cycle")
     if len(f"{issue.title}\n{issue.description or ''}") < gate.min_issue_chars:
         return SplitPlan(False, source="too short to split", created=now)
     result = decider.ask(text, [customized(SPLIT_QUESTION, gate)], purpose="developer.split", ref=issue.ref)

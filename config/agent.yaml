@@ -73,6 +73,9 @@ auto_retry:                 # retry agent::failed issues by itself when the fail
   checks:                              # its own build/lint/tests still failing at the end
     retries: 1
     wait_minutes: [30]
+  spend:                               # the gateway's dollar budget ran out: continued once there is budget again
+    retries: 3
+    wait_minutes: [5]
   check_services_first: true           # wait (without using a retry) while the model gateway is down
 
 learning:                   # reflection: a learning.md per project and role, maintained from feedback
@@ -212,6 +215,11 @@ model_selection:            # optional: choose the model per step from the gatew
   probe: true               # try a tool call with a candidate before using it
   probe_timeout_seconds: 60 # a candidate slower than this to answer the probe counts as down
   use_gateway_info: true    # also read LiteLLM's /model_group/info and /model/info
+
+spending:                   # keep to the dollar budget the gateway gives this agent's key (README "Budget from the gateway")
+  enabled: true             # changes nothing while the key has no budget
+  recheck_minutes: 30       # how often to ask the gateway again while nothing runs
+  economy_below: 0.25       # with model_selection: below this share of the budget, prefer the cheapest model a step's rule names
 
 tasking:
   read_repo_instructions: true

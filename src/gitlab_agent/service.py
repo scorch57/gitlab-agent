@@ -31,9 +31,12 @@ class WorkSource(Protocol):
 
 
 class AgentService:
-    def __init__(self, config: Config, source: WorkSource, handler: Callable[[Any], Any], state: StateStore):
+    def __init__(self, config: Config, source: WorkSource, handler: Callable[[Any], Any], state: StateStore,
+                 llm: Any = None):
         self.cfg = config
         self.source = source
+        self.llm = llm                        # its `spending` tracker (if any) says whether there is budget to work
+        self._no_budget = False
         self.handler = handler
         self.state = state
         self.stop_event = threading.Event()
@@ -66,13 +69,33 @@ class AgentService:
         self.state.heartbeat(cycle=self._cycles, role=self.cfg.agent.role, active=sorted(self._active),
                              last_error=self._last_error, interval=self.cfg.poll.interval_seconds)
 
+    def _has_budget(self) -> bool:
+        """Is there any of the gateway's budget left to work with? Logged when that changes."""
+        tracker = getattr(self.llm, "spending", None)
+        if tracker is None:
+            return True
+        try:
+            status = tracker.refresh(self.llm)
+            able = tracker.can_work(self.llm, self.cfg.agent.role)
+        except Exception:
+            log.exception("Could not check the model budget")
+            return True
+        if able == self._no_budget:
+            self._no_budget = not able
+            if not able:
+                log.warning("The model budget is used up (%s): starting nothing until there is budget again",
+                            status.describe())
+            else:
+                log.info("There is model budget again: %s", status.describe())
+        return able
+
     def poll_once(self) -> list[Future[Any]]:
         self._reap()
         self._cycles += 1
         submitted: list[Future[Any]] = []
         capacity = self.cfg.poll.max_concurrent_tasks - len(self._active)
         items: list[Any] = []
-        if capacity > 0:
+        if capacity > 0 and self._has_budget():
             try:
                 items = self.source.find_work(set(self._active), capacity)
                 self._last_error = None

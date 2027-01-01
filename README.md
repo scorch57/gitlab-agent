@@ -107,6 +107,7 @@ look recoverable are retried by the developer itself:
 | `temporary` | model gateway unreachable, timed out, rate-limited (429) or 5xx; GitLab 5xx; network errors on clone/fetch/push | 3, after about 10, 30 and 120 minutes, and only once the gateway answers again |
 | `budget` | iteration or time limit, stuck in a loop | 1, after 30 minutes, starting from its hand-off notes |
 | `checks` | its own build/lint/tests still failing at the end | 1, after 30 minutes, from its notes |
+| `spend` | the gateway's dollar budget ran out during the work | 3, from its saved work, each once there is budget again (see [Budget from the gateway](#budget-from-the-gateway-spending)) |
 | `human` | protected test changed, permission denied or protected branch, setup command failed, model not making real tool calls, request errors (e.g. unknown model), anything it can't classify | never |
 
 When it retries, it removes `agent::failed` itself and comments, for example "🔁 Retrying automatically
@@ -989,6 +990,40 @@ first that passes is used. If none does, the configured model is used and the lo
 `gitlab-agent models` lists the catalog and shows what each of the role's steps would get and why, even with
 selection off (`--all-steps` for every role, `--no-probe` to skip the probes); `check` reports the choices when
 selection is on. Each choice is logged when it changes, and the merge request footer names the models used.
+
+## Budget from the gateway (`spending`)
+
+Each agent keeps to the dollar budget its own gateway key has. Nothing needs configuring in the agent, and nothing
+changes while the key has no budget. Set one in LiteLLM (`max_budget` and `budget_duration` on the key).
+
+**What it knows.** LiteLLM sends the key's spend, and its budget if it has one, with every reply. *When* the budget
+resets is only in `/key/info`, which a key may read if `/key/info` is among its allowed routes; without that the agent
+still works, but says "when the gateway's budget resets" instead of a date. A refusal because a team's or user's budget
+is used up is recognised too, though only once it happens: those amounts aren't sent. `gitlab-agent check` prints the budget.
+
+**What it does with it:**
+
+* **Model choice** (with `model_selection.enabled`): when less than `economy_below` (25%) is left, or a task would
+  probably cost more than what's left, each step prefers the cheapest model that its rule names (its `models` list, or
+  a `require`d or `prefer`red tag). Models the rule doesn't name are never chosen for their price, so list the cheaper
+  ones you accept. A step with only one such model keeps it. Models without a price in LiteLLM are not ranked by price,
+  and LiteLLM doesn't count them towards the budget either.
+* **Too large for this cycle:** a new issue isn't started if work like it can cost more than what's left. It gets one
+  comment and starts in the next cycle; what's left goes to follow-ups on open merge requests. A full budget always
+  lets an issue start.
+* **Budget used up during the work:** the changes are saved, the issue or merge request is continued by itself once there
+  is budget again, and it doesn't count as a failed attempt of a follow-up or review. Until then nothing is started.
+* **Free models:** a model the gateway prices at 0 isn't held to the budget (LiteLLM doesn't either). Where a step's rule names one,
+  it is what the step falls back to once the budget is used up, and work on it never waits. So with a paid API next to
+  local models: give the local ones a cost of 0 (not no cost) and name both in the rule.
+* **Too large for any cycle:** an issue that has used a whole budget without getting finished is split into parts
+  (if splitting is on, `decisions.split`).
+
+**How it estimates.** From what the agent's own finished tasks used (issues, follow-ups, reviews and planning separately):
+the cost that 4 of 5 stayed under, at the price of the model that would do the work, and at least what the issue has
+already used. It needs 5 finished tasks of a kind first; until then issues start as usual. It can't tell a large
+issue from a small one before starting: on real history, an issue's length and number of criteria hardly
+predicted its cost. Calls to a separate decision model count towards the spend but not the estimates.
 
 ## Context limits from the gateway (`runner.context_source`)
 

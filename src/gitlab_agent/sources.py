@@ -8,6 +8,8 @@ from typing import Any
 
 from .config import Config
 from .forge.base import Forge, Issue, MergeRequest
+from .model_select import selector_for
+from .spending import tracker_for
 from .state import StateStore
 
 log = logging.getLogger(__name__)
@@ -29,7 +31,7 @@ class IssueSource:
         model gateway answers again; until then they keep waiting without using up a retry. Returns the issues
         released for another attempt (their labels are updated in place, so they're picked up this poll).
         """
-        from .failures import KIND_TEXT, FailureLog, plan
+        from .failures import KIND_TEXT, SPEND, FailureLog, plan
 
         R, L = self.cfg.auto_retry, self.cfg.labels
         if not R.enabled:
@@ -53,6 +55,8 @@ class IssueSource:
                 if not gateway_up:
                     log.info("Not retrying %s yet: the model gateway still isn't answering", issue.ref)
                     continue
+            if rec.kind == SPEND and (tracker := tracker_for(self.cfg)) and not tracker.can_work(self.llm, self.cfg.agent.role):
+                continue                                   # waits for the budget without using up a retry
             policy = getattr(R, rec.kind)
             rec.used[rec.kind] = used + 1
             rec.pending_retry = True
@@ -120,6 +124,45 @@ class IssueSource:
         except Exception:
             log.exception("Could not comment on %s", issue.ref)
 
+    def over_budget(self, issue: Issue) -> bool:
+        """Would the issue probably need more than is left of the gateway's budget? It then waits for the next budget
+        cycle, and what is left goes to follow-ups on open merge requests. The issue gets one comment per cycle."""
+        tracker = tracker_for(self.cfg)
+        if tracker is None or tracker.status.limit is None:
+            return False
+        model = None
+        try:
+            if selector := selector_for(self.cfg, self.llm):
+                model = selector.select("developer.execute").model
+            need = tracker.too_large_now("issue", issue.ref, model or self.cfg.llm.model)
+        except Exception:
+            log.exception("Could not compare %s with the model budget", issue.ref)
+            return False
+        status = tracker.status
+        if need is None:
+            self._waiting.pop(f"budget:{issue.ref}", None)
+            return False
+        if f"budget:{issue.ref}" not in self._waiting:
+            why = f"it may need ${need:.2f} and {status.describe()}"
+            self._waiting[f"budget:{issue.ref}"] = why
+            log.info("%s waits for the next budget cycle: %s", issue.ref, why)
+            if self.cfg.agent.post_status_comments:
+                self._say_over_budget(issue, need, status)
+        return True
+
+    def _say_over_budget(self, issue: Issue, need: float, status: Any) -> None:
+        mark = f"<!-- gitlab-agent-budget cycle={int(status.resets_at or 0)} -->"
+        try:
+            me = self.forge.whoami().username
+            if any(mark in n.body and n.author_username == me for n in self.forge.load_notes(issue, 100)):
+                return
+            self.forge.comment(issue, (
+                f"⏸️ This is probably too large for what's left of my model budget: work like this can cost up to about "
+                f"${need:.2f}, and ${status.left:.2f} of ${status.limit:.2f} is left. I'll start it {status.resets()}, and "
+                f"keep what's left for open merge requests.\n\n{mark}"))
+        except Exception:
+            log.exception("Could not comment on %s", issue.ref)
+
     def find_work(self, active: set[str], limit: int) -> list[Issue]:
         ready = []
         issues = self.forge.list_assigned_issues()
@@ -132,7 +175,7 @@ class IssueSource:
             if not ok:
                 log.debug("Skipping %s: %s", issue.ref, why)
                 continue
-            if self.must_wait(issue, active):
+            if self.must_wait(issue, active) or self.over_budget(issue):
                 continue
             ready.append(issue)
             if len(ready) >= limit:

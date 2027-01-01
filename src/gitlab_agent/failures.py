@@ -6,6 +6,7 @@ Every `agent::failed` the developer sets now carries a kind:
   5xx). Retried a few times with growing waits, once the services answer again.
 * ``budget``: the run hit its iteration/time limit or got stuck. Retried once after a pause, from its hand-off notes.
 * ``checks``: its own verification (build, lint, tests) still failed at the end. Retried once, from its notes.
+* ``spend``: the gateway's dollar budget ran out. Continued from the saved work once there is budget again.
 * ``human``: anything else: a protected test changed, permission denied or branch protected, a setup command
   failed, the model isn't making real tool calls, or an error it can't classify. Never retried automatically.
 
@@ -23,11 +24,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-TEMPORARY, BUDGET, CHECKS, HUMAN = "temporary", "budget", "checks", "human"
+from .spending import is_spent
+
+TEMPORARY, BUDGET, CHECKS, SPEND, HUMAN = "temporary", "budget", "checks", "spend", "human"
 KIND_TEXT = {
     TEMPORARY: "a service was temporarily unavailable",
     BUDGET: "the run ran out of budget",
     CHECKS: "its own checks still failed",
+    SPEND: "the model gateway's budget was used up",
     HUMAN: "this needs a person",
 }
 MARKER_RX = re.compile(r"<!-- gitlab-agent-failure (?P<attrs>[^>]*?) -->")
@@ -49,6 +53,8 @@ _TEMPORARY_NAMES = {"APIConnectionError", "APITimeoutError", "RateLimitError", "
 
 def classify_text(text: str) -> tuple[str, str] | None:
     """Classify an error message; None if it says nothing either way."""
+    if is_spent(text):
+        return SPEND, "the gateway's budget was used up"
     m = _GATEWAY_RX.search(text or "")
     if m:                                  # the agent loop's own report of a failed model call
         name, rest = m.group("name"), m.group("rest")
@@ -67,6 +73,8 @@ def classify_exception(exc: BaseException) -> tuple[str, str]:
     """(kind, short reason) for an exception that ended a task."""
     name = type(exc).__name__
     text = f"{name}: {exc}"
+    if is_spent(text):
+        return SPEND, "the gateway's budget was used up"
     status = _status_code(exc)
     if status is not None:
         if status == 429 or status >= 500:

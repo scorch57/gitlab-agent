@@ -334,6 +334,8 @@ class AutoRetrySection(BaseModel):
     temporary: RetryPolicy = Field(default_factory=lambda: RetryPolicy(retries=3, wait_minutes=[10, 30, 120]))
     budget: RetryPolicy = Field(default_factory=lambda: RetryPolicy(retries=1, wait_minutes=[30]))
     checks: RetryPolicy = Field(default_factory=lambda: RetryPolicy(retries=1, wait_minutes=[30]))
+    # The gateway's dollar budget ran out during the work: continued once there is budget again (see spending.py).
+    spend: RetryPolicy = Field(default_factory=lambda: RetryPolicy(retries=3, wait_minutes=[5]))
     # Before retrying a temporary failure, check the model gateway answers; while it doesn't, keep waiting
     # without using up a retry.
     check_services_first: bool = True
@@ -673,6 +675,14 @@ class ModelSelectionSection(BaseModel):
     use_gateway_info: bool = True        # also read LiteLLM's /model_group/info and /model/info
 
 
+class SpendingSection(BaseModel):
+    """Keep to the dollar budget the gateway gives this agent's key (README "Budget from the gateway")."""
+    enabled: bool = True                 # without a budget on the key this changes nothing
+    recheck_minutes: int = Field(default=30, ge=1)   # how often to ask the gateway again while nothing runs
+    # With model selection on: below this share of the budget, prefer the cheapest model a step's rule names.
+    economy_below: float = Field(default=0.25, ge=0, le=1)
+
+
 class Config(BaseModel):
     agent: AgentSection = Field(default_factory=AgentSection)
     gitlab: GitLabSection
@@ -695,6 +705,7 @@ class Config(BaseModel):
     manager: ManagerSection = Field(default_factory=ManagerSection)
     decisions: DecisionsSection = Field(default_factory=DecisionsSection)
     model_selection: ModelSelectionSection = Field(default_factory=ModelSelectionSection)
+    spending: SpendingSection = Field(default_factory=SpendingSection)
     logging: LoggingSection = Field(default_factory=LoggingSection)
 
     @model_validator(mode="after")

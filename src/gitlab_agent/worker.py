@@ -28,6 +28,7 @@ from .grouping import LINKED_ISSUE_RX, Home, IssueGrouper
 from .failures import FailureLog, FailureRecord, KIND_TEXT, classify_exception, classify_result, marker, plan
 from .learning import LearningStore
 from .skills import attach_skills
+from .spending import tracker_for
 from .state import StateStore
 from .tasking import project_dir_name, resolve_tasking
 
@@ -224,7 +225,15 @@ class IssueWorker:
         if will_retry:
             policy = getattr(self.cfg.auto_retry, kind)
             again = "from these notes" if kind in ("budget", "checks") else "once the services answer again"
-            text = (f"**This looks recoverable** ({KIND_TEXT[kind]}), so I'll try again automatically in about "
+            tracker = tracker_for(self.cfg)
+            if kind == "spend":
+                when = tracker.status.resets() if tracker else "once there is budget again"
+                text = (f"**My model budget ran out while I was working on this.** I'll continue by myself {when}"
+                        + (", in smaller parts, because this issue has already used more than one whole budget"
+                           if tracker and tracker.too_large_ever(issue.ref) and self._may_split() else "")
+                        + f" (attempt {used.get(kind, 0) + 1} of {policy.retries}). Add `{L.human_override}` to stop me.")
+            else:
+                text = (f"**This looks recoverable** ({KIND_TEXT[kind]}), so I'll try again automatically in about "
                     f"{wait} minutes, {again} (automatic retry {used.get(kind, 0) + 1} of {policy.retries}). "
                     f"Remove the `{L.failed}` label to retry sooner, or add `{L.human_override}` to stop me.")
         elif kind == "human":
@@ -419,14 +428,16 @@ class IssueWorker:
             return Outcome(WAITING, issue.ref, mr_url=home.mr.web_url,
                            detail=f"waiting for {home.mr.ref}: {home.wait}"), None, None
 
-        if plan is None:
+        tracker = tracker_for(cfg)
+        forced = bool(tracker and not (plan and plan.split) and tracker.too_large_ever(issue.ref))
+        if plan is None or forced:
             gate = self._split_gate(issue)
             if gate is not None:
                 # A grouped issue shares its merge request's branch, so its parts are commits on that branch. One
                 # that is stacked on another merge request is already a stack: its parts are commits too.
                 deliver = "commits" if home else self._deliver(gate)
                 plan = decide_split(cfg, self.decider, self.runner.llm, issue, gate=gate, deliver=deliver,
-                                    model=self._developer_model(issue))
+                                    model=self._developer_model(issue), forced=forced)
                 log.info("%s: split check: %s (%s)", issue.ref,
                          f"{len(plan.parts)} parts as {plan.deliver}" if plan.split else "no split", plan.source)
                 if not dry_run:
