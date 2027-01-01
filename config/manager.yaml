@@ -42,6 +42,7 @@ manager:
   blocked_label: agent-pm::blocked # issues with open dependencies wait unassigned, then are handed over
   max_new_issues_per_cycle: 3
   max_open_created_issues: 6       # per goal: no new issues while this many of its own are open
+  prove_fixes: true                # a "fix" issue needs a case where the code on the default branch really goes wrong
   duplicate_check: true            # before creating an issue, ask separately whether one already covers the work
   # Open issues that an older issue already covers, also ones people wrote (each is judged once; reopening sticks):
   #   close = label, comment naming the original, close (left open if work has started or the original is closed)

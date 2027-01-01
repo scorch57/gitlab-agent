@@ -8,6 +8,7 @@ developer role built on top of it; the reviewer role lives in ``gitlab_agent.rev
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -21,6 +22,7 @@ from ..context import ContextBudget
 from ..forge.base import Issue
 from ..llm import LLMClient, ToolCall
 from ..tasking import TaskingContext
+from . import build_files
 from .claims import missing_mentions
 from .references import REQUEST, ReferenceBook, literals, needs_reference
 from .repetition import find_repetition
@@ -30,6 +32,7 @@ from .tools import (FINISH, GIVE_UP, Tool, ToolContext, ToolError, builtin_tools
                     readonly_tools,
                     tasking_tools)
 from .tools.base import scrubbed_env, truncate
+from .tools.builtin import CHECK_BUILT, CONFIRM_REWRITES
 
 log = logging.getLogger(__name__)
 
@@ -43,7 +46,7 @@ TEXT_ONLY = "text_only"  # run_loop: the model kept answering in text without ca
 STUCK = "stuck"          # run_loop: the model kept repeating the same tool call with the same result
 
 HANDOFF_PROMPT = (
-    "You've run out of budget for this round, so stop working now and do not call any tools. Write a short "
+    "This round is over, so stop working now and do not call any tools. Write a short "
     "hand-off note (at most 200 words) for whoever continues: what you found, what you changed, what is still "
     "failing (quote the key error), and the exact next steps. Plain text only."
 )
@@ -76,6 +79,29 @@ def repeat_text(name: str, times: int, output: str) -> str:
                        "does, or do it another way without it. Then run the checks.")
     return text + ("If an edit can't find its text, the change may already be done or the file differs from what you think: "
                    "re-read the relevant lines, run the checks, and try a different approach. Otherwise finish or give up.")
+
+
+def file_version(workspace: Path, args: Any) -> tuple[str, str]:
+    """(path, hash of what the file has now)"""
+    path = str(args.get("path")) if isinstance(args, dict) else ""
+    try:
+        file = (workspace / path).resolve()
+        return file.relative_to(workspace.resolve()).as_posix(), hashlib.sha256(file.read_bytes()).hexdigest()
+    except (OSError, ValueError):
+        return path, ""
+
+
+_SHELL_BLOCK = re.compile(r"```(?:sh|bash|shell|console|powershell)\s*\n(.*?)```", re.S)
+_GIT_COMMAND = re.compile(r"`(git (?:checkout|restore|reset|revert|rm|mv|stash)\b[^`\n]*)`")
+
+
+def commands_not_in(plan: str, notes: list[Any]) -> list[str]:
+    """Commands from the last comment a person wrote that the plan doesn't mention."""
+    last = next((n.body for n in reversed(notes) if "🤖" not in n.body and not n.system), "")
+    lines = [l.strip().removeprefix("$ ") for block in _SHELL_BLOCK.findall(last) for l in block.splitlines()]
+    found = [l for l in lines if l and not l.startswith("#")] + [c.strip() for c in _GIT_COMMAND.findall(last)]
+    have = " ".join(plan.split())
+    return [c for c in dict.fromkeys(found) if " ".join(c.split()) not in have][:10]
 
 
 def truncated_nudge(tools: Any, controls: Any) -> str:
@@ -278,7 +304,9 @@ RFC number); never write such values into the plan from memory;
 
 You can't run commands or read documentation, and the execution model can. If the work depends on something you can't \
 see here, such as the API of a library, don't guess it and don't keep searching for it: plan the step as "look it up \
-first" (the library's source or `cargo doc`, `pip show`, `--help`), and say what to do if it doesn't fit. A review \
+first" (the library's source or `cargo doc`, `pip show`, `--help`), and say what to do if it doesn't fit. When a comment \
+asks for a command (such as `git restore src/x`), copy that command into the plan as its own step, in the order the comment \
+gives: it is not done until the execution model runs it. A review \
 suggestion that conflicts with what the issue asks for, or that would need a large change for little gain, may be \
 planned as a reply that explains why not.
 
@@ -367,8 +395,9 @@ class AgentRunner:
             env=scrubbed_env(self.cfg.passthrough_env, {**self.cfg.command_env, **tasking.env}),
             command_timeout=self.cfg.command_timeout_seconds,
             max_output_chars=self.cfg.max_tool_output_chars,
-            state={AUTO_FORMAT: self.cfg.test_file_patterns if self.cfg.protect_existing_tests else []}
-            if self.cfg.auto_format else {},
+            state={CHECK_BUILT: self.cfg.check_files_are_built, CONFIRM_REWRITES: self.cfg.confirm_rewrites,
+                   **({AUTO_FORMAT: self.cfg.test_file_patterns if self.cfg.protect_existing_tests else []}
+                      if self.cfg.auto_format else {})},
         )
 
     def add_references(self, ctx: ToolContext, tools: dict[str, Tool], tasking: TaskingContext, sources: list[str],
@@ -530,6 +559,8 @@ class AgentRunner:
         lost = reads = 0                # replies lost without a tool call; new reads since the last of them
         cut_offs: dict[str, int] = {}   # tool -> cut off at the output limit since it last worked
         loops: dict[str, int] = {}      # the same, for those that were repeating themselves
+        versions: dict[str, set[str]] = {}   # file -> the texts it has had since the checks last passed
+        back: dict[str, int] = {}       # file -> times it was put back to one of those
         book: ReferenceBook | None = ctx.state.get("references")
         last_prompt_tokens = 0
         if book and (note := book.correct_files()):      # restored work of an earlier attempt can be wrong
@@ -618,6 +649,7 @@ class AgentRunner:
                 messages[-1] = turn.as_message()
 
             done = False
+            went_back = ""
             repeat_hits: list[tuple[str, int, int, str]] = []   # tool, times seen, times unchanged, output
             for call in turn.tool_calls:
                 if done:
@@ -651,6 +683,17 @@ class AgentRunner:
                     cut_offs.pop(call.name, None)
                     loops.pop(call.name, None)
                 if call.name not in controls and call is not cut_off:   # cut-off calls are counted separately
+                    returned = False
+                    if call.name in ("write_file", "edit_file") and not output.startswith("Error"):
+                        file, text_hash = file_version(ctx.workspace, call.arguments)
+                        returned = text_hash in versions.setdefault(file, set())
+                        versions[file].add(text_hash)
+                        if returned:
+                            back[file] = back.get(file, 0) + 1
+                            went_back = file
+                    elif call.name == "run_checks" and output.startswith("All checks pass"):
+                        versions.clear()
+                        back.clear()
                     key = (call.name, call.raw_arguments.strip(), output[:2000])
                     seen[key] = seen.get(key, 0) + 1
                     if seen[key] == 1 and not output.startswith("Error"):
@@ -658,7 +701,7 @@ class AgentRunner:
                         if call.name in WRITING_TOOLS or reads >= _READS_THAT_COUNT:
                             lost = 0      # really moving again; one more search between two lost replies isn't
                     if seen[key] == 1 and call.name in WRITING_TOOLS and not output.startswith("Error") and \
-                            not (call.name == "run_command" and _FAILED_COMMAND.match(output)):
+                            not returned and not (call.name == "run_command" and _FAILED_COMMAND.match(output)):
                         unchanged.clear()
                     unchanged[key] = unchanged.get(key, 0) + 1
                     if seen[key] >= self.cfg.repeat_warning_threshold:
@@ -693,6 +736,11 @@ class AgentRunner:
                                  "the output-token limit (llm.max_tokens, or the gateway's own limit). The model keeps "
                                  "writing too much in one call; split the task into smaller parts or raise the limit")
                 break
+            if max(back.values(), default=0) >= self.cfg.repeat_stop_same_version:
+                file = max(back, key=lambda f: back[f])
+                result.status = STUCK
+                result.detail = f"Stuck: `{file}` was changed back to an earlier version of itself {back[file]} times"
+                break
             worst = max(repeat_hits, key=lambda h: h[1], default=None)
             still = max(repeat_hits, key=lambda h: h[2], default=None)
             if still and still[2] >= self.cfg.repeat_stop_unchanged:
@@ -704,6 +752,10 @@ class AgentRunner:
             if worst:                      # at the threshold and at every second repeat after it
                 if (worst[1] - self.cfg.repeat_warning_threshold) % 2 == 0:
                     steer(repeat_text(worst[0], worst[1], worst[3]), "repeat")
+            elif went_back and back.get(went_back) == self.cfg.repeat_warning_threshold:
+                steer(f"`{went_back}` has been put back to an earlier version of itself {back[went_back]} times now, so you are going round in "
+                      "circles between texts that didn't work. Stop rewriting it. Run the checks, read the first error, work out "
+                      "its cause, and make one small edit that changes something new.", "same_version")
             elif (file := next((f for f, n in refused.items() if n == self.cfg.repeat_warning_threshold), None)) and \
                     output.startswith("Error"):
                 steer(f"{refused[file]} edits of `{file}` in a row were refused, because their old text isn't in the file. Don't "
@@ -746,6 +798,8 @@ class AgentRunner:
             reports.append(f"$ {cmd}\n{res.render()}" + (f"\n{note}" if note else ""))
             if res.exit_code != 0:
                 return False, "\n\n".join(reports)
+        if self.cfg.check_files_are_built and commands and (unbuilt := build_files.problem(ctx.workspace)):
+            return False, unbuilt
         return True, "\n\n".join(reports)
 
     def run(
@@ -766,7 +820,10 @@ class AgentRunner:
         checklist: Any = None,
         test_permission: Any = None,
         plan_check: Callable[[str, bool], str | None] | None = None,
+        checked_later: bool = False,
     ) -> AgentResult:
+        """`checked_later`: the acceptance criteria are checked after this run, so a run that gets stuck with work that passes
+        the project's checks is handed on to that check instead of being thrown away."""
         transcript = Transcript(transcript_path)
         base = builtin_tools(self.cfg.allow_shell, self.cfg.denied_command_patterns)
         if checklist is not None:
@@ -787,14 +844,17 @@ class AgentRunner:
             task += "\n\n" + branch_context
         plan = None
         if planning is not None and planning.for_issues:
-            plan = self.plan(task=task, workspace=workspace, item=issue, tasking=tasking, planning=planning,
+            book = ctx.state.get("references")
+            plan_task = task + (f"\n\n## Parts of the documents this task names\n{book.sections_text}"
+                                if book and book.sections_text else "")
+            plan = self.plan(task=plan_task, workspace=workspace, item=issue, tasking=tasking, planning=planning,
                              transcript=transcript, metadata={"issue": issue.ref})
             if plan and plan_check:
                 # plan_check(plan, retried) -> feedback to plan again once, or None to go ahead
                 feedback = plan_check(plan.text, False)
                 if feedback:
                     transcript.write("steer", {"kind": "plan_check", "feedback": feedback[:2000]})
-                    again = self.plan(task=task + "\n\n" + feedback, workspace=workspace, item=issue,
+                    again = self.plan(task=plan_task + "\n\n" + feedback, workspace=workspace, item=issue,
                                       tasking=tasking, planning=planning, transcript=transcript,
                                       metadata={"issue": issue.ref})
                     if again:
@@ -805,9 +865,13 @@ class AgentRunner:
                     plan_check(plan.text, True)
             if plan:
                 task += "\n\n" + plan.task_section()
+                if left_out := commands_not_in(plan.text, issue.notes):
+                    task += ("\n\nThe latest comment gives these commands, and the plan doesn't have them because the planning "
+                             "model can't run any. Unless they're clearly done already, run them first:\n"
+                             + "\n".join(f"- `{c}`" for c in left_out))
         task += reference_text
         if previous_handoff:
-            task += ("\n\n## Notes from the previous attempt (it ran out of budget)\n"
+            task += ("\n\n## Notes from the previous attempt (it stopped before it was finished)\n"
                      f"{previous_handoff}\n\nThe repository is fresh; earlier changes were not kept.")
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": build_system_prompt(
@@ -828,6 +892,8 @@ class AgentRunner:
             book = ctx.state.get("references")
             questions = " ".join(str(q) for q in call.arguments.get("questions") or [])
             if book and not book.needless_requests and (problem := book.needless(questions)):
+                return Control(problem, False)
+            if book and (problem := book.have_already(questions)):
                 return Control(problem, False)
             result.status = GAVE_UP
             result.detail = str(call.arguments.get("reason", "")).strip()
@@ -894,9 +960,25 @@ class AgentRunner:
         result.iterations, result.usage = loop.iterations, loop.usage
         result.model, result.served_model = loop.model, loop.served_model
         metadata = {"agent": self.agent_name, "role": "developer", "instance": self.instance_id, "issue": issue.ref}
-        if loop.status == STUCK and loop.missing_references:      # only people can move this on
-            result.status = GAVE_UP
-            result.detail, result.questions = needs_reference(", ".join(loop.missing_references))
+        book = ctx.state.get("references")
+        at_hand = {n: p for n in loop.missing_references if (p := book.in_repository(n.removeprefix("the value starting ")))} if book else {}
+        if loop.status == STUCK and loop.missing_references and len(at_hand) < len(loop.missing_references):
+            result.status = GAVE_UP                               # only people can move this on
+            result.detail, result.questions = needs_reference(", ".join(n for n in loop.missing_references if n not in at_hand))
+        elif loop.status == STUCK and at_hand:                    # the next attempt can: it is told where they are
+            result.status = EXHAUSTED
+            result.detail = ("Stuck: the model kept typing values from memory that the repository already has")
+            result.handoff = ("Don't type these values: " + "; ".join(f"{n} is in `{p}` in the last commit" for n, p in at_hand.items())
+                              + ". Load test values from their file and reuse existing constants.")
+        elif checked_later and loop.status == STUCK and tasking.verify and has_changes and has_changes() \
+                and not (finish_check and finish_check()) and self.run_verify(ctx, tasking.verify)[0]:
+            note = self.handoff_note(loop, model=tasking.model, metadata=metadata, tools=tools)
+            log.info("%s: the session got stuck, but its work passes the checks; checking it against the issue", issue.ref)
+            transcript.write("steer", {"kind": "stuck_but_passing", "detail": loop.detail})
+            result.status, result.detail = COMPLETED, ""
+            result.summary = ("The session stopped before it reported the work as finished. The project's checks pass on what it "
+                              "left." + (f"\n\n{note}" if note else ""))
+            result.commit_message = f"Work on {issue.ref}: {issue.title}"
         elif loop.status in (EXHAUSTED, STUCK):
             result.status, result.detail = EXHAUSTED, loop.detail
             result.handoff = self.handoff_note(loop, model=tasking.model, metadata=metadata, tools=tools)

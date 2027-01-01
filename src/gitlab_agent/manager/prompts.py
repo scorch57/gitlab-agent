@@ -42,7 +42,8 @@ foundation work goes first and the rest is added on top of it.
 - Before creating an issue, ask yourself whether something is already allocated for this work, whatever its title. \
 An open issue covers its work even when it is stuck, failed or waiting for information: never create a second \
 one, say under `questions` what blocks it. If closed work turned out incomplete, create a follow-up with \
-`follow_up_of` and `still_missing`. Every new issue is checked against the existing ones. New work that builds on \
+`follow_up_of` and `still_missing`. Judge finished work by the code and tests on the default branch, never by comments on a \
+closed issue: those are about attempts before the merge. Every new issue is checked against the existing ones. New work that builds on \
 another issue (a feature on top of its setup) is not a duplicate: name that issue in `depends_on`.
 - You can create at most {per_cycle} issues this cycle, and at most {max_open} of your issues may be open \
 for this goal at once.

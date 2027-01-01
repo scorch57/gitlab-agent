@@ -57,6 +57,7 @@ def build(make_config):
         llm = FakeLLM(script)
         servers.append(llm)
         overrides.setdefault("learning__enabled", False)   # covered in test_learning.py
+        overrides.setdefault("review__check_claims", False)   # covered in test_crypto_run_faults.py
         cfg = make_config(llm.url, **overrides)
         app = build_app(cfg)
         return app.service, app.worker, app.forge, cfg, llm

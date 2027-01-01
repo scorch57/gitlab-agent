@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import logging
 import os
+import re
+import shlex
 import sys
 from pathlib import Path
+from typing import Any
 
 from ...tasking import ScriptSpec, TaskingContext
 from .base import Tool, ToolContext, ToolError
@@ -26,9 +30,27 @@ def _interpreter_for(path: Path) -> list[str]:
     return ["/bin/bash", str(path)]
 
 
+def _argument_list(args: Any) -> list[str]:
+    """The arguments as a list. Models also send one string ("--test sha"), or a list as text."""
+    if isinstance(args, str):
+        text = args.strip()
+        try:
+            args = json.loads(text) if text.startswith("[") else shlex.split(text)
+        except ValueError:
+            args = None
+        if not isinstance(args, list):
+            raise ToolError(f"`args` arrived as {text[:80]!r}, which isn't a list. Send it as a JSON list with one string per "
+                            'argument, for example {"args": ["--test", "name"]}, or leave it out.')
+    out = [str(a) for a in (args or [])]
+    if bad := next((a for a in out if re.search(r'"\s*,\s*"|^\[|"\]$', a)), None):
+        raise ToolError(f"The argument {bad[:80]!r} looks like several arguments in one. Send `args` as a JSON list with one "
+                        'string per argument, for example {"args": ["--test", "name"]}, or leave it out.')
+    return out
+
+
 def script_tool(spec: ScriptSpec) -> Tool:
     def handler(ctx: ToolContext, args: list[str] | None = None) -> str:
-        argv = [str(a) for a in (args or [])]
+        argv = _argument_list(args)
         env = {
             "AGENT_WORKSPACE": str(ctx.workspace),
             "AGENT_PROJECT_PATH": ctx.issue.project_path,

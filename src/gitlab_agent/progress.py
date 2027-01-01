@@ -32,6 +32,7 @@ log = logging.getLogger(__name__)
 
 MAX_DIFF_CHARS = 12_000
 BASE_TRAILER = "Progress-Base"
+RESTORED_WORK = "have been re-applied to the working tree"      # in the task of an attempt that continues saved work
 _BASE_RX = re.compile(rf"^{BASE_TRAILER}: ([0-9a-f]{{7,40}})$", re.M)
 
 
@@ -71,8 +72,8 @@ class Restored:
         lines = ["## Unfinished work from the previous attempt"]
         when = f" (saved {self.saved_at})" if self.saved_at else ""
         if self.applied:
-            lines.append(f"The changes the previous attempt made but didn't finish{when} have been re-applied to "
-                         f"the working tree as uncommitted changes, from {self.source}. Files: "
+            lines.append(f"The changes the previous attempt made but didn't finish{when} {RESTORED_WORK} "
+                         f"as uncommitted changes, from {self.source}. Files: "
                          + ", ".join(f"`{f}`" for f in self.files[:40]) + (" …" if len(self.files) > 40 else "")
                          + ". They are unverified: read them, keep what is right, fix what isn't, and finish the "
                          "task. Don't start over unless they're wrong.")
@@ -190,6 +191,7 @@ class ProgressKeeper:
                 gw.fetch_ref(url, branch, "refs/agent/progress")
                 m = _BASE_RX.search(gw.git("log", "-1", "--format=%B", "refs/agent/progress"))
                 base = m.group(1) if m else gw.git("rev-parse", "refs/agent/progress~1")
+                base = self._without_known_commits(gw, base)
                 patch = gw.patch(base, "refs/agent/progress")
                 source = f"the branch `{branch}`"
                 saved_at = gw.git("log", "-1", "--format=%cd", "--date=format:%Y-%m-%d %H:%M",
@@ -221,6 +223,16 @@ class ProgressKeeper:
         log.info("Restored unfinished work for %s from %s (%d files)", key, source, len(files))
         return Restored(source, files, applied=True, saved_at=saved_at, remote_changes=remote_changes,
                         diff=patch.decode(errors="replace"))
+
+    @staticmethod
+    def _without_known_commits(gw: GitWorkspace, base: str) -> str:
+        """Where the saved work really starts. Commits after `base` that this branch already has (finished parts of a split
+        issue) are no unfinished work: applying them a second time conflicts and would throw everything away."""
+        common = gw.git("merge-base", "HEAD", "refs/agent/progress", check=False)
+        if common and common != base and subprocess.run(["git", "merge-base", "--is-ancestor", base, common], cwd=gw.path,
+                                                        capture_output=True).returncode == 0:
+            return common
+        return base
 
     # ------------------------------------------------------------------ clear
     def clear(self, gw: GitWorkspace | None, *, key: str, url: str | None, branch: str) -> None:

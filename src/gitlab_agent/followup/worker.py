@@ -555,7 +555,7 @@ class FollowUpWorker:
                 gw.push(push_url, force=False, rebase_on_reject=self.cfg.runner.rebase_on_push_rejection)
                 sha = gw.git("rev-parse", "HEAD")
                 notes = f"\n\n**Where I got to:**\n\n{handoff}" if handoff else ""
-                self._note(fu, (f"### 🤖 Follow-up: partial progress\n\nI ran out of budget ({detail}) before "
+                self._note(fu, (f"### 🤖 Follow-up: partial progress\n\nI stopped ({detail}) before "
                                 f"finishing, but my changes make more of the required checks pass, so I pushed them as "
                                 f"{sha[:8]}. I'll continue from here after the new pipeline runs.{notes}\n\n"
                                 f"{self._footer(loop.iterations, loop.usage, loop)}"), dry_run)
@@ -1167,7 +1167,7 @@ class FollowUpWorker:
         restored = None
         previous = self.state.load_handoff(fu.ref)
         if previous:
-            task += f"\n\n## Notes from the previous attempt (it ran out of budget)\n{previous}"
+            task += f"\n\n## Notes from the previous attempt (it stopped before it was finished)\n{previous}"
         if cfg.runner.resume_from_remote:
             restored = self.progress.restore(gw, key=f"mr:{fu.ref}", url=repo.clone_url, branch=wip)
             if restored:
@@ -1376,7 +1376,7 @@ class FollowUpWorker:
             if handoff and not dry_run:
                 self.state.save_handoff(fu.ref, handoff)
             return self._partial_fixes(fu, gw, repo.clone_url, tracker, loop,
-                                       f"I ran out of budget ({loop.detail or loop.status}) before finishing.",
+                                       f"I stopped ({loop.detail or loop.status}) before finishing.",
                                        dry_run, handoff=handoff)
         if loop.status in (EXHAUSTED, STUCK):
             return self._out_of_budget(fu, gw, repo.clone_url, loop, tools, tasking, ctx, baseline_passing, dry_run,

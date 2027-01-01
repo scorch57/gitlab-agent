@@ -227,6 +227,9 @@ can't recall these; they write something that looks right, or loop. For issues a
 
 1. **Recognises them.** If the task mentions such data (`references.keywords`), the RFCs involved are fetched before the run
    starts, and the task message lists each value under the name the task uses (`MODP_16`: write `{{ref:issue-2}}`).
+   Sections that the task names ("RFC 6234, sections 5 and 6") are put into the task in full, up to `max_section_chars`;
+   for other documents it lists the sections, and the model reads one with `fetch_reference` and `section`. FIPS 180 and 198 are
+   only published as PDF, so the RFCs with the same algorithms are used (6234 and 2104).
 2. **Never writes them from memory.** A `write_file`, `edit_file` or `run_command` containing a long number
    (`min_digits`, 160) that isn't in the last commit, the issue, a fetched document or a command's output is refused.
    If the constant's name matches exactly one published or pasted value, the write goes through and the digits are
@@ -237,7 +240,8 @@ can't recall these; they write something that looks right, or loop. For issues a
 4. **Inserts them exactly.** Each value found gets an id. The model writes `{{ref:rfc7919-1}}` and the agent puts in
    the digits, so nothing is copied by hand. A name works too: `{{ref:MODP_16}}`.
 5. **Asks people otherwise.** `request_reference`, or three failed attempts to make a value up, ends the run with a
-   comment naming what's needed (never a value it already has) and the `agent::needs-info` label (on a merge request: a comment). Paste the value in
+   comment naming what's needed (never a value it already has) and the `agent::needs-info` label (on a merge request: a comment). A question about something the last commit has is sent back once,
+   with the file it is in. Paste the value in
    a comment and remove the label; it's then available as `{{ref:issue-1}}`.
 
 Set `fetch: false` to always ask people. Limits: values shorter than `min_digits` aren't checked, and neither is what a
@@ -543,6 +547,10 @@ Weaker or misconfigured models fail in recognisable ways, so the loop watches fo
 | Symptom | What happens |
 |---|---|
 | The same tool call returns the same result `runner.repeat_warning_threshold` (3) times | The model is told to stop repeating it and to re-read and re-check. For a failing command or check it gets the error quoted and is told to change the cause. It is told again at every second repeat. At `runner.repeat_stop_threshold` (5) the round ends as **stuck** instead of using up the budget, and in any case after `runner.repeat_stop_unchanged` (6) times without a new change or a newly run command in between |
+| A file is put back to an earlier version of itself | That doesn't count as a change. The model is told after 3 times, and after `runner.repeat_stop_same_version` (6) the round ends as **stuck**, unless the checks passed in between |
+| `write_file` would drop most of a committed file | It's refused once, with the advice to change only what's needed with `edit_file`. The same call again goes through (`runner.confirm_rewrites`) |
+| The checks pass, but a new Rust file isn't part of the build (no `mod` line leads to it) | The checks and `finish` don't count as passed until it's declared or deleted (`runner.check_files_are_built`) |
+| A session gets stuck, but its work passes the checks and the issue has acceptance criteria | It goes on to the [acceptance check](#acceptance-criteria-acceptance), which decides, instead of being thrown away |
 | `runner.consecutive_error_warning` (6) tool errors in a row | The model is told to stop and re-read the errors |
 | Budget running low (75% and 90% of `max_iterations` by default) | The model is told how many steps are left and to finish with what works, or explain what's blocking it |
 | A response cut off at the output-token limit | The model is told what happened and to write large files in smaller pieces, or, if it can't write files, to make one short tool call |
@@ -586,8 +594,9 @@ When a developer run **fails, gives up or is interrupted**, its work isn't throw
 
 * **The issue's branch already exists** with no merge request (for example the push worked but creating
   the merge request failed, or a person started the work). The agent continues on that branch, keeping its
-  commits, and only fast-forwards it. A branch whose merge request was closed or merged isn't reused.
-* The model is shown what the re-applied work changes. A follow-up round then skips planning, as the plan is mostly carried out.
+  commits, and only fast-forwards it. Commits that the target branch got since (for example from the merge request below it)
+  are merged in if they don't conflict. A branch whose merge request was closed or merged isn't reused.
+* The model is shown what the re-applied work changes. Planning is then skipped, as the plan is mostly carried out.
 * **Saved unfinished work** (WIP branch, or the local copy) is re-applied to the current branch as
   uncommitted changes, with a three-way merge so it survives new commits. The model is told which files
   were restored, that they're unverified, and **which commits landed on the branch since** (by whom), so it
@@ -716,6 +725,10 @@ Write a goal as the outcome plus acceptance criteria (see `tasking-manager/`).
 
 * at most `max_new_issues_per_cycle` per cycle, and no new ones while `max_open_created_issues` of its
   own issues for the goal are open, so it plans a few steps ahead instead of dumping a backlog;
+* no fixes for code that is right (`prove_fixes`): an issue whose title says that something has to be fixed is created only after a
+  separate session has followed a concrete input through the code on the default branch and seen it go wrong. If it can neither
+  show nor rule that out, comments from people on the status issue let it through. Comments on a closed issue from before its
+  merge aren't shown to the manager, as they're about earlier attempts;
 * no duplicates (`duplicate_check`): titles that say the same thing are refused, and otherwise a separate, short
   model call sees the proposal next to the project's issues and says whether one already covers it. An open issue
   always blocks the new one, also when it is stuck or waiting for information; the manager then raises it under
@@ -1099,6 +1112,12 @@ a later commit should be raised in the first review, so fixes come in one round 
   diff, `get_mr_diff`, `read_file`). Submitting with files unread sends it back, up to twice. Files it
   never reads are named in the summary and **block the approval**. Lock files and minified or generated
   assets are skipped (`review.coverage_ignore`).
+* **Claims are checked** (`review.check_claims`): a review can state a bug as a fact although the code is right, and acting on it
+  breaks working code. So a second, read-only session follows each claim of a wrong result through the code with a concrete input.
+  A claim it can show gets that case added to the thread. Any other is listed in the summary as **not confirmed**, with what the
+  check found: it asks nothing of the developer, and if nothing else is left, a person decides about the approval. Nothing is
+  dropped, because the check can be wrong too (a small model once traced a real bug and then called it correct). Claims that aren't about a wrong result (a missing
+  test, security, unfinished work) are posted as before, and so is everything if the session fails.
 * **Final check** (`review.final_check`): before anything is posted, it's asked once whether there's
   anything else it would flag on a later review, and adds it. After a push-back, the model sends only
   what's new; earlier submissions are kept and merged.
@@ -1162,6 +1181,8 @@ instances, because `scope=all` includes every public and internal project the us
 | `runner.denied_command_patterns` | push/remote/credential regexes | Shell commands the agent may not run |
 | `runner.passthrough_env` / `command_env` | – | Deliberately expose env vars to agent commands |
 | `runner.auto_format` | true | When a `verify` check that only checks formatting fails (`cargo fmt`, `black`, `isort`, `ruff format`, `prettier`), run that formatter and check again. Test files the agent hasn't touched are left alone |
+| `runner.check_files_are_built` | true | New Rust source files that no `mod` line leads to fail the checks, which would otherwise pass without compiling them |
+| `runner.confirm_rewrites` | true | Refuse once to overwrite a committed file with a text that drops most of its lines |
 | `runner.save_progress_on_failure` | true | Push a failed or interrupted run's unfinished work to `agent/wip/…` (see [Unfinished work](#unfinished-work-is-pushed-and-picked-up-again)) |
 | `runner.resume_from_remote` | true | Before continuing, resume an existing issue branch and re-apply saved work |
 | `runner.rebase_on_push_rejection` | true | Replay onto commits pushed meanwhile instead of failing the push |
@@ -1283,7 +1304,7 @@ src/gitlab_agent/
                     push, thread replies), errors (split logs into single errors, track fixes), prompts
   worker.py         one issue: claim → clone → agent → commit → push → MR → labels/comments
   review/           reviewer role: source (ready MRs), worker (review → comments → approve),
-                    diff parser + inline positions, prompts, read-only tools
+                    proof (is a claimed bug real?), diff parser + inline positions, prompts, read-only tools
   manager/          project manager role: goals (goal.md / milestones, markers, state), source (which
                     goals are due, releasing blocked issues), worker (cycle, guarded create_issue,
                     status issue), prompts
@@ -1296,6 +1317,8 @@ src/gitlab_agent/
   forge/            Forge interface + GitLab implementation (add others here)
   agent/loop.py     role-agnostic tool-calling loop + developer role (verify-on-finish)
   agent/prompts.py  system/task prompt assembly
+  agent/sections.py the sections of an RFC that a task names
+  agent/build_files.py  new source files that the build doesn't include
   agent/tools/      built-in tools, script/Python tool loaders
   sdk.py            import surface for operator-written tools
 ```

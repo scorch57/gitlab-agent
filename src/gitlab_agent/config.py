@@ -198,6 +198,8 @@ class RunnerSection(BaseModel):
     repeat_stop_threshold: int = 5
     # Sooner than that if nothing was changed or newly run in between, so the result can't be another one.
     repeat_stop_unchanged: int = Field(default=6, ge=2)
+    # A file put back to an earlier version of itself this often, without the checks passing in between, also ends the round.
+    repeat_stop_same_version: int = Field(default=6, ge=2)
     # Lost replies (stuck repeating themselves, or cut off at the output limit before a tool call): after this many
     # the round ends as "stuck". Reading or searching a little in between doesn't start the count again.
     loop_stop_threshold: int = Field(default=3, ge=1)
@@ -234,6 +236,11 @@ class RunnerSection(BaseModel):
     # in these, existing lines may not be removed or changed. Matched against the path and the file name.
     # A failing formatter check (cargo fmt, black, isort, ruff format, prettier) runs the formatter and checks again.
     auto_format: bool = True
+    # New source files that the build doesn't include (Rust: no `mod` line leads to them) fail the checks, which would
+    # otherwise pass without having looked at them.
+    check_files_are_built: bool = True
+    # Overwriting a committed file with a text that drops most of its lines is refused once, with the advice to edit it.
+    confirm_rewrites: bool = True
     test_file_patterns: list[str] = Field(default_factory=lambda: [
         "tests/*", "test/*", "spec/*", "*/tests/*", "*/test/*", "*/__tests__/*", "*_test.*", "test_*.*",
         "*.test.*", "*.spec.*", "*Test.java", "*Tests.java", "*Test.kt", "*Tests.cs"])
@@ -307,6 +314,8 @@ class ReferencesSection(BaseModel):
         "www.rfc-editor.org", "datatracker.ietf.org", "www.ietf.org", "www.iana.org"])
     max_fetches: int = Field(default=10, ge=0)    # per run
     max_bytes: int = 2_000_000
+    # Text of the sections a task names ("RFC 6234, sections 5 and 6") that goes into the task message. 0 = only the values.
+    max_section_chars: int = Field(default=24_000, ge=0)
     timeout_seconds: int = 20
     # Words in the task that mean it probably needs such data; the task message then says where to look.
     keywords: list[str] = Field(default_factory=lambda: [
@@ -486,6 +495,11 @@ class ReviewSection(BaseModel):
         "*.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "*.min.js", "*.min.css", "*.map", "*.svg"])
     # Before posting, ask once: "anything else you'd flag on a later review? add it now".
     final_check: bool = True
+    # Before a review is posted, a second session works each claim that the code gives a wrong result through on a concrete
+    # input. Claims it can't show are listed in the summary for a person instead of opening a thread, and the merge request isn't
+    # approved automatically then.
+    check_claims: bool = True
+    claim_check_iterations: int = Field(default=40, ge=1)
     # Re-reviews see the earlier findings (with thread status and replies) and the changes since the last
     # reviewed commit, and report each finding as fixed / not fixed / obsolete.
     use_previous_reviews: bool = True
@@ -530,6 +544,9 @@ class ManagerSection(BaseModel):
     recheck_hours: float = Field(default=24, ge=0)          # run even with no changes after this long (0 = never)
     # Before creating an issue, ask in a separate model call whether an existing one already covers the work.
     duplicate_check: bool = True
+    # An issue that says finished code has to be fixed is created only after a separate session has followed a concrete
+    # input through the code on the default branch and seen it go wrong.
+    prove_fixes: bool = True
     # Open issues that an older one already covers, whoever wrote them. Each issue is judged once:
     #   close = label it, name the original in a comment and close it (only labelled and commented on when work on it
     #   has started, another issue depends on it, or the original is closed); flag = never close; off = don't look.

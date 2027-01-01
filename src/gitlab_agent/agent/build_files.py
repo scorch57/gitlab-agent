@@ -1,0 +1,86 @@
+"""New source files that the build never compiles.
+
+Cargo ignores a file that no `mod` line leads to, so its errors stay invisible and "all checks pass" says nothing about it.
+Only Rust needs this: Go compiles whole directories, and a Python file without an import is often meant to be that way.
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+from pathlib import Path
+
+_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+_MOD = re.compile(r"\bmod\s+(?:r#)?(\w+)\s*;")
+_INLINE_MOD = re.compile(r"\bmod\s+\w+\s*\{")
+_PATH = re.compile(r"#\[\s*path\s*=\s*\"([^\"]+)\"\s*\]")
+_INCLUDE = re.compile(r"\binclude(?:_str|_bytes)?!\s*\(\s*\"([^\"]+)\"")
+_TARGET_PATH = re.compile(r"^\s*path\s*=\s*\"([^\"]+\.rs)\"", re.M)
+
+
+def _git(workspace: Path, *args: str) -> list[str]:
+    res = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=workspace, capture_output=True, timeout=60)
+    return [l for l in res.stdout.decode("utf-8", "replace").splitlines() if l] if res.returncode == 0 else []
+
+
+def _new_files(workspace: Path) -> list[str]:
+    """Files this branch adds: untracked, staged, or in commits that no remote branch had when the work started."""
+    names = _git(workspace, "ls-files", "-o", "--exclude-standard")
+    names += _git(workspace, "diff", "--name-only", "--diff-filter=A", "HEAD")
+    names += _git(workspace, "log", "--name-only", "--diff-filter=A", "--format=", "HEAD", "--not", "--remotes=origin")
+    return sorted({n for n in names if n.endswith(".rs") and (workspace / n).is_file()})
+
+
+def _compiled(package: Path) -> set[Path]:
+    """Every file that the package's crate roots lead to."""
+    src = package / "src"
+    roots = [src / "lib.rs", src / "main.rs", package / "build.rs", *(src / "bin").glob("*.rs"), *(src / "bin").glob("*/main.rs")]
+    for folder in ("tests", "benches", "examples"):
+        roots += [*(package / folder).glob("*.rs"), *(package / folder).glob("*/main.rs")]
+    roots += [package / p for p in _TARGET_PATH.findall((package / "Cargo.toml").read_text("utf-8", "replace"))]
+    crate_roots = {r.resolve() for r in roots if r.is_file()}
+    seen: set[Path] = set()
+    todo = list(crate_roots)
+    while todo:
+        file = todo.pop()
+        if file in seen or not file.is_file():
+            continue
+        seen.add(file)
+        text = _COMMENT.sub("", file.read_text("utf-8", "replace"))
+        folder = file.parent if file in crate_roots or file.name == "mod.rs" else file.parent / file.stem
+        for name in _MOD.findall(text):
+            found = [folder / f"{name}.rs", folder / name / "mod.rs"]
+            if _INLINE_MOD.search(text) and folder.is_dir():      # `mod a { mod b; }` is a/b.rs: any depth will do
+                found += [*folder.rglob(f"{name}.rs"), *folder.rglob(f"{name}/mod.rs")]
+            todo += [p.resolve() for p in found]
+        todo += [(file.parent / p).resolve() for p in (*_PATH.findall(text), *_INCLUDE.findall(text))]
+    return seen
+
+
+def not_built(workspace: Path) -> list[str]:
+    """New Rust files under a package's src/ that no `mod` line leads to."""
+    root = workspace.resolve()
+    out, packages = [], {}
+    for name in _new_files(workspace):
+        file = (root / name).resolve()
+        package = next((d for d in file.parents if (d / "Cargo.toml").is_file() and (d == root or root in d.parents)), None)
+        if package is None or package / "src" not in file.parents:
+            continue
+        if package not in packages:
+            packages[package] = _compiled(package)
+        if file not in packages[package]:
+            out.append(name)
+    return out
+
+
+def problem(workspace: Path) -> str:
+    """What to tell the model about them, or ''."""
+    try:
+        files = not_built(workspace)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if not files:
+        return ""
+    return ("These new files are not part of the build, so nothing in them was compiled, linted or tested, and the checks say "
+            "nothing about them: " + ", ".join(f"`{f}`" for f in files[:20]) + ". Declare each one with a `mod` line in its "
+            "parent module (for example `pub mod hash;` in `src/lib.rs`), or delete it if it isn't needed. Then run the "
+            "checks again: errors that were hidden so far will show up.")

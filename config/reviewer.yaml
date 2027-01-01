@@ -47,6 +47,7 @@ review:
   request_reviewers_on_approve: []   # e.g. ["alice"] -> added as MR reviewer ("review requested" email)
   mention_on_approve: []             # e.g. ["@alice", "@platform/reviewers"] -> mention notification
   inline_comments: true
+  check_claims: true        # a second session checks claims of wrong results on a concrete input; unconfirmed ones open no thread
   thoroughness: complete    # report everything worth fixing in one pass; "focused" = quick, top items only
   max_comments: 30          # inline comments; any more are listed in the summary note (never dropped)
   max_inline_diff_chars: 60000

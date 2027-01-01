@@ -65,6 +65,8 @@ def _find(items: list[Item], ref: str, what: str) -> Item:
     exact = [it for it in items if _norm(it.text) == want]
     if len(exact) == 1:
         return exact[0]
+    if exact and len({it.text for it in exact}) == 1:       # the same words twice: take the next one that isn't done
+        return next((it for it in exact if not it.done), exact[-1])
     cands = exact or [it for it in items if want in _norm(it.text)]
     if len(cands) == 1:
         return cands[0]

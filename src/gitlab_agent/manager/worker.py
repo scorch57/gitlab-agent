@@ -28,11 +28,13 @@ from ..spending import is_spent
 from ..state import StateStore
 from ..model_select import apply_selection
 from ..tasking import project_dir_name, resolve_tasking
+from ..review import proof
 from . import answers
 from .answers import Question
 from .duplicates import (DuplicateCheck, DuplicateReview, NoAnswer, duplicate_comment, find_original, linked_mr,
                          refusal)
-from .goals import CREATED_RX, STATUS_RX, Goal, ManagerState, created_marker, depends_on as issue_deps, fingerprint, norm_title, now, status_marker
+from .goals import (STATUS_RX, Goal, ManagerState, created_marker, depends_on as issue_deps, fingerprint, last_marker, norm_title, now,
+                    status_marker, without_footer)
 from .prompts import approval_request, build_manager_system_prompt, build_manager_task, issue_line
 from .source import permission_reviewers
 
@@ -102,6 +104,9 @@ CREATE_ISSUE_SCHEMA = {"type": "object", "properties": {
                            "description": "Optional exact replacements for those tests: `old code => new code`"},
 }, "required": ["title", "description"]}
 
+
+# An issue that says finished code is wrong: the developer would change that code, so the fault has to be real.
+FIX_TITLE = re.compile(r"(?i)^\W*(?:bug\s*)?(?:re-?)?(?:fix|correct|repair|debug|resolve)\b")
 
 ISSUE_CLAIM = "to move the goal forward without duplicating open or finished work"
 ISSUE_ADVICE = ("Look at the goal and the existing issues again (`list_issues`), then either rework it into a specific, "
@@ -394,6 +399,7 @@ class ManagerWorker:
         apply_selection(cfg, tasking, "manager.plan")
         tasking.learned = LearningStore(cfg).prompt_section("manager", goal.project_path)
 
+        checks_usage: dict[str, int] = {}
         created: list[Issue] = []
         dropped_labels: set[str] = set()
         goal_check = {"retry_pending": False}      # gate mode: the draft after a refused one is created either way
@@ -420,15 +426,52 @@ class ManagerWorker:
                 return f"#{issue.iid} would be created by you this cycle (dry run).\n\n{issue.description}"
             notes = self.forge.load_notes(issue, 10)
             out = [issue_line(issue, goal, requests.get(issue.iid)), f"URL: {issue.web_url}", "", (issue.description or "(no description)")[:6000]]
+            if issue.state == "closed" and (mr := merged_request(issue)):
+                when = mr.merged_at or mr.updated_at
+                old = [n for n in notes if n.created_at <= when]
+                notes = [n for n in notes if n.created_at > when]
+                out += ["", f"Done: !{mr.iid} was merged for this issue on {when[:16]}. " + (
+                    f"{len(old)} earlier comment(s) are left out: they are about attempts before the merge, not about the code that "
+                    "is on the default branch now. " if old else "") + "Read the code there to see how it works today."]
             if notes:
                 out += ["", "## Latest comments"] + [f"- @{n.author_username}: {n.body.strip()[:800]}" for n in notes]
             return "\n".join(out)
+
+        merged_cache: list[list[MergeRequest]] = []
+
+        def merged_request(issue: Issue) -> MergeRequest | None:
+            try:
+                if not merged_cache:
+                    merged_cache.append(self.forge.list_merged_merge_requests(goal.project_path, limit=200))
+                return linked_mr(issue.iid, merged_cache[0])
+            except Exception:
+                log.warning("Could not look up the merged requests of %s", goal.project_path, exc_info=True)
+                return None
+
+        def not_proven(title: str, description: str) -> str:
+            """Why an issue to fix finished code isn't created: nobody showed that the code on the default branch is wrong."""
+            if not m.prove_fixes or not FIX_TITLE.match(title):
+                return ""
+            (v,), _n, used = proof.check_claims(
+                self.runner, cfg, goal, gw.path, tasking, [("", f"{title}\n\n{description}")], [], transcript, role="manager",
+                title=f"Code on the default branch of {goal.project_path}. A project manager wants to open an issue that says it is wrong "
+                      "(whether its pipeline passes isn't known here)")
+            for k, n in used.items():
+                checks_usage[k] = checks_usage.get(k, 0) + n
+            transcript.write("fix_check", {"title": title, "verdict": v.verdict, "reason": v.reason, "case": v.case})
+            if v.verdict == proof.MISTAKEN or (v.verdict == proof.UNPROVEN and not human_notes):
+                log.info("%s: did not create %r: the fault isn't on the default branch (%s)", goal.ref, title, v.verdict)
+                return ("Not created: a check of the code on the default branch "
+                        + ("found that it is right" if v.verdict == proof.MISTAKEN else "couldn't find a case where it goes wrong")
+                        + f". {v.reason[:600]}\nComments on closed issues are often about earlier attempts. Don't propose this fix "
+                        "again; if you still doubt the code, say what exactly under `questions` in your status.")
+            return ""
 
         def create_issue(ctx: Any, title: str, description: str, labels: list[str] | None = None,
                          depends_on: list[int] | None = None, existing_test_changes: list[str] | None = None,
                          test_substitutions: list[str] | None = None, follow_up_of: int | None = None,
                          still_missing: str = "") -> str:
-            title, description = (title or "").strip(), (description or "").strip()
+            title, description = (title or "").strip(), without_footer(description or "")
             if not title or len(title) > 200:
                 raise ToolError("Give a specific title of at most 200 characters.")
             if len(description) < 80:
@@ -499,6 +542,8 @@ class ManagerWorker:
                     transcript.write("steer", {"kind": "depends_on_added", "title": title, "issues": missed})
                     deps = sorted({*deps, *missed})
                     blocked = [d for d in deps if by_iid[d].state != "closed"]
+            if problem := not_proven(title, description):
+                raise ToolError(problem)
             kept = []
             protected = ("agent::", "agent-pm::")
             for label in labels or []:
@@ -626,7 +671,7 @@ class ManagerWorker:
 
         def update_issue(ctx: Any, iid: int, reason: str, title: str = "", description: str = "") -> str:
             issue = change_target(iid, reason)
-            title, description = (title or "").strip(), (description or "").strip()
+            title, description = (title or "").strip(), without_footer(description or "")
             if not title and not description:
                 raise ToolError("Nothing to change: give a new title and/or a new description.")
             if title and (len(title) > 200 or (norm_title(title) != norm_title(issue.title) and any(
@@ -640,9 +685,9 @@ class ManagerWorker:
                 if "## Allowed test edits" in body:
                     raise ToolError("This issue asks for permission to adapt existing tests; don't rewrite it. "
                                     "Create a new issue instead if the plan changed.")
-                cut = body.find("\n---\n<sub>Created by")
+                cut = body.rfind("\n---\n<sub>Created by")
                 tail = body[cut:] if cut >= 0 else "\n\n" + created_marker(goal, issue_deps(issue))
-                if not CREATED_RX.search(tail):
+                if not last_marker(tail):
                     tail += "\n" + created_marker(goal, issue_deps(issue))
                 body = f"{description}\n{tail}"
             if not dry_run:
@@ -741,6 +786,8 @@ class ManagerWorker:
             nudge=f"Continue with the tools, create any issues that are needed, then call `{SUBMIT_STATUS}`.",
         )
 
+        for k, n in checks_usage.items():
+            loop.usage[k] = loop.usage.get(k, 0) + n
         refs = [f"#{i.iid}" for i in created]
         if not report:
             detail = loop.detail or f"model stopped without calling {SUBMIT_STATUS} ({loop.status})"

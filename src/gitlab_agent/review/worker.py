@@ -27,6 +27,7 @@ from ..state import StateStore
 from ..model_select import apply_selection
 from ..spending import is_spent
 from ..tasking import project_dir_name, resolve_tasking
+from . import proof
 from .diff import ParsedDiff, parse_diff
 from .prompts import (MARKER_RX, Finding, PreviousReview, build_review_system_prompt,
                       build_review_task_message)
@@ -247,6 +248,13 @@ class ReviewWorker:
         return True, f"approval check: {a.probability:.0%} ({result.note()})", "", ""
 
     # ------------------------------------------------------------------ helpers
+    def _approved_already(self, mr: MergeRequest) -> bool:
+        try:
+            return self.forge.whoami().id in self.forge.mr_approved_by(mr)
+        except Exception:
+            log.warning("Could not check who approved %s", mr.ref, exc_info=True)
+            return False
+
     def _redact(self, text: str) -> str:
         for secret in (self.cfg.gitlab.token.get_secret_value(), self.cfg.llm.api_key.get_secret_value()):
             if secret and len(secret) > 4:
@@ -504,10 +512,42 @@ class ReviewWorker:
                 raise ReviewIncomplete(TOOL_CALLING_PROBLEM)
             raise ReviewIncomplete(loop.detail or f"model stopped without calling submit_review ({loop.status})")
 
+        iterations, usage = self._check_claims(mr, parsed, submitted, gw.path, tasking, transcript)
+        loop.iterations += iterations
+        for k, v in usage.items():
+            loop.usage[k] = loop.usage.get(k, 0) + v
         outcome = self._publish(mr, parsed, submitted, max_comments, loop.iterations, loop.usage, dry_run,
                                 model_text=loop.model_text, previous=previous, diff_text=diff_text)
         transcript.write("result", {"status": outcome.status, "review": outcome.review})
         return outcome
+
+    def _check_claims(self, mr: MergeRequest, parsed: ParsedDiff, review: dict[str, Any], workspace: Path, tasking: Any,
+                      transcript: Transcript) -> tuple[int, dict[str, int]]:
+        """Take out the new points that claim a bug which a second session can't show (see proof.py)."""
+        comments, concerns = review["comments"], review["concerns"]
+        claims = [(f"{c.path}:{c.line}" if c.line > 0 else c.path, c.body) for c in comments] + [("", c) for c in concerns]
+        if not claims or not self.cfg.review.check_claims:
+            return 0, {}
+        transcript.write("claim_check", {"claims": claims})
+        verdicts, iterations, usage = proof.check_claims(self.runner, self.cfg, mr, workspace, tasking, claims,
+                                                         [f.path for f in parsed.files], transcript)
+        review["unproven"] = []
+        for (where, body), v, point in zip(claims, verdicts, [*comments, *concerns]):
+            if v.verdict == proof.SHOWN and isinstance(point, ReviewComment) and v.case:
+                point.body += f"\n\n**Case:** {v.case}"
+            elif v.verdict in (proof.UNPROVEN, proof.MISTAKEN):      # the check can be wrong as well, so a person sees them
+                review["unproven"].append((where, body, v.reason))
+            if v.verdict in (proof.UNPROVEN, proof.MISTAKEN):
+                log.info("%s: not posted as a problem (%s): %s | %s", mr.ref, v.verdict, " ".join(body.split())[:160],
+                         " ".join(v.reason.split())[:200])
+        keep = {id(p) for p, v in zip([*comments, *concerns], verdicts) if v.verdict not in (proof.UNPROVEN, proof.MISTAKEN)}
+        taken_out = len(claims) - len(keep)
+        review["comments"] = [c for c in comments if id(c) in keep]
+        review["concerns"] = [c for c in concerns if id(c) in keep]
+        if taken_out:            # the summary was written with those points in mind
+            review["summary"] = (f"{review['summary']}\n\n_A second check followed the review's claims through the code and didn't "
+                                 f"confirm {taken_out} of them, so what is said about them above may be wrong._")
+        return iterations, usage
 
     @staticmethod
     def _track_views(tools: dict[str, Any], parsed: ParsedDiff, viewed: set[str]) -> dict[str, Any]:
@@ -700,7 +740,10 @@ class ReviewWorker:
         held = False
         rc = review.get("review_check")
         review_flagged = bool(rc and rc.flagged)
-        if approve and review_flagged:
+        unproven: list[tuple[str, str, str]] = review.get("unproven") or []
+        if approve and unproven:
+            approve, held = False, True            # a doubt nobody could settle: a person decides, not the developer
+        elif approve and review_flagged:
             approve, held = False, True            # the review itself is in doubt: no approval on its word
         elif approve:
             approve, check_note, held_reason, advisory_note = self._approval_check(mr, review, diff_text)
@@ -717,7 +760,7 @@ class ReviewWorker:
                   "previous": {k: list(v) for k, v in statuses.items()}, "not_reviewed": not_reviewed,
                   "approval_check": check_note, "held": held, "advisory_doubt": bool(advisory_note),
                   "review_check": rc.score() if rc else "", "review_flagged": review_flagged,
-                  "not_confirmed_fixed": sorted(doubts), "left_out": [text for _x, text in nothing]}
+                  "unproven": [list(u) for u in unproven], "not_confirmed_fixed": sorted(doubts), "left_out": [text for _x, text in nothing]}
         if dry_run:
             return ReviewOutcome(DRY_RUN, mr.ref, mr.sha, review=record,
                                  detail=f"approve={approve} inline={len(placed)} other={len(unplaced)} "
@@ -763,7 +806,9 @@ class ReviewWorker:
                     log.exception("Could not request human reviewers on %s", mr.ref)
         if approve:
             try:
-                self.forge.approve_mr(mr, mr.sha)
+                # An approval that still stands can't be given again: GitLab refuses that as unauthorized.
+                if not self._approved_already(mr):
+                    self.forge.approve_mr(mr, mr.sha)
                 approval = "approved"
             except Exception as exc:
                 approval = f"failed: {self._redact(str(exc))[:300]}"
@@ -831,7 +876,15 @@ class ReviewWorker:
             parts += ["", f"**{'Review check' if review_flagged else 'Review check (advisory)'}:** besides the "
                       f"review itself, {rc.doubt(REVIEW_CLAIM)}, {what_now}. That check gives a number, not reasons.",
                       "", f"<sub>{rc.score()}</sub>"]
-        if held and review_flagged:
+        if unproven:
+            parts += ["", "**Not confirmed:** the review suspected these, but a second check didn't see the code go wrong. That "
+                      "check can be mistaken too, so they are listed here for a person and are no requests for a change:",
+                      *[f"- {f'`{where}`: ' if where else ''}{' '.join(body.split())}" + (f" <sub>Check: {' '.join(why.split())[:400]}</sub>" if why else "")
+                        for where, body, why in unproven]]
+        if held and unproven:
+            parts += ["", "**What to do:** someone who can approve decides whether any of them matters, and approves or comments. "
+                      "Nothing is needed from the author."]
+        elif held and review_flagged:
             parts += ["", "**What to do:** someone who can approve reviews the change and approves it, or comments "
                       "on anything they find. Nothing is needed from the author. A new commit gets a fresh "
                       "automated review."]

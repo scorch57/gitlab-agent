@@ -142,6 +142,9 @@ runner:
   repeat_warning_threshold: 3           # identical tool call + result this often: warn
   repeat_stop_threshold: 5              # ...this often: end the round as stuck (with a hand-off note)
   repeat_stop_unchanged: 6              # ...or this often with nothing changed or newly run in between
+  repeat_stop_same_version: 6           # a file put back to an earlier version of itself this often (checks not passing in between)
+  check_files_are_built: true           # new Rust files that no `mod` line leads to fail the checks
+  confirm_rewrites: true                # refuse once to overwrite a committed file with a text that drops most of it
   loop_stop_threshold: 3                # replies lost to repetition or the output limit: end the round after this many
   consecutive_error_warning: 6
   handoff_on_exhaustion: true           # out of budget/stuck: write a hand-off note for humans and the next try
@@ -170,6 +173,7 @@ references:                 # published values that must be exact: primes, table
   fetch: true               # offer fetch_reference: HTTPS text from these hosts only; false = always ask people
   allowed_hosts: ["www.rfc-editor.org", "datatracker.ietf.org", "www.ietf.org", "www.iana.org"]
   max_fetches: 10           # per run
+  max_section_chars: 24000  # text of the sections a task names ("RFC 6234, sections 5 and 6") that goes into the task; 0 = none
 
 planning:                   # optional: a separate planning model (read-only exploration, then a written plan)
   model: null               # e.g. planner-large; null = no planning step. Per project: `planner_model:` in config.yaml

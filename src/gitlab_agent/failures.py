@@ -29,7 +29,7 @@ from .spending import is_spent
 TEMPORARY, BUDGET, CHECKS, SPEND, HUMAN = "temporary", "budget", "checks", "spend", "human"
 KIND_TEXT = {
     TEMPORARY: "a service was temporarily unavailable",
-    BUDGET: "the run ran out of budget",
+    BUDGET: "the run got stuck or used up its steps",
     CHECKS: "its own checks still failed",
     SPEND: "the model gateway's budget was used up",
     HUMAN: "this needs a person",

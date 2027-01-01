@@ -132,6 +132,7 @@ class MergeRequest:
     draft: bool = False
     source_project_id: int | None = None
     updated_at: str = ""
+    merged_at: str = ""
     head_pipeline: Pipeline | None = None       # only on a single-MR fetch
     diff_refs: dict[str, str] | None = None     # base_sha / start_sha / head_sha; single-MR fetch only
     has_conflicts: bool = False                 # can't be merged into its target; only reliable on a single-MR fetch

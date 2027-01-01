@@ -18,7 +18,7 @@ from .agent.tools.base import ToolContext, scrubbed_env
 from .config import Config, SplitGate
 from .forge.base import ChangeRequestSpec, Forge, Issue
 from .git_ops import GitError, GitIdentity, GitWorkspace, branch_name_for
-from .progress import ProgressKeeper, wip_branch
+from .progress import RESTORED_WORK, ProgressKeeper, wip_branch
 from .decisions import Decider
 from .model_select import apply_selection
 from .checks import CHANGES_RESOLVE, PLAN_RESOLVES, CheckResult, run_check
@@ -314,7 +314,8 @@ class IssueWorker:
         if not dry_run:
             self.state.register_workspace(f"issue:{issue.ref}", kind="issue", project_id=issue.project_id,
                                           iid=issue.iid, path=str(gw.path), base=gw.base_sha, url=url,
-                                          wip=wip, progress_key=key, tests_base=getattr(gw, "tests_base", None))
+                                          wip=wip, progress_key=key, tests_base=getattr(gw, "tests_base", None),
+                                          pushed=gw.pushed_sha)
 
     def _pushed(self, issue: Issue, gw: GitWorkspace) -> None:
         self.state.register_workspace(f"issue:{issue.ref}", pushed=gw.pushed_sha)
@@ -661,11 +662,14 @@ class IssueWorker:
         if remote_tip:
             try:
                 gw.resume_branch(url, branch, base_ref)
-                resumed = gw.git("log", "--format=%h %an: %s", f"{gw.base_sha}..HEAD").splitlines()
+                resumed = gw.git("log", "--no-merges", "--format=%h %an: %s", f"{gw.base_sha}..HEAD").splitlines()
                 log.info("%s: continuing on the existing branch %s (%d commits)", issue.ref, branch, len(resumed))
+                if new := gw.catch_up(base_ref, mr_target):      # merged since the last attempt, e.g. the request below it
+                    log.info("%s: merged %d newer commit(s) of %s into %s", issue.ref, new, mr_target, branch)
+                gw.pushed_sha = gw.git("rev-parse", "HEAD")      # only what comes after this is unfinished work
             except GitError:
                 log.warning("%s: could not continue on %s; starting fresh", issue.ref, branch, exc_info=True)
-                remote_tip = None
+                remote_tip = gw.pushed_sha = None
                 gw.git("checkout", "-q", "--detach", base_ref)
                 gw.base_sha = gw.git("rev-parse", "HEAD")
         if not remote_tip:
@@ -697,10 +701,11 @@ class IssueWorker:
                 branch_context=context,
                 test_permission=test_permission,
                 finish_check=self._tests_check(gw, getattr(gw, "tests_base", gw.base_sha), against, issue),
-                planning=None if fix else cfg.planning,
+                planning=None if fix or self._continues(context) else cfg.planning,
                 checklist=(IssueChecklist(self.forge, issue)
                            if cfg.runner.update_issue_checklist and not dry_run else None),
                 plan_check=None if plan else self._plan_checker(issue, checks),
+                checked_later=self._criteria_come_next(issue, part),
             )
 
         if in_commits:
@@ -862,10 +867,11 @@ class IssueWorker:
                 branch_context=context + (f"\n\n{extra}" if extra else ""),
                 test_permission=test_permission,
                 finish_check=self._tests_check(gw, tests_base, mr.target_branch, issue),
-                planning=None if fix else cfg.planning,
+                planning=None if fix or self._continues(extra) else cfg.planning,
                 checklist=(IssueChecklist(self.forge, issue)
                            if cfg.runner.update_issue_checklist and not dry_run else None),
                 plan_check=None if plan else self._plan_checker(issue, checks),
+                checked_later=self._criteria_come_next(issue, None),
             )
 
         if plan:
@@ -1038,6 +1044,15 @@ class IssueWorker:
             if stop:
                 return stop, ""
         raise AssertionError("unreachable")
+
+    @staticmethod
+    def _continues(context: str | None) -> bool:
+        """Saved work was put back: what is left to do shows in it, and planning all of it again cost minutes on every attempt."""
+        return bool(context and RESTORED_WORK in context)
+
+    def _criteria_come_next(self, issue: Issue, part: int | None) -> bool:
+        """Is this work checked against the issue's criteria before anybody gets to see it? A part with its own merge request isn't."""
+        return bool(part is None and self.cfg.acceptance.enabled and criteria(issue.description))
 
     def _check_criteria(self, issue: Issue, gw: GitWorkspace, tasking: Any) -> Report | None:
         return check_issue(self.forge, self.state, self.runner, self.cfg.acceptance, issue=issue, gw=gw, tasking=tasking)

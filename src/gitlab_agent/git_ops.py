@@ -108,7 +108,7 @@ class GitWorkspace:
         self._askpass = self._write_askpass(helper_dir)
         self.branch: str | None = None
         self.base_sha: str | None = None
-        self.pushed_sha: str | None = None   # last commit pushed to the branch by this workspace
+        self.pushed_sha: str | None = None   # where unsaved work starts: the last commit pushed, or what the run resumed from
         self._rebase: tuple[str, str, str] = ('', '', '')    # (old tip, target, start) while one is in progress
         self.replaces: str | None = None     # after a rebase: the commit the remote branch must still be at to be replaced
 
@@ -268,6 +268,25 @@ class GitWorkspace:
                 self.abort_merge()
                 raise
             return files
+
+    def catch_up(self, ref: str, name: str) -> int:
+        """Merge what `ref` (branch `name`, already fetched) has and this branch hasn't, if that works without conflicts.
+        Returns the number of commits taken over; 0 leaves the branch as it was."""
+        new = int(self.git("rev-list", "--count", "--no-merges", f"HEAD..{ref}"))
+        if not new:
+            return 0
+        self.git("update-ref", "refs/agent/target", ref)
+        try:
+            if files := self.merge_target(name):
+                self.abort_merge()
+                log.info("%s has %d newer commit(s) that conflict in %s; continuing without them", name, new, ", ".join(files))
+                return 0
+        except GitError:
+            log.warning("Could not merge the newer commits of %s; continuing without them", name, exc_info=True)
+            self.abort_merge()
+            return 0
+        self.base_sha = self.git("merge-base", ref, "HEAD")
+        return new
 
     def merging(self) -> bool:
         return (self.path / ".git" / "MERGE_HEAD").exists()

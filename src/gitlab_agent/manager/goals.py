@@ -15,6 +15,8 @@ from ..config import Config
 from ..forge.base import Issue, Milestone
 
 CREATED_RX = re.compile(r"<!-- gitlab-agent:pm goal=(?P<goal>[\w.-]+)(?: depends=(?P<deps>[\d,]*))? -->")
+_FOOTER_RX = re.compile(r"(?:\n[ \t]*-{3,}[ \t]*)?\n?[ \t]*<sub>\s*Created by [^\n]*?\(project manager\)[^\n]*?</sub>[ \t]*")
+_ANY_MARKER_RX = re.compile(r"\n?[ \t]*<!--\s*gitlab-agent:pm(?:-status)?\b.*?-->", re.S)
 STATUS_RX = re.compile(r"<!-- gitlab-agent:pm-status goal=(?P<goal>[\w.-]+) -->")
 
 
@@ -59,7 +61,7 @@ class Goal:
         return True
 
     def created_by_me(self, issue: Issue) -> bool:
-        m = CREATED_RX.search(issue.description or "")
+        m = last_marker(issue.description)
         return bool(m and m.group("goal") == self.key)
 
     def is_status_issue(self, issue: Issue) -> bool:
@@ -67,8 +69,18 @@ class Goal:
         return bool(m and m.group("goal") == self.key)
 
 
+def last_marker(text: str | None) -> re.Match[str] | None:
+    """The marker the manager's code wrote is at the end; one before it was copied by the model from another issue."""
+    return next(reversed(list(CREATED_RX.finditer(text or ""))), None)
+
+
+def without_footer(text: str) -> str:
+    """An issue text from the model, without footers and markers it copied: only the code may write those."""
+    return _ANY_MARKER_RX.sub("", _FOOTER_RX.sub("", text)).strip()
+
+
 def depends_on(issue: Issue) -> list[int]:
-    m = CREATED_RX.search(issue.description or "")
+    m = last_marker(issue.description)
     if not m or not m.group("deps"):
         return []
     return [int(x) for x in m.group("deps").split(",") if x]

@@ -151,6 +151,7 @@ class _ReviewMixin(_FollowUpMixin):
             draft=bool(draft),
             source_project_id=getattr(obj, "source_project_id", None),
             updated_at=getattr(obj, "updated_at", "") or "",
+            merged_at=getattr(obj, "merged_at", "") or "",
             head_pipeline=pipeline,
             diff_refs=getattr(obj, "diff_refs", None) or None,
             has_conflicts=getattr(obj, "has_conflicts", None) is True,

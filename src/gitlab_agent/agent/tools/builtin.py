@@ -6,9 +6,11 @@ import difflib
 import os
 import re
 import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
+from .. import build_files
 from ..edits import indentation_match
 from .base import Tool, ToolContext, ToolError
 from .formatters import run_check
@@ -80,8 +82,34 @@ def read_file(ctx: ToolContext, path: str, start_line: int = 1, end_line: int | 
     return header + truncate(body, limit)
 
 
+CHECK_BUILT = "check_files_are_built"       # in ToolContext.state, set from the runner section
+CONFIRM_REWRITES = "confirm_rewrites"       # the same; then a dict of the rewrites already questioned
+
+
+def _loses_committed_work(ctx: ToolContext, target: Path, content: str) -> str:
+    """Why overwriting a file looks like a mistake, or ''. Asked once per file: the next call goes through."""
+    if not ctx.state.get(CONFIRM_REWRITES) or not target.is_file():
+        return ""
+    name = target.relative_to(ctx.workspace.resolve()).as_posix()
+    asked = ctx.state.setdefault("rewrites_asked", set())
+    if name in asked:
+        return ""
+    res = subprocess.run(["git", "show", f"HEAD:{name}"], cwd=ctx.workspace, capture_output=True)
+    old = [l.strip() for l in res.stdout.decode("utf-8", "replace").splitlines() if len(l.strip()) > 2] if res.returncode == 0 else []
+    kept = {l.strip() for l in content.splitlines()}
+    lost = sum(l not in kept for l in old)
+    if len(old) < 30 or lost < 0.6 * len(old):
+        return ""
+    asked.add(name)
+    return (f"Not written yet: {name} is finished, committed work, and this text would drop {lost} of its {len(old)} lines. "
+            "Don't write a file again from memory to change a part of it: read it, and change only the lines you need with "
+            "`edit_file`. If the whole file really has to be replaced, send the same call again and it will be written.")
+
+
 def write_file(ctx: ToolContext, path: str, content: str) -> str:
     target = ctx.resolve(path)
+    if why := _loses_committed_work(ctx, target, content):
+        raise ToolError(why)
     target.parent.mkdir(parents=True, exist_ok=True)
     existed = target.exists()
     target.write_text(content)
@@ -263,6 +291,9 @@ def make_run_checks(commands: list[str]) -> Tool:
                 failed += 1
                 status = "TIMED OUT" if res.timed_out else f"exit {res.exit_code}"
                 parts.append(f"FAIL  {cmd}  ({status})\n{condense_output(res.output)}" + (f"\n{note}" if note else ""))
+        if ctx.state.get(CHECK_BUILT) and (unbuilt := build_files.problem(ctx.workspace)):
+            return (f"Not done: the checks {'pass' if not failed else 'ran'}, but not on everything.\n\nFAIL  files in the build\n"
+                    f"{unbuilt}\n\n" + "\n\n".join(parts))
         head = "All checks pass." if not failed else f"{failed} of {len(commands)} checks failed."
         return head + "\n\n" + "\n\n".join(parts)
 
