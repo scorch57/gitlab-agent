@@ -95,7 +95,8 @@ class SpendTracker:
         self._lock = threading.RLock()
         self._task = threading.local()
         self._checked = 0.0               # when the gateway was last asked (or answered)
-        self._key_info_refused = False
+        self._info_at = 0.0               # when /key/info was last asked; replies don't tell when the budget resets
+        self._info_said = False
         self._said = ""
         try:
             data = json.loads(self.path.read_text())
@@ -135,10 +136,10 @@ class SpendTracker:
     def _update(self, spend: float | None, limit: float | None, resets_at: float | None = None) -> None:
         s = self.status
         if spend is not None and s.spend is not None and spend < s.spend * 0.9:      # a new cycle began
-            s.resets_at = None
+            s.resets_at, self._info_at = None, 0.0                                   # ask when the next one ends
         s.spend, s.limit, s.resets_at = spend, limit, resets_at or s.resets_at
         if s.resets_at and s.resets_at < time.time():
-            s.resets_at = None
+            s.resets_at, self._info_at = None, 0.0
         said = "" if limit is None else f"{limit:.2f}"
         if said != self._said:
             self._said = said
@@ -173,15 +174,20 @@ class SpendTracker:
             raise BudgetSpent(f"{SPENT}: {self.status.describe()}")
 
     def refresh(self, llm: Any) -> Status:
-        """Ask the gateway again if what we know is old, so a reset or a raised limit is noticed while nothing runs."""
+        """Ask the gateway again if what we know is old, so a reset or a raised limit is noticed while nothing runs. When
+        the budget resets is asked just as often while there is work, and also if the key couldn't read it before."""
         s = self.status
         now = time.time()
-        due = now - self._checked >= self.cfg.spending.recheck_minutes * 60 or bool(
-            s.resets_at and now >= s.resets_at > self._checked)
+        every = self.cfg.spending.recheck_minutes * 60
+        over = bool(s.resets_at and now >= s.resets_at)           # a new cycle has begun
+        due = now - self._checked >= every or (over and s.resets_at > self._checked)
+        known = False
+        if due or over or now - self._info_at >= every:
+            self._info_at = now
+            known = self.read_key_info()
         if not due:
             return s
         self._checked = now
-        known = self.read_key_info()
         if s.refused and self.free(None):          # a free model can't tell; let the next paid call find out
             s.refused = False
         # Without that route only a model call tells: one token, and only if there is a limit to watch.
@@ -199,18 +205,18 @@ class SpendTracker:
     def read_key_info(self) -> bool:
         from .model_select import Gateway
 
-        if self._key_info_refused:
-            return False
         gw = Gateway(self.cfg.llm.base_url, self.cfg.llm.api_key.get_secret_value())
         data, why = gw.first(f"{gw.root}/key/info")
         info = data.get("info") if isinstance(data, dict) else None
         if not isinstance(info, dict) or "spend" not in info:
-            if re.search(r"HTTP 4\d\d", why):
-                self._key_info_refused = True
+            if re.search(r"HTTP 4\d\d", why) and not self._info_said:
+                self._info_said = True
                 log.info("This key can't read its own budget (/key/info), so the reset date isn't known")
             return False
         with self._lock:
             self._update(_number(info.get("spend")), _number(info.get("max_budget")), _when(info.get("budget_reset_at")))
+            self._info_said = False
+            self._save()
         return True
 
     # ------------------------------------------------------------------ what work costs

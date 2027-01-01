@@ -250,3 +250,31 @@ def test_without_a_free_model_in_the_rule_nothing_starts(build):
     rules(cfg, {"steps": {"default": {"models": ["paid"]}}})
     tracker.status.limit, tracker.status.spend, tracker._checked = 5.0, 5.0, time.time()
     assert not service._has_budget()
+
+
+# ============================================================================ when it resets
+def test_reset_date_is_picked_up_once_the_key_may_read_it_even_while_working(client):
+    chat, tracker, llm, _ = client(["a", "b"])
+    llm.extra_headers = headers(1, 5)
+    chat.chat([{"role": "user", "content": "hi"}])
+    tracker.refresh(chat)                                          # the key may not read it yet
+    asked = llm.catalog_gets.count("/key/info")
+    when = time.time() + 3600
+    llm.key_info = {"spend": 1.0, "max_budget": 5.0, "budget_reset_at": datetime.fromtimestamp(when, timezone.utc).isoformat()}
+    assert tracker.refresh(chat).resets_at is None                 # not at every poll
+    assert llm.catalog_gets.count("/key/info") == asked == 1
+    tracker._info_at = time.time() - 31 * 60
+    chat.chat([{"role": "user", "content": "hi"}])                 # a fresh reply doesn't put it off
+    assert tracker.refresh(chat).resets_at == pytest.approx(when, abs=1)
+
+
+def test_the_next_reset_is_asked_for_after_one(client):
+    chat, tracker, llm, _ = client(["a"])
+    nxt = time.time() + 86400
+    tracker.status.limit, tracker.status.spend, tracker.status.resets_at = 5.0, 4.0, time.time() - 1
+    tracker._checked = tracker._info_at = time.time()
+    llm.extra_headers = headers(0.0, 5)
+    chat.chat([{"role": "user", "content": "hi"}])                 # spend fell: a new cycle
+    llm.key_info = {"spend": 0.0, "max_budget": 5.0, "budget_reset_at": datetime.fromtimestamp(nxt, timezone.utc).isoformat()}
+    status = tracker.refresh(chat)
+    assert status.resets_at == pytest.approx(nxt, abs=1) and status.left == 5.0

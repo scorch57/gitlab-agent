@@ -998,7 +998,8 @@ changes while the key has no budget. Set one in LiteLLM (`max_budget` and `budge
 
 **What it knows.** LiteLLM sends the key's spend, and its budget if it has one, with every reply. *When* the budget
 resets is only in `/key/info`, which a key may read if `/key/info` is among its allowed routes; without that the agent
-still works, but says "when the gateway's budget resets" instead of a date. A refusal because a team's or user's budget
+still works, but says "when the gateway's budget resets" instead of a date. It is asked again with the regular budget check
+(every `recheck_minutes`) and after each reset, so a key that gets access later doesn't need a restart. A refusal because a team's or user's budget
 is used up is recognised too, though only once it happens: those amounts aren't sent. `gitlab-agent check` prints the budget.
 
 **What it does with it:**
