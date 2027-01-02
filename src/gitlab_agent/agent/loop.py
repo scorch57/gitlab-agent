@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import re
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,8 +21,9 @@ from typing import Any, Callable
 from ..config import RunnerSection
 from ..context import ContextBudget
 from ..forge.base import Issue
-from ..llm import REWRITE, LLMClient, ToolCall
+from ..llm import REWRITE, TEXT_LIMIT, LLMClient, ToolCall
 from ..tasking import TaskingContext
+from .. import best_state
 from . import build_files
 from .claims import missing_mentions
 from .references import REQUEST, ReferenceBook, literals, needs_reference
@@ -33,7 +35,8 @@ from .tools import (FINISH, GIVE_UP, Tool, ToolContext, ToolError, builtin_tools
                     readonly_tools,
                     tasking_tools)
 from .tools.base import scrubbed_env, truncate
-from .tools.builtin import CHECK_BUILT, CONFIRM_REWRITES, EARLIER_WORK, uncommitted_files
+from .tools.builtin import (CHECK_BUILT, CHECK_SCORE, CONFIRM_REWRITES, EARLIER_WORK, LONG_EDIT_LINES,
+                            uncommitted_files)
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +65,9 @@ NO_CALL_NUDGE = (
 )
 WRITING_TOOLS = {"write_file", "edit_file", "delete_file", "run_command", "commit_fix"}   # these move the work forward
 _FAILED_COMMAND = re.compile(r"\[exit code (?!0\])")
+CHECKING_COMMAND = re.compile(r"\b(?:cargo|rustc|go|pytest|tox|npm|npx|yarn|pnpm|make|mvn|gradlew?|dotnet|ctest|python3?)\b|run-tests")
+WORSE_RUNS = 4           # check runs in a row that did worse than an earlier state, before the model hears about it
+INBOX_SECONDS = 180      # between two looks at new comments on the issue
 _READS_THAT_COUNT = 10   # or this many new reads and searches in a row
 
 
@@ -89,6 +95,24 @@ def repeat_text(name: str, times: int, output: str) -> str:
         return text + "Do what it says now, before anything else, and then run the checks."
     return text + ("If an edit can't find its text, the change may already be done or the file differs from what you think: "
                    "re-read the relevant lines, run the checks, and try a different approach. Otherwise finish or give up.")
+
+
+def calls_wrote(calls: list[ToolCall]) -> bool:
+    return bool(calls) and calls[-1].name in ("write_file", "edit_file")
+
+
+def committed_version(workspace: Path, file: str) -> str:
+    """For a committed file that was changed since: how it differs, and the way back. Otherwise ''."""
+    try:
+        res = subprocess.run(["git", "diff", "--no-color", "HEAD", "--", file], cwd=workspace, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    lines = [l for l in res.stdout.decode("utf-8", "replace").splitlines()[4:] if l.strip()] if res.returncode == 0 else []
+    if not lines or not any(l.startswith("-") for l in lines):       # new, unchanged, or nothing of it is gone
+        return ""
+    return (f"\n\nThe last commit has a version of this file that you changed since. `git checkout HEAD -- {file}` brings it back; then make "
+            "only the change you need. What your changes did to it (`-` is the committed text):\n```diff\n"
+            + "\n".join(lines[:40])[:2500] + "\n```")
 
 
 def file_version(workspace: Path, args: Any) -> tuple[str, str]:
@@ -161,7 +185,7 @@ def shorten_cut_off(call: ToolCall) -> None:
     call.raw_arguments = json.dumps(call.arguments)
 
 
-CUT_OFF = ("length", "repetition", REWRITE)   # finish reasons: output limit, a repeating reply, or an edit that only repeats a file
+CUT_OFF = ("length", "repetition", REWRITE, TEXT_LIMIT)   # finish reasons: output limit, a repeating reply, or an edit that only repeats a file
 LOST_DETAIL = ("Stuck: {n} replies hit the output limit before they got to a tool call, so nothing in them could be used. "
                "The task may need smaller steps, more information or a stronger model")
 LOOPING_DETAIL = ("Stuck: {n} replies got caught repeating the same text. A higher output limit "
@@ -264,6 +288,24 @@ def model_label(requested: str | None, served: str | None = None) -> str:
     if served and requested and served != requested:
         return f"model `{requested}` → `{served}`"
     return f"model `{requested or served}`"
+
+
+class FinishTries:
+    """A `finish` that fails again on the very same files says nothing new, so a few of those don't use up an attempt."""
+
+    def __init__(self, free: int = 3):
+        self.free, self.last = free, ""
+
+    def unchanged(self, workspace: Path) -> str:
+        """What to say if nothing was changed since the last refused `finish`, or ''."""
+        now = best_state.fingerprint(workspace)
+        same = bool(now) and now == self.last
+        self.last = now
+        if not same or self.free <= 0:
+            return ""
+        self.free -= 1
+        return ("Not finished: nothing was changed since the last time this was refused, so it fails in the same way. Calling `finish` "
+                "again won't help. Change the cause of the first error below, run the checks, and call `finish` when they pass.")
 
 
 @dataclass
@@ -564,6 +606,7 @@ class AgentRunner:
         max_nudges: int = 2,
         max_runtime_minutes: int | None = None,
         max_tokens: int | None = None,
+        inbox: Callable[[], str] | None = None,
     ) -> LoopResult:
         schemas = [t.schema() for t in tools.values()]
         for m in messages:
@@ -587,6 +630,11 @@ class AgentRunner:
         loops: dict[str, int] = {}      # the same, for those that were repeating themselves
         versions: dict[str, set[str]] = {}   # file -> the texts it has had since the checks last passed
         back: dict[str, int] = {}       # file -> times it was put back to one of those
+        long_refused: set[str] = set()  # files for which an edit with a long old text was refused
+        unchecked = 0                   # files written since anything was last built or tested
+        whole: dict[str, int] = {}      # file -> times it was written whole since then
+        max_text = self.cfg.max_text_chars if "edit_file" in tools else 0
+        read_inbox = time.monotonic()
         book: ReferenceBook | None = ctx.state.get("references")
         last_prompt_tokens = 0
         if book and (note := book.correct_files()):      # restored work of an earlier attempt can be wrong
@@ -603,11 +651,12 @@ class AgentRunner:
                 result.detail = f"Runtime limit of {minutes} minutes reached"
                 break
             self._compact(messages, last_prompt_tokens, budget)
-            watch = RewriteWatch(ctx.workspace, self.cfg.stop_long_edits if "edit_file" in tools else 0)
+            watch = RewriteWatch(ctx.workspace, self.cfg.stop_long_edits if "edit_file" in tools else 0, long_refused)
             try:
                 turn = self.llm.chat(messages, schemas, model=model, temperature=temperature,
                                      metadata=metadata, user=user, watch=watch,
-                                     **({"max_tokens": max_tokens} if max_tokens else {}))
+                                     **({"max_tokens": max_tokens} if max_tokens else {}),
+                                     **({"max_text": max_text} if max_text else {}))
             except Exception as exc:
                 log.exception("Model gateway call failed")
                 result.status, result.detail = ERROR, f"Model gateway error: {type(exc).__name__}: {exc}"
@@ -640,7 +689,8 @@ class AgentRunner:
                     if unit:
                         steer(loop_text(unit, "Your last response"), "looping")
                     else:
-                        steer(truncated_nudge(tools, controls), "truncated")
+                        steer(NO_CALL_NUDGE.format(or_submit="") if turn.finish_reason == TEXT_LIMIT
+                              else truncated_nudge(tools, controls), "truncated")
                     if lost >= self.cfg.loop_stop_threshold:
                         result.status, result.detail = STUCK, (LOOPING_DETAIL if unit else LOST_DETAIL).format(n=lost)
                         break
@@ -682,6 +732,8 @@ class AgentRunner:
 
             done = False
             went_back = ""
+            just_refused = ""
+            best = None
             repeat_hits: list[tuple[str, int, int, str]] = []   # tool, times seen, times unchanged, output
             for call in turn.tool_calls:
                 if done:
@@ -708,11 +760,25 @@ class AgentRunner:
                     output = problem or self._invoke(tools[call.name], ctx, args)
                     if book and not problem:
                         output += book.observe(call.name, output)
+                        if call.name in ("write_file", "edit_file") and not output.startswith("Error"):
+                            output += book.short_near_misses(args)
                         if call.name in ("write_file", "edit_file", "run_command") and (note := book.correct_files()):
                             output += "\n\n" + note
+                if call.name == "update_checklist" and unchecked and call.arguments.get("check") and not output.startswith("Error"):
+                    output += ("\n\nNote: nothing was built or tested since you last changed files, so nothing shows yet that this is done. Run "
+                               "the checks now, and untick it if they fail.")
                 tool_msg = {"role": "tool", "tool_call_id": call.id, "content": output}
                 messages.append(tool_msg)
                 transcript.write("message", {**tool_msg, "name": call.name})
+                if call.name == "run_checks" or (call.name == "run_command" and CHECKING_COMMAND.search(str(call.arguments.get("command")))):
+                    unchecked = 0
+                    whole.clear()
+                    if call.name == "run_checks" and (score := ctx.state.pop(CHECK_SCORE, None)):
+                        best = best_state.record(ctx.workspace, score)
+                elif call.name in ("write_file", "edit_file") and call is not cut_off and not output.startswith("Error"):
+                    unchecked += 1
+                    if call.name == "write_file":
+                        whole[str(call.arguments.get("path"))] = whole.get(str(call.arguments.get("path")), 0) + 1
                 if call is not cut_off and not output.startswith("Error"):
                     cut_offs.pop(call.name, None)
                     loops.pop(call.name, None)
@@ -745,6 +811,9 @@ class AgentRunner:
                         file = str(call.arguments.get("path"))
                         if "old_string was not found" in output[:200]:
                             refused[file] = refused.get(file, 0) + 1
+                            just_refused = file
+                            if str(call.arguments.get("old_string")).count("\n") >= LONG_EDIT_LINES:
+                                long_refused.add(file_version(ctx.workspace, call.arguments)[0])
                         elif not output.startswith("Error"):
                             refused.pop(file, None)
             if done:
@@ -790,16 +859,34 @@ class AgentRunner:
                 steer(f"`{went_back}` has been put back to an earlier version of itself {back[went_back]} times now, so you are going round in "
                       "circles between texts that didn't work. Stop rewriting it. Run the checks, read the first error, work out "
                       "its cause, and make one small edit that changes something new.", "same_version")
-            elif (file := next((f for f, n in refused.items() if n == self.cfg.repeat_warning_threshold), None)) and \
-                    output.startswith("Error"):
+            elif just_refused and refused.get(just_refused, 0) == self.cfg.repeat_warning_threshold:
+                file = just_refused
                 steer(f"{refused[file]} edits of `{file}` in a row were refused, because their old text isn't in the file. Don't "
                       "send another variation. Read the lines you want to change, then replace only those few lines, or "
-                      "overwrite the file with `write_file`. If only the formatting is wrong, run the project's formatter.",
+                      "overwrite the file with `write_file`. If only the formatting is wrong, run the project's formatter."
+                      + committed_version(ctx.workspace, file),
                       "refused_edits")
             elif error_streak >= self.cfg.consecutive_error_warning:
                 steer(f"Your last {error_streak} tool calls all failed. Stop and re-read the errors carefully. "
                       "Re-read the files you're editing and run the checks before trying again.", "errors")
                 error_streak = 0
+            if best and best.worse and best.worse % WORSE_RUNS == 0:
+                steer(f"The last {best.worse} check runs did worse than an earlier state of your work, in which {best.describe()}. "
+                      f"{best_state.way_back(best)}. If you broke something that worked, go back to it and make one small change at a time. "
+                      "If it only looks worse because you added tests or code that isn't finished, go on.", "worse_than_before")
+            n = self.cfg.check_after_writes
+            if n and "run_checks" in tools and unchecked and unchecked % n == 0 and calls_wrote(turn.tool_calls):
+                again = max(whole, key=lambda f: whole[f], default="")
+                steer(f"You have changed files {unchecked} times since anything was last built or tested"
+                      + (f", and wrote `{again}` whole {whole[again]} times" if whole.get(again, 0) > 2 else "")
+                      + ". Run `run_checks` now, and fix the first error it reports with a small edit. Don't write more until you "
+                        "know whether what you have works.", "unchecked")
+            if inbox and time.monotonic() - read_inbox >= INBOX_SECONDS:
+                read_inbox = time.monotonic()
+                if news := inbox():
+                    if book:
+                        book.add_source("issue", news, rank=1)
+                    steer(news, "new_comments")
             if iteration in warn_at:
                 left = max_iterations - iteration
                 steer(f"Budget check: you have used {iteration} of {max_iterations} steps; {left} left. "
@@ -827,13 +914,17 @@ class AgentRunner:
     # ------------------------------------------------------------------ developer role
     def run_verify(self, ctx: ToolContext, commands: list[str]) -> tuple[bool, str]:
         reports = []
+        done = []
         for cmd in commands:
             res, note = run_check(ctx, cmd)
+            done.append((res.exit_code, res.output))
             reports.append(f"$ {cmd}\n{res.render()}" + (f"\n{note}" if note else ""))
             if res.exit_code != 0:
                 return False, "\n\n".join(reports)
         if self.cfg.check_files_are_built and commands and (unbuilt := build_files.problem(ctx.workspace)):
             return False, unbuilt
+        if commands:
+            best_state.record(ctx.workspace, best_state.count(done))
         return True, "\n\n".join(reports)
 
     def run(
@@ -855,8 +946,10 @@ class AgentRunner:
         test_permission: Any = None,
         plan_check: Callable[[str, bool], str | None] | None = None,
         checked_later: bool = False,
+        inbox: Callable[[], str] | None = None,
     ) -> AgentResult:
-        """`checked_later`: the acceptance criteria are checked after this run, so a run that gets stuck with work that passes
+        """`inbox`: gives what people wrote on the issue since it was last asked, or ''.
+        `checked_later`: the acceptance criteria are checked after this run, so a run that gets stuck with work that passes
         the project's checks is handed on to that check instead of being thrown away."""
         transcript = Transcript(transcript_path)
         base = builtin_tools(self.cfg.allow_shell, self.cfg.denied_command_patterns)
@@ -941,6 +1034,7 @@ class AgentRunner:
             result.status, result.detail, result.questions = GAVE_UP, reason, questions
             return Control("Acknowledged.", True)
 
+        tries = FinishTries()
         claims_left = [2 if self.cfg.check_claims else 0]
         guard_left = [2]
 
@@ -973,6 +1067,8 @@ class AgentRunner:
                 result.commit_message = str(call.arguments.get("commit_message", "")).strip()
                 result.mr_title = call.arguments.get("mr_title") or None
                 return Control("Accepted. The orchestrator will commit and open the request.", True)
+            if same := tries.unchanged(ctx.workspace):
+                return Control(f"{same}\n\n{truncate(report, self.cfg.max_tool_output_chars)}", False)
             if verify_left[0] > 0:
                 verify_left[0] -= 1
                 return Control("Verification failed, so the task is not finished. Fix the problems and call "
@@ -988,6 +1084,7 @@ class AgentRunner:
             metadata={"agent": self.agent_name, "role": "developer", "instance": self.instance_id,
                       "issue": issue.ref, "tags": [self.agent_name, issue.project_path]},
             user=f"{self.agent_name}:{issue.ref}",
+            inbox=inbox,
             nudge="Continue working using the tools. When the work is complete call `finish`; "
                   "if you cannot complete it call `give_up`.",
         )
@@ -996,13 +1093,15 @@ class AgentRunner:
         metadata = {"agent": self.agent_name, "role": "developer", "instance": self.instance_id, "issue": issue.ref}
         book = ctx.state.get("references")
         at_hand = {n: p for n in loop.missing_references if (p := book.in_repository(n.removeprefix("the value starting ")))} if book else {}
-        if loop.status == STUCK and loop.missing_references and len(at_hand) < len(loop.missing_references):
+        had = [n for n in loop.missing_references if n in book.mistyped and n not in at_hand] if book else []
+        if loop.status == STUCK and loop.missing_references and len(at_hand) + len(had) < len(loop.missing_references):
             result.status = GAVE_UP                               # only people can move this on
-            result.detail, result.questions = needs_reference(", ".join(n for n in loop.missing_references if n not in at_hand))
-        elif loop.status == STUCK and at_hand:                    # the next attempt can: it is told where they are
+            result.detail, result.questions = needs_reference(", ".join(n for n in loop.missing_references if n not in at_hand and n not in had))
+        elif loop.status == STUCK and (at_hand or had):                    # the next attempt can: it is told where they are
             result.status = EXHAUSTED
-            result.detail = ("Stuck: the model kept typing values from memory that the repository already has")
-            result.handoff = ("Don't type these values: " + "; ".join(f"{n} is in `{p}` in the last commit" for n, p in at_hand.items())
+            result.detail = ("Stuck: the model kept typing values from memory that the repository or the issue already has")
+            result.handoff = ("Don't type these values: " + "; ".join([f"{n} is in `{p}` in the last commit" for n, p in at_hand.items()]
+                                                                              + [f"for {n} write `{book.mistyped[n]}`" for n in had])
                               + ". Load test values from their file and reuse existing constants.")
         elif checked_later and loop.status == STUCK and tasking.verify and has_changes and has_changes() \
                 and not (finish_check and finish_check()) and self.run_verify(ctx, tasking.verify)[0]:

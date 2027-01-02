@@ -26,12 +26,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from . import best_state
 from .git_ops import GitError, GitIdentity, GitWorkspace
 
 log = logging.getLogger(__name__)
 
 MAX_DIFF_CHARS = 12_000
 BASE_TRAILER = "Progress-Base"
+BEST_TRAILER = "Progress-Best"       # test and check counts of the best state; "earlier": it is the commit before this one
+_BEST_RX = re.compile(rf"^{BEST_TRAILER}: (\d+ \d+ \d+)( earlier)?$", re.M)
 RESTORED_WORK = "have been re-applied to the working tree"      # in the task of an attempt that continues saved work
 _BASE_RX = re.compile(rf"^{BASE_TRAILER}: ([0-9a-f]{{7,40}})$", re.M)
 
@@ -81,6 +84,7 @@ class Restored:
     remote_changes: list[str] = field(default_factory=list)   # commits on the branch since the save
     error: str = ""
     diff: str = ""              # what was re-applied
+    best: best_state.Best | None = None              # an earlier state of this work that did better
     gutted: list[str] = field(default_factory=list)   # committed files that the saved work lost most of
 
     def context(self) -> str:
@@ -97,6 +101,10 @@ class Restored:
                 lines += ["", "**Look at these first.** The saved work dropped most of these committed files, probably by mistake: "
                           + "; ".join(self.gutted) + ". Everything that is gone from them is missing now. Unless this task asks for "
                           "that, restore each one with `git checkout HEAD -- <file>` and make only the change it needs."]
+            if self.best:
+                lines += ["", f"**An earlier state of this work was better:** in it {self.best.describe()}. {best_state.way_back(self.best)}. "
+                          "Run the checks first. If something that worked then is broken now, go back to that version of the file "
+                          "instead of repairing it again."]
             if self.diff.strip():
                 cut = len(self.diff) > MAX_DIFF_CHARS
                 lines += ["", "What they change compared with the branch" + (" (shortened; `git_diff` shows all of it)" if cut
@@ -165,9 +173,10 @@ class ProgressKeeper:
             files = [f for f in gw.git("diff", "--cached", "--name-only", base).splitlines() if f]
             if not files:
                 return None
+            best = self._keep_best(gw)
             gw.git("commit", "--no-verify", "--allow-empty", "-m",
                    f"WIP (gitlab-agent): unfinished work, {reason[:120]}\n\n"
-                   f"Saved automatically so the next attempt can continue from it.\n\n{BASE_TRAILER}: {base}")
+                   f"Saved automatically so the next attempt can continue from it.\n\n{BASE_TRAILER}: {base}{best}")
             patch, meta = self._paths(key)
             self.dir.mkdir(parents=True, exist_ok=True)
             patch.write_bytes(gw.patch(base, "HEAD"))
@@ -189,10 +198,29 @@ class ProgressKeeper:
             log.exception("Could not save unfinished work for %s", key)
             return None
 
+    @staticmethod
+    def _keep_best(gw: GitWorkspace) -> str:
+        """If an earlier state did better than the last one, commit it first, so the next attempt can go back to it.
+        Returns the trailer that tells how good it was."""
+        best = best_state.load(gw.path)
+        if best is None:
+            return ""
+        earlier = ""
+        if best.worse:
+            try:
+                commit = best_state.commit_tree(gw.path, f"{best.commit}^{{tree}}", f"WIP (gitlab-agent): the best state, {best.describe()}")
+                gw.git("reset", "-q", "--soft", commit)      # the last state stays staged and is committed on top
+                earlier = " earlier"
+            except (OSError, GitError, subprocess.SubprocessError):
+                log.warning("Could not keep the best state of the work", exc_info=True)
+                return ""
+        return f"\n{BEST_TRAILER}: {best.trailer()}{earlier}"
+
     # ------------------------------------------------------------------ restore
     def restore(self, gw: GitWorkspace, *, key: str, url: str, branch: str) -> Restored | None:
         """Re-apply saved unfinished work onto the checked-out branch as uncommitted changes."""
         patch: bytes | None = None
+        known = None
         base, source, saved_at = None, "", ""
         patch_path, meta_path = self._paths(key)
         meta = {}
@@ -209,7 +237,8 @@ class ProgressKeeper:
         if remote:
             try:
                 gw.fetch_ref(url, branch, "refs/agent/progress")
-                m = _BASE_RX.search(gw.git("log", "-1", "--format=%B", "refs/agent/progress"))
+                message = gw.git("log", "-1", "--format=%B", "refs/agent/progress")
+                m, known = _BASE_RX.search(message), _BEST_RX.search(message)
                 base = m.group(1) if m else gw.git("rev-parse", "refs/agent/progress~1")
                 base = self._without_known_commits(gw, base)
                 patch = gw.patch(base, "refs/agent/progress")
@@ -241,7 +270,8 @@ class ProgressKeeper:
                             error=(problem.splitlines() or ["conflicts"])[-1])
         gw.git("reset", "-q")         # leave the changes unstaged, like the model's own edits
         log.info("Restored unfinished work for %s from %s (%d files)", key, source, len(files))
-        return Restored(source, files, applied=True, saved_at=saved_at, remote_changes=remote_changes, gutted=gutted(gw),
+        best = best_state.adopt(gw.path, "refs/agent/progress" + ("~1" if known.group(2) else ""), known.group(1)) if known else None
+        return Restored(source, files, applied=True, best=best if known and known.group(2) else None, saved_at=saved_at, remote_changes=remote_changes, gutted=gutted(gw),
                         diff=patch.decode(errors="replace"))
 
     @staticmethod

@@ -40,7 +40,7 @@ REQUEST = "request_reference"
 _LITERAL_RX = re.compile(r"(?<![0-9A-Za-z])(?:0x[0-9A-Fa-f]{2,}|[0-9A-Fa-f]{8,})(?![0-9A-Za-z])"
                          r"(?:[^0-9A-Za-z]{1,60}(?:0x)?[0-9A-Fa-f]{2,}(?![0-9A-Za-z]))*")
 _PIECE_RX = re.compile(r"(?:0x)?([0-9A-Fa-f]+)")
-_PLACEHOLDER_RX = re.compile(r"\{\{\s*ref:([\w.-]+)\s*\}\}")
+_PLACEHOLDER_RX = re.compile(r"\{\{\s*ref:([\w.-]+)\s*(?:\|\s*u(8|16|32|64)\s*)?\}\}")
 _PAGE_BREAK_RX = re.compile(r"\n[^\n]*\[Page \d+\][ \t]*\n(?:[ \t]*\n)*(?:RFC \d+ [^\n]*\n)?(?:[ \t]*\n)*")
 _DIGEST_SIZES = {32, 40, 56, 64, 96, 128}
 # Words that say nothing about which value a name means: MODP_16_PRIME_HEX is MODP 16
@@ -61,6 +61,36 @@ defines it, compute it with a short script that prints it, and check the result 
 `request_reference` to ask people for it. Long values found in a source get an id: write `{{{{ref:<id>}}}}` in \
 `write_file` or `edit_file` text and it is replaced by the exact digits, so you never copy them by hand. Writes with \
 long numbers that don't come from a source are refused."""
+
+
+# Algorithms that no RFC the agent can read defines in full, and where they are defined. Small models know them by name only.
+_DEFINED_IN = [
+    ("GCM", re.compile(r"(?i)(?<![a-z])(?:aes)?[- _]?(?:128|192|256)?[- _]?(?:GCM|GHASH|GMAC)(?![a-z])|\bSP[ -]?800-38D\b"), "NIST SP 800-38D"),
+    ("Keccak (SHA-3, SHAKE)", re.compile(r"(?i)(?<![a-z])(?:keccak|sha[- _]?3(?![0-9])|shake[- _]?(?:128|256))(?![a-z])|\bFIPS[ -]?202\b"), "FIPS 202"),
+    ("CTR_DRBG", re.compile(r"(?i)(?<![a-z])ctr[- _]?drbg(?![a-z])"), "NIST SP 800-90A"),
+    ("HMAC_DRBG", re.compile(r"(?i)(?<![a-z])hmac[- _]?drbg(?![a-z])"), "NIST SP 800-90A"),
+    ("Hash_DRBG", re.compile(r"(?i)(?<![a-z])hash[- _]?drbg(?![a-z])"), "NIST SP 800-90A"),
+    ("ML-DSA", re.compile(r"(?i)(?<![a-z])ml[- _]?dsa(?![a-z])|\bFIPS[ -]?204\b"), "FIPS 204"),
+    ("ML-KEM", re.compile(r"(?i)(?<![a-z])ml[- _]?kem(?![a-z])|\bFIPS[ -]?203\b"), "FIPS 203"),
+    ("CMAC", re.compile(r"(?i)(?<![a-z])(?:aes[- _]?)?cmac(?![a-z])"), "NIST SP 800-38B"),
+]
+_FORMULA = re.compile(r"[←⊕‖≪≫⋅·∈]|\^|<<|>>|\bxor\b|\bmod\b|:=|(?<![=!<>])=(?!=)", re.I)
+
+
+# Other standards use SHAKE in their formulas without saying how it works; a text that does has its steps.
+_INSIDE = {"FIPS 202": re.compile(r"(?i)\bkeccak[- ]?[fp]\b|θ|\btheta\b|\brotation offsets?\b")}
+
+
+def _defines(rx: re.Pattern[str], text: str, standard: str = "") -> bool:
+    """Whether a text says how an algorithm works, rather than only naming it: formulas near its name."""
+    if standard in _INSIDE and not _INSIDE[standard].search(text or ""):
+        return False
+    lines = (text or "").splitlines()
+    near: set[int] = set()
+    for i, line in enumerate(lines):
+        if rx.search(line):
+            near.update(range(i, min(len(lines), i + 40)))
+    return sum(bool(_FORMULA.search(lines[i])) for i in near) >= 5
 
 
 @dataclass
@@ -112,6 +142,24 @@ class Value:
         n = len(self.digits)
         size = f"{n} digits" + (f" = {n * 4} bits" if re.search("[A-F]", self.digits) else "")
         return f"- `{{{{ref:{self.id}}}}}`: {size}, {self.digits[:12]}…{self.digits[-8:]} ({self.label})"
+
+
+def as_array(digits: str, bits: int) -> str | None:
+    """The value as the items of an array of unsigned numbers, or None if it doesn't divide into them."""
+    size = bits // 4
+    if len(digits) % size:
+        return None
+    items = ["0x" + digits[i:i + size].lower() for i in range(0, len(digits), size)]
+    per_line = {8: 12, 16: 8, 32: 6, 64: 4}[bits]
+    return ",\n    ".join(", ".join(items[i:i + per_line]) for i in range(0, len(items), per_line))
+
+
+ARRAYS = ("For an array of numbers write `[{{ref:<id>|u64}}]` (or `|u32`, `|u16`, `|u8`): it becomes the items `0x…, 0x…`, each of that "
+          "size, in the order of the source.")
+
+
+def _wrong(a: str, b: str) -> int:
+    return sum(x != y for x, y in zip(a, b))
 
 
 def literals(text: str, min_digits: int) -> list[Literal]:
@@ -246,6 +294,10 @@ class ReferenceBook:
         self.missing: list[str] = []        # names of values the model tried to make up since it last used a source
         self.fetches = 0
         self.needless_requests = 0          # requests for values that were at hand
+        self.mistyped: dict[str, str] = {}  # name -> what to write instead, for values that are here but were copied wrong
+        self._near_said: set[str] = set()
+        self._asked_source: set[str] = set()
+        self._undefined: dict[str, str] = {}   # algorithm -> its standard, if nothing at hand says how it works
         self._sent_to_fetch = False
         self._asked_repo: set[str] = set()  # repository values a request was already sent back for
         self._committed_cache: tuple[str, list[tuple[str, str, str]]] | None = None
@@ -253,6 +305,7 @@ class ReferenceBook:
         self._documents: dict[str, str] = {}
         self._reported: set[str] = set()    # committed values already reported as wrong
         self._wanted: list[str] = []        # names the task uses
+        self._sources = sources
         for text in sources:
             self.add_source("issue", text, rank=1)
 
@@ -309,6 +362,16 @@ class ReferenceBook:
     # ------------------------------------------------------------- recognising the need
     def task_section(self, task: str) -> str:
         low = task.lower()
+        section = self._task_section(task, low)
+        self._look_for_definitions(task, self._sources)
+        if self._undefined:
+            section += ("\n\n" if section else "## Reference data\n") + (
+                "Nothing here defines " + "; ".join(f"{n} ({s})" for n, s in self._undefined.items()) + ": not the issue, the repository or a "
+                f"downloaded document. Don't write its steps or formulas from memory. Look for the definition first, and if you can't "
+                f"find it, ask for it with `{REQUEST}` before you write that code. Do the parts that don't need it first.")
+        return section
+
+    def _task_section(self, task: str, low: str) -> str:
         words = [k for k in self.cfg.keywords if re.search(rf"(?<![a-z]){re.escape(k.lower())}", low)]
         wanted = sections.named(task)
         rfcs = {n.lstrip("0") for n in re.findall(r"\brfc[ -]?(\d{3,5})\b", low)} | set(wanted)
@@ -342,7 +405,7 @@ class ReferenceBook:
             lines.append(f"Likely sources for `{FETCH}`: " + ", ".join(failed))
         if self.values:
             lines += ["Values you have, from the issue and these documents:",
-                      *[v.describe() for v in list(self.values.values())[:40]]]
+                      *[v.describe() for v in list(self.values.values())[:40]], ARRAYS]
         if ready := self.ready():
             lines.append(f"By the names this task uses: {ready}. Write exactly that text where the digits go, for example "
                          "`pub const NAME: &str = \"{{ref:<id>}}\";`.")
@@ -380,16 +443,24 @@ class ReferenceBook:
         if not isinstance(text, str):
             return None, args
         if tool != "run_command" and _PLACEHOLDER_RX.search(text):
-            refs = {i: self.values.get(i) or self.find(i) for i in _PLACEHOLDER_RX.findall(text)}
+            refs = {i: self.values.get(i) or self.find(i) for i, _ in _PLACEHOLDER_RX.findall(text)}
             unknown = [i for i, v in refs.items() if v is None]
             if unknown:
                 return (f"Error: unknown reference {', '.join(unknown)}; nothing was written. "
                         f"Known: {', '.join(self.values) or 'none yet'}."), args
-            text = _PLACEHOLDER_RX.sub(lambda m: refs[m.group(1)].digits, text)
+            uneven = [m.group(0) for m in _PLACEHOLDER_RX.finditer(text)
+                      if m.group(2) and as_array(refs[m.group(1)].digits, int(m.group(2))) is None]
+            if uneven:
+                return (f"Error: {', '.join(uneven)} can't be written: that value doesn't divide evenly into numbers of this size. "
+                        "Nothing was written. Choose another size, or leave out the `|…` part to get all digits as one."), args
+            text = _PLACEHOLDER_RX.sub(lambda m: as_array(refs[m.group(1)].digits, int(m.group(2))) if m.group(2)
+                                       else refs[m.group(1)].digits, text)
             args = {**args, key: text}
             self.missing.clear()
         if not self.cfg.guard:
             return None, args
+        if tool != "run_command" and (problem := self._needs_source(str(args.get("path")), text)):
+            return problem, args
         unchanged: set[str] = set()
         if tool == "edit_file":
             before, text = self._around_edit(args, text)
@@ -407,10 +478,13 @@ class ReferenceBook:
                 repo = [digits for _, digits, _ in self._committed()]
             if self._sourced(lit, repo):
                 continue
+            near = self._near_miss(lit)
             if value is None:
-                self.missing.append(self.name_of(text, lit))
+                self.missing.append(called := self.name_of(text, lit))
+                if near:
+                    self.mistyped[called] = near[0]
             problems.append(f"{f'`{name}`' if name else 'a value'} ({len(lit.digits)} digits, "
-                            f"{lit.digits[:12]}…)" + (self._near_miss(lit) or self._in_repo_hint(name, lit)))
+                            f"{lit.digits[:12]}…)" + ((near[1] if near else "") or self._in_repo_hint(name, lit)))
         if not problems:
             return None, args
         return ("Error: not run. This contains long values that are not in the repository, the issue, a fetched "
@@ -511,13 +585,89 @@ class ReferenceBook:
     def looping_advice(self) -> str:
         return "You were writing out a long value from memory, which you can't do reliably. " + self.advice()
 
-    def _near_miss(self, lit: Literal) -> str:
+    def _near_miss(self, lit: Literal) -> tuple[str, str] | None:
+        """(what to write, what to say) if this is a wrong copy of a value that is at hand."""
         for v in self.values.values():
-            if v.digits[:32] == lit.digits[:32]:
-                at = next((i for i, (a, b) in enumerate(zip(v.digits, lit.digits)) if a != b),
-                          min(len(v.digits), len(lit.digits)))
-                return f", which differs from `{{{{ref:{v.id}}}}}` from digit {at + 1} on"
-        return ""
+            same_size = len(v.digits) == len(lit.digits)
+            if v.digits[:32] != lit.digits[:32] and not (same_size and _wrong(v.digits, lit.digits) <= len(v.digits) // 4):
+                continue
+            at = next((i for i, (a, b) in enumerate(zip(v.digits, lit.digits)) if a != b), min(len(v.digits), len(lit.digits)))
+            bits = {len(p) * 4 for p in lit.pieces}
+            size = f"|u{bits.pop()}" if len(lit.pieces) > 1 and len(bits) == 1 and bits <= {8, 16, 32, 64} else ""
+            write = f"{{{{ref:{v.id}{size}}}}}"
+            return write, (f", which differs from `{{{{ref:{v.id}}}}}` from digit {at + 1} on"
+                           + (f" ({_wrong(v.digits, lit.digits)} of {len(v.digits)} digits are wrong)" if same_size else "")
+                           + f". You have this value, so don't ask for it: write `{write}` where the "
+                           + ("array items" if size else "digits") + " go")
+        return None
+
+    def short_near_misses(self, args: dict[str, Any]) -> str:
+        """A note about shorter values (from 16 bytes) in a write that are nearly, but not quite, one from the issue, a document
+        or the repository. Only a note: two test values may really differ in a few digits."""
+        if not self.cfg.guard:
+            return ""
+        notes = []
+        text = next((args[k] for k in ("content", "new_string") if isinstance(args.get(k), str)), "")
+        found = [l for l in literals(text, 32) if len(l.digits) < self.cfg.min_digits and l.digits not in self._near_said
+                 and not _made_up_on_purpose(l)]
+        if not found:
+            return ""
+        committed = [(digits, path) for _, digits, path in self._committed()]
+        sources = [(k, "the issue or a document you were given") for k in self.known] + [(d, f"`{p}`") for d, p in committed]
+        for lit in found[:200]:
+            if any(lit.digits in s for s, _ in sources):
+                continue
+            n = len(lit.digits)
+            near = next(((s, where) for s, where in sources if len(s) == n and 0 < _wrong(s, lit.digits) <= max(2, n // 8)), None)
+            if near:
+                self._near_said.add(lit.digits)
+                at = next(i for i, (a, b) in enumerate(zip(near[0], lit.digits)) if a != b)
+                notes.append(f"{lit.digits[:16]}… ({n // 2} bytes) differs in {_wrong(near[0], lit.digits)} digit(s) from a value in "
+                             f"{near[1]}, first at byte {at // 2 + 1}: you wrote …{lit.digits[max(0, at - 4):at + 6]}…, it has "
+                             f"…{near[0][max(0, at - 4):at + 6]}…")
+        return ("\n\nCheck: " + "; ".join(notes[:5]) + ". If you meant that value, it is mistyped, and a test that uses it fails whatever "
+                "the code does.") if notes else ""
+
+    # ------------------------------------------------------------- algorithms that nothing at hand defines
+    def _look_for_definitions(self, task: str, sources: list[str]) -> None:
+        for name, rx, standard in _DEFINED_IN:
+            if rx.search(task) and not any(_defines(rx, s, standard) for s in [*sources, *self._documents.values()]) \
+                    and not self._repo_defines(rx, standard):
+                self._undefined[name] = standard
+
+    def _repo_defines(self, rx: re.Pattern[str], standard: str) -> bool:
+        for path in (self._git(["ls-files", "-z"], quiet=True) or b"").decode("utf-8", "replace").split("\0"):
+            low = path.lower()
+            if not path or low.startswith(("tests/", "test/")) or Path(low).stem in ("goal", "readme", "agents", "changelog", "contributing"):
+                continue
+            file = self.workspace / path
+            try:
+                if file.is_symlink() or file.stat().st_size > 2_000_000:
+                    continue
+                text = file.read_text("utf-8", "replace")
+            except OSError:
+                continue
+            if (rx.search(path) or len(rx.findall(text)) >= 3) and _defines(rx, text, standard):
+                return True
+        return False
+
+    def _needs_source(self, path: str, text: str) -> str:
+        """Once per algorithm: a push-back before code is written for one that nothing at hand defines. Formulas from memory look
+        right and aren't, and unlike long constants they can't be recognised."""
+        if Path(path).suffix.lower() in ("", ".md", ".txt", ".toml", ".json", ".yml", ".yaml"):
+            return ""
+        code = re.sub(r"[_\W]+", " ", f"{path}\n{text}")
+        name = next((n for n, rx, _ in _DEFINED_IN if n in self._undefined and n not in self._asked_source
+                     and (rx.search(path) or len(rx.findall(code)) >= 3)), None)
+        if name is None or text.count("\n") < 8:
+            return ""
+        self._asked_source.add(name)
+        return (f"Error: not written yet. This implements {name}, and neither the issue, the repository nor a document you fetched says how "
+                f"it works ({self._undefined[name]} defines it). Steps and formulas from memory are usually wrong in details. "
+                + (f"If an RFC describes it in full, read that with `{FETCH}` first. " if self.can_fetch else "")
+                + f"Otherwise call `{REQUEST}` and ask for the definition: the steps and formulas of {name}, as {self._undefined[name]} "
+                "gives them. Your work so far is kept. Only if you do have its definition in front of you, in this conversation, send the "
+                "same call again and it will be written.")
 
     def _in_repo_hint(self, name: str, lit: Literal) -> str:
         path = self.in_repository(name) if name else ""
@@ -602,7 +752,7 @@ class ReferenceBook:
     # ------------------------------------------------------------- tools
     def tools(self) -> list[Tool]:
         out = [Tool(REQUEST, "Ask people for reference data you can't fetch or compute (a published constant, table or "
-                    "test vector). Ends the run and posts your request; the work so far is kept.",
+                    "test vector, or the definition of an algorithm: its steps and formulas). Ends the run and posts your request; the work so far is kept.",
                     {"type": "object", "properties": {
                         "what": {"type": "string", "description": "Exactly which data is needed, each item by name"},
                         "format": {"type": "string", "description": "How it should be given, e.g. hexadecimal"},
@@ -629,7 +779,7 @@ class ReferenceBook:
             parts.append(f"By the names this task uses: {ready}")
         if values:
             parts.append("Long values in it (write the id, not the digits):\n"
-                         + "\n".join(v.describe() for v in values[:40]))
+                         + "\n".join(v.describe() for v in values[:40]) + f"\n{ARRAYS}")
         if section:
             limit = max(2000, int(ctx.max_output_chars * 0.9))
             body, missing = sections.excerpt(text, sections._numbers(str(section)) or [str(section)], limit)

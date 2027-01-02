@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import build_files
+from ...best_state import count as count_results
 from ..edits import indentation_match
 from .base import Tool, ToolContext, ToolError
 from .formatters import run_check
@@ -85,6 +86,7 @@ def read_file(ctx: ToolContext, path: str, start_line: int = 1, end_line: int | 
 CHECK_BUILT = "check_files_are_built"       # in ToolContext.state, set from the runner section
 CONFIRM_REWRITES = "confirm_rewrites"       # the same
 EARLIER_WORK = "earlier_work"               # uncommitted files when the run started: {path: text}
+CHECK_SCORE = "check_score"                 # what the last run_checks counted, see best_state.count
 CHECKS_FAILED = "checks_failed"             # whether the last run_checks failed
 
 
@@ -166,7 +168,7 @@ def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str, rep
         return (f"Edited {path} (1 replacement(s)) at line {match.line}. old_string had different indentation from the "
                 "file, so new_string was re-indented to fit; check it if indentation matters here.")
     if count > 1 and not replace_all:
-        raise ToolError(f"old_string occurs {count} times; add surrounding context or set replace_all=true")
+        raise ToolError(_which_place(text, old_string, count))
     if old_string == new_string:
         raise ToolError(_NO_EFFECT.format(path=path))
     target.write_text(text.replace(old_string, new_string) if replace_all else text.replace(old_string, new_string, 1))
@@ -174,6 +176,24 @@ def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str, rep
 
 
 LONG_EDIT_LINES = 25
+
+
+def _which_place(text: str, old: str, count: int) -> str:
+    """Where a text that isn't unique stands, and the nearest line above each place that tells them apart."""
+    lines, starts, at = text.splitlines(), [], text.find(old)
+    while at >= 0 and len(starts) < 6:
+        starts.append(text.count("\n", 0, at))
+        at = text.find(old, at + len(old))
+    up = 1                                 # how far above the places differ
+    while up < 60 and len({lines[s - up] if s >= up else f"(start of the file {s})" for s in starts}) < len(starts):
+        up += 1
+    spots = []
+    for s in starts:
+        above = next((lines[n].strip() for n in range(s - up, -1, -1) if lines[n].strip()), "")
+        spots.append(f"- line {s + 1}" + (f", below `{above[:100]}`" if above else ""))
+    return (f"Nothing changed: old_string occurs {count} times in the file:\n" + "\n".join(spots) + "\nDecide which place you mean, and start "
+            "old_string at the line named above it, so it is unique. replace_all=true would change every one of them, so use it only if all "
+            f"{count} are wrong in the same way.")
 
 
 def _where_it_differs(lines: list[str], want: list[str], start: int) -> str:
@@ -319,9 +339,10 @@ def condense_output(text: str, limit: int = 4000) -> str:
 
 def make_run_checks(commands: list[str]) -> Tool:
     def run_checks(ctx: ToolContext) -> str:
-        parts, failed = [], 0
+        parts, failed, results = [], 0, []
         for cmd in commands:
             res, note = run_check(ctx, cmd)
+            results.append((res.exit_code, res.output))
             if res.exit_code == 0:
                 parts.append(f"PASS  {cmd}" + (f"\n{note}" if note else ""))
             else:
@@ -329,8 +350,10 @@ def make_run_checks(commands: list[str]) -> Tool:
                 status = "TIMED OUT" if res.timed_out else f"exit {res.exit_code}"
                 parts.append(f"FAIL  {cmd}  ({status})\n{condense_output(res.output)}" + (f"\n{note}" if note else ""))
         ctx.state[CHECKS_FAILED] = bool(failed)
+        ctx.state[CHECK_SCORE] = count_results(results)
         if ctx.state.get(CHECK_BUILT) and (unbuilt := build_files.problem(ctx.workspace)):
             ctx.state[CHECKS_FAILED] = True
+            ctx.state.pop(CHECK_SCORE)          # it says nothing about the files that were left out
             return (f"Not done: the checks {'pass' if not failed else 'ran'}, but not on everything.\n\nFAIL  files in the build\n"
                     f"{unbuilt}\n\n" + "\n\n".join(parts))
         head = "All checks pass." if not failed else f"{failed} of {len(commands)} checks failed."

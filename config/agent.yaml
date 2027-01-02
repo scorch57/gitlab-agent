@@ -145,6 +145,8 @@ runner:
   repeat_stop_same_version: 6           # a file put back to an earlier version of itself this often (checks not passing in between)
   check_files_are_built: true           # new Rust files that no `mod` line leads to fail the checks
   confirm_rewrites: true                # refuse once to overwrite a committed file with a text that drops most of it
+  max_text_chars: 10000                 # stop a developer's reply with this much text and no tool call yet; 0 = never
+  check_after_writes: 6                 # remind the model to run the checks after this many changed files without any; 0 = never
   stop_long_edits: 6000                 # stop an edit that only repeats a file once it is this long (characters); 0 = never
   loop_stop_threshold: 3                # replies lost to repetition or the output limit: end the round after this many
   consecutive_error_warning: 6

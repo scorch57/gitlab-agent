@@ -95,7 +95,8 @@ class AgentService:
         submitted: list[Future[Any]] = []
         capacity = self.cfg.poll.max_concurrent_tasks - len(self._active)
         items: list[Any] = []
-        if capacity > 0 and self._has_budget():
+        able = self._has_budget()             # also while busy, so a reset is noticed when it happens
+        if capacity > 0 and able:
             try:
                 items = self.source.find_work(set(self._active), capacity)
                 self._last_error = None

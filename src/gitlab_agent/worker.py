@@ -7,7 +7,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .checklist import IssueChecklist, criteria
@@ -286,6 +286,28 @@ class IssueWorker:
                                                   policy=POLICY_NOTE_ADDITIVE
                                                   if self.cfg.runner.existing_test_policy == "additive" else "")
         return check
+
+    def _inbox(self, issue: Issue) -> Callable[[], str]:
+        """What people write on the issue while the run is going. Its task shows only the comments from before."""
+        limit = self.cfg.tasking.max_issue_notes
+        seen = {(n.created_at, n.author_username) for n in issue.notes}
+
+        def read() -> str:
+            try:
+                notes = self.forge.load_notes(issue, limit)
+            except Exception:
+                log.warning("Could not look for new comments on %s", issue.ref, exc_info=True)
+                return ""
+            new = [n for n in notes if (n.created_at, n.author_username) not in seen]
+            seen.update((n.created_at, n.author_username) for n in new)
+            new = [n for n in new if "🤖" not in n.body and not n.system and n.body.strip()]
+            if not new:
+                return ""
+            issue.notes = [*issue.notes, *new]
+            log.info("%s: %d new comment(s) passed on to the running session", issue.ref, len(new))
+            return ("New on the issue since you started. Take it into account; where it corrects something, it replaces what you were "
+                    "told before:\n\n" + "\n\n".join(f"@{n.author_username} wrote:\n{n.body.strip()[:8000]}" for n in new))
+        return read
 
     def _taken_over(self, issue: Issue, mr: Any = None) -> bool:
         """Has a human set the override label on the issue (or the MR being extended) since the run started?"""
@@ -691,6 +713,8 @@ class IssueWorker:
         test_permission = self._grant(gw, issue)
         checks: dict[str, CheckResult | None] = {}
 
+        inbox = self._inbox(issue)
+
         def run(context: str | None, fix: bool = False) -> AgentResult:
             return self.runner.run(
                 issue=issue, workspace=gw.path, branch=branch, target_branch=against,
@@ -706,6 +730,7 @@ class IssueWorker:
                            if cfg.runner.update_issue_checklist and not dry_run else None),
                 plan_check=None if plan else self._plan_checker(issue, checks),
                 checked_later=self._criteria_come_next(issue, part),
+                inbox=inbox,
             )
 
         if in_commits:
@@ -857,6 +882,8 @@ class IssueWorker:
         test_permission = self._grant(gw, issue)
         checks: dict[str, CheckResult | None] = {}
 
+        inbox = self._inbox(issue)
+
         def run(extra: str | None, fix: bool = False) -> AgentResult:
             return self.runner.run(
                 issue=issue, workspace=gw.path, branch=mr.source_branch, target_branch=mr.target_branch,
@@ -872,6 +899,7 @@ class IssueWorker:
                            if cfg.runner.update_issue_checklist and not dry_run else None),
                 plan_check=None if plan else self._plan_checker(issue, checks),
                 checked_later=self._criteria_come_next(issue, None),
+                inbox=inbox,
             )
 
         if plan:

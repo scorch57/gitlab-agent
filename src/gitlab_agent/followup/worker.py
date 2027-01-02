@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 
 from ..agent import DONE, EXHAUSTED, STUCK, TEXT_ONLY, AgentRunner, Control, Transcript, merge_tools
 from ..agent.acceptance import CHECKED_NOTE, MET, check_issue, feedback as criteria_feedback
-from ..agent.loop import TOOL_CALLING_PROBLEM
+from ..agent.loop import TOOL_CALLING_PROBLEM, FinishTries
 from ..agent.prompts import build_system_prompt
 from ..agent.references import REQUEST, needs_reference
 from ..agent.tools import FINISH, GIVE_UP, builtin_tools, make_run_checks
@@ -1178,6 +1178,7 @@ class FollowUpWorker:
 
         result: dict[str, Any] = {}
         verify_left = [tasking.max_verify_attempts]
+        tries = FinishTries()
 
         pushed_back = [False]
         feedback = 0 if praise else len(fu.threads) + len(fu.comments)
@@ -1278,6 +1279,8 @@ class FollowUpWorker:
                     result.update(kind="partial", summary=str(call.arguments.get("summary", "")).strip())
                     return Control("Accepted. Your committed fixes will be pushed as partial progress.", True)
                 if not ok:
+                    if same := tries.unchanged(gw.path):
+                        return Control(f"{same}\n\n{truncate(report, cfg.runner.max_tool_output_chars)}", False)
                     if verify_left[0] > 0:
                         verify_left[0] -= 1
                         return Control("Verification failed. Fix the problems and call `finish` again.\n\n"

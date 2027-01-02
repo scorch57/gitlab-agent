@@ -135,11 +135,14 @@ class SpendTracker:
 
     def _update(self, spend: float | None, limit: float | None, resets_at: float | None = None) -> None:
         s = self.status
-        if spend is not None and s.spend is not None and spend < s.spend * 0.9:      # a new cycle began
+        new_cycle = spend is not None and s.spend is not None and spend < s.spend * 0.9
+        if new_cycle:      # a new cycle began
             s.resets_at, self._info_at = None, 0.0                                   # ask when the next one ends
         s.spend, s.limit, s.resets_at = spend, limit, resets_at or s.resets_at
         if s.resets_at and s.resets_at < time.time():
             s.resets_at, self._info_at = None, 0.0
+        if new_cycle:
+            log.info("Budget reset: %s", s.describe())
         said = "" if limit is None else f"{limit:.2f}"
         if said != self._said:
             self._said = said

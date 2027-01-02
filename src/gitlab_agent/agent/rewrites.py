@@ -13,7 +13,8 @@ import subprocess
 from pathlib import Path
 
 REPEATED = 0.7            # share of the new text's lines that the file already has
-_MIN_LINES = 30
+_MIN_LINES = 20
+SOONER = 2000             # characters, for a file that already refused a long edit
 _MAX_FILE = 400_000
 _MIN_LINE = 12            # shorter lines (`}`, `else {`) are in every file
 
@@ -85,20 +86,24 @@ def differences(text: str, content: str, limit: int = 4) -> str:
 class RewriteWatch:
     """Looks at a tool call while the model writes it. Called with the tool's name and the JSON so far."""
 
-    def __init__(self, workspace: Path, min_chars: int):
+    def __init__(self, workspace: Path, min_chars: int, refused: set[str] | None = None):
         self.workspace = workspace
         self.min_chars = min_chars
+        self.refused = refused or set()                 # files for which a long edit was refused already: stop the next one sooner
         self.looked = 0
         self.found: tuple[str, str] | None = None       # the repeated file, once the call was stopped
 
     def __call__(self, name: str, arguments: str) -> bool:
-        if name != "edit_file" or not self.min_chars or len(arguments) < max(self.min_chars, self.looked + 2000):
+        if name != "edit_file" or not self.min_chars or len(arguments) < max(min(SOONER, self.min_chars) if self.refused
+                                                                                 else self.min_chars, self.looked + 1000):
             return False
         self.looked = len(arguments)
         try:
             self.found = repeated_file(self.workspace, written_text(arguments))
         except (OSError, subprocess.SubprocessError):
             return False
+        if self.found and len(arguments) < self.min_chars and self.found[0] not in self.refused:
+            self.found = None
         return self.found is not None
 
     def explain(self, arguments: str) -> str:

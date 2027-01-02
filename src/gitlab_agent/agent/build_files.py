@@ -105,6 +105,23 @@ def dropped(workspace: Path) -> list[str]:
     return [n for n in before if n not in never]
 
 
+def lost_mod_lines(workspace: Path) -> dict[str, list[str]]:
+    """{file: the `mod` lines it had before this branch's work and has no more}"""
+    own = _git(workspace, "rev-list", "HEAD", "--not", "--remotes=origin") if _git(workspace, "remote") else []
+    bases = ["HEAD", *([f"{own[-1]}~1"] if own else [])]
+    for base in bases:
+        out = {}
+        for name in _git(workspace, "diff", "--name-only", base, "--", "*.rs"):
+            old = _git(workspace, "show", f"{base}:{name}")
+            now = (workspace / name).read_text("utf-8", "replace") if (workspace / name).is_file() else ""
+            have = set(_MOD.findall(_COMMENT.sub("", now)))
+            if gone := [l.strip() for l in old if (m := _MOD.search(_COMMENT.sub("", l))) and m.group(1) not in have]:
+                out[name] = gone
+        if out:
+            return out
+    return {}
+
+
 def _copy_of(workspace: Path, name: str) -> str:
     """Another source file with nearly the same lines, or ''."""
     def lines(file: str) -> set[str]:
@@ -128,8 +145,13 @@ def problem(workspace: Path) -> str:
     text = ""
     if gone:
         text = ("Your changes took files out of the build that were part of it before: " + ", ".join(f"`{f}`" for f in gone[:20])
-                + ". Their code and tests no longer run, and `crate::` paths to them no longer exist. Put the `mod` lines that lead "
-                "to them back (`git diff HEAD -- src/lib.rs` shows what a file lost) and keep everything else that was there. ")
+                + ". Their code and tests no longer run, and `crate::` paths to them no longer exist. ")
+        lost = lost_mod_lines(workspace)
+        text += ("Put back the `mod` lines that lead to them, and keep everything else that is there: " + "; ".join(
+            f"`{f}` lost " + ", ".join(f"`{l}`" for l in ls[:8]) + (f" (`git diff HEAD -- {f}` shows the change)" if (workspace / f).is_file()
+                                                                       else " (the file itself is gone: `git checkout HEAD -- " + f + "`)")
+            for f, ls in list(lost.items())[:5]) + ". " if lost else
+            "Put the `mod` lines that lead to them back (`git diff HEAD` shows what was lost) and keep everything else that is there. ")
     if not files:
         return text.strip()
     if copies:

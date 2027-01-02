@@ -188,6 +188,9 @@ def _explain_colours(tool: Tool) -> Tool:
     return replace(tool, handler=handler)
 
 
+_EXAMPLE = ('{"criterion": %d, "evidence": "ran `<command>`; it printed …", "details": [], "verdict": "met"}')
+
+
 def _as_list(raw: Any) -> list[Any]:
     if isinstance(raw, str):                                    # some models send the list as text
         try:
@@ -227,6 +230,7 @@ def _parse(raw: Any, criteria: list[Criterion]) -> tuple[list[Verdict], str]:
         if found:
             problem += (" The others are kept (" + ", ".join(str(n) for n in sorted(found)) + "): send only the missing ones, "
                         "in one short call.")
+        problem += f" One entry looks like this: {_EXAMPLE % missing[0]}"
     return [found[n] for n in sorted(found)], problem
 
 
@@ -244,6 +248,8 @@ def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, task
     report = Report()
     pushed_back = [False]
     colours_asked = [0]
+    relied = [0]                               # submissions refused for resting on files this session wrote
+    put_back: set[str] = set()                 # committed files the last command changed; its output isn't about the committed work
     kept: dict[int, list[Any]] = {}            # criterion -> its usable entries; a later submission replaces them
     head = ctx.run(["git", "rev-parse", "HEAD"]).output.strip()
 
@@ -256,6 +262,27 @@ def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, task
             f.strip() for f in added if f.strip() and PurePosixPath(f.strip()).suffix.lower() not in _OUTPUT_SUFFIXES]
     messages: list[dict[str, Any]] = []
 
+    def keep_committed(tool: Tool) -> Tool:
+        """Put committed files back after a command that changed them: this session judges them, it doesn't write them."""
+        original = tool.handler
+
+        def handler(c: Any, **kwargs: Any) -> Any:
+            out = original(c, **kwargs)
+            put_back.clear()
+            changed = [f for f in ctx.run(["git", "-c", "core.quotepath=off", "diff", "--name-only", head]).output.splitlines() if f.strip()]
+            if not changed or ctx.run(["git", "checkout", "-q", head, "--", *changed]).exit_code != 0:
+                return out
+            put_back.update(f for f in changed if not f.endswith((".lock", "go.sum")))
+            if not put_back:
+                return out
+            return (f"{out}\n\n(This command changed committed files: {', '.join(f'`{f}`' for f in sorted(put_back)[:8])}. They were put back "
+                    "as they are in the commit, because you judge the committed work and don't change it. What this command "
+                    "printed may be about your version, so run the check again without changing them. Scratch files go in /tmp.)")
+        return replace(tool, handler=handler)
+
+    if can_run:
+        tools["run_command"] = keep_committed(tools["run_command"])
+
     def on_submit(call: ToolCall) -> Control:
         sent: dict[int, list[Any]] = {}
         for r in _as_list(call.arguments.get("results")):
@@ -267,10 +294,18 @@ def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, task
         if problem:
             return Control(problem, False)
         met = " ".join(v.evidence for v in verdicts if v.verdict == MET)
-        if mine := [f for f in own_files() if f in met]:
-            return Control("Not accepted: your evidence relies on " + ", ".join(f"`{f}`" for f in mine[:5]) + ", which you "
-                           "created or changed during this check. It isn't in the committed work, so it shows nothing "
-                           "about it. Undo it, judge what is committed, and submit again.", False)
+        if mine := [f for f in dict.fromkeys([*own_files(), *sorted(put_back)]) if f in met]:
+            relied[0] += 1
+            if relied[0] <= 2:
+                return Control("Not accepted: your evidence relies on " + ", ".join(f"`{f}`" for f in mine[:5]) + ", which you "
+                               "created or changed during this check. It isn't in the committed work, so it shows nothing "
+                               "about it. Delete what you created (`rm <file>`), run the committed code and tests, and submit again with "
+                               "evidence from them. If only your own file shows that a criterion is met, it is `not_met`.", False)
+            for v in verdicts:                 # it won't get better: the developer hears what is missing instead
+                if v.verdict == MET and any(f in v.evidence for f in mine):
+                    v.verdict = NOT_MET
+                    v.evidence = ("The check could show this only with a file it wrote itself, so the committed work doesn't show it "
+                                  f"yet. Add a committed test for it. {v.evidence}")[:900]
         used = {(c.get("function") or {}).get("name") for m in messages for c in m.get("tool_calls") or []}
         wanted = "run_command" if can_run else "read_file"
         if wanted not in used and any(v.verdict == MET for v in verdicts) and not pushed_back[0]:

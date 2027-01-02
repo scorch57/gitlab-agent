@@ -239,12 +239,20 @@ can't recall these; they write something that looks right, or loop. For issues a
    or project details, refuses query strings, private addresses and redirects to other hosts, and limits size and count.
 4. **Inserts them exactly.** Each value found gets an id. The model writes `{{ref:rfc7919-1}}` and the agent puts in
    the digits, so nothing is copied by hand. A name works too: `{{ref:MODP_16}}`.
+   `{{ref:issue-1|u64}}` (or `u32`, `u16`, `u8`) gives the value as the items of an array. A wrong copy of a value that is at hand is
+   answered with the id to write, and people aren't asked for it.
 5. **Asks people otherwise.** `request_reference`, or three failed attempts to make a value up, ends the run with a
    comment naming what's needed (never a value it already has) and the `agent::needs-info` label (on a merge request: a comment). A question about something the last commit has is sent back once,
    with the file it is in. Paste the value in
    a comment and remove the label; it's then available as `{{ref:issue-1}}`.
 
-Set `fetch: false` to always ask people. Limits: values shorter than `min_digits` aren't checked, and neither is what a
+**Algorithms need a source too.** If a task names one that no readable RFC defines in full (GCM, SHA-3/SHAKE, the SP 800-90A
+generators, ML-DSA, ML-KEM, CMAC) and neither the issue, the repository nor a fetched document explains it, the task says so. The
+first file that implements it is held back once, with the advice to ask for the definition through `request_reference`. If the
+model sends the same call again, it goes through.
+
+Set `fetch: false` to always ask people. Limits: a value from 16 bytes up to `min_digits` that is nearly one from the issue, a document
+or the repository gets a note, but isn't refused; other values shorter than `min_digits` aren't checked, and neither is what a
 script writes to a file itself. The allowlist covers `fetch_reference` only: with `runner.allow_shell`, commands can
 reach whatever the container can, so restrict its network if that matters to you.
 
@@ -347,7 +355,7 @@ before.
 
 1. The developer sees the criteria in its task and is told to try each one before it calls `finish`.
 2. Once the work is committed, a **separate session** checks every criterion. It doesn't see the developer's summary or
-   ticks, works on exactly what would be pushed, can run commands (its file changes are thrown away), and must give a
+   ticks, works on exactly what would be pushed, can run commands (committed files it changes are put back at once), and must give a
    verdict with evidence for each one: `met`, `not_met`, or `cannot_check` for things outside the repository, such as
    a person's approval.
 3. If any is not met, the developer gets the list with the evidence and fixes the branch. Then a **new session checks all
@@ -551,6 +559,12 @@ Weaker or misconfigured models fail in recognisable ways, so the loop watches fo
 | `write_file` would drop most of a committed file, or of work restored from an earlier attempt | It's refused once, with the advice to change only what's needed with `edit_file`. The same call again goes through (`runner.confirm_rewrites`) |
 | The checks pass, but a new Rust file isn't part of the build (no `mod` line leads to it), or a file that was part of it no longer is | The checks and `finish` don't count as passed until it's declared or deleted (`runner.check_files_are_built`). A leftover copy of another file is named as one |
 | An `edit_file` call sends a whole file again to change a few lines | It's stopped while it is being written, once it has `runner.stop_long_edits` (6000) characters and 70% of its lines are already in one file. The model is shown where its text differed from the file and told to change only those lines. Needs `llm.stream` |
+| The developer writes a long text without a tool call | It's stopped after `runner.max_text_chars` (10000) characters and told to make one small call. Such replies nearly always ran on for minutes to the output limit and were lost. Needs `llm.stream` |
+| Files are changed `runner.check_after_writes` (6) times without building or testing anything | The model is told to run the checks before it writes more |
+| `finish` is called again with nothing changed since it was refused | It's refused again, but up to three of these don't use up an attempt |
+| The checks do worse than before for 4 runs in a row | The state in which the most tests passed is kept as a commit that no branch points to (`refs/agent/best`). The model is told how to go back to it, and so is the next attempt |
+| A text to replace occurs more than once | The model is shown each place, with the line above it that tells them apart |
+| A person comments on the issue during the run | The comment is passed on to the running session within about three minutes |
 | A long call arrives damaged (arguments missing, or the JSON breaks off) | The model is told not to send the same call again, and how to make it short |
 | An edit or a write that changes nothing | It's refused, so the model doesn't take it for a fix |
 | Restored work had dropped most of a committed file | The next attempt is told which files, and how to get them back |
@@ -809,6 +823,12 @@ It only comments and labels, and leaves the issue open, when work on it has star
 or a merge request), a maintainer is judging its test edits, another issue depends on it, or the original is closed: a new
 report about finished work may be a regression. Issues with `agent::human_override` are left alone. Each issue is judged
 once, so if you reopen it, it stays open. `duplicate_issues: flag` never closes; `off` doesn't look.
+
+### Keeping the project moving
+
+A status report that lists remaining work is sent back if no open issue can be worked on and no new one was proposed: once if it
+has questions for people, otherwise twice. The manager may also close an issue of its own that is waiting for an answer or has
+failed, if a person has commented on it.
 
 ### Answering the developer's questions (`manager.answers`)
 
@@ -1188,6 +1208,8 @@ instances, because `scope=all` includes every public and internal project the us
 | `runner.auto_format` | true | When a `verify` check that only checks formatting fails (`cargo fmt`, `black`, `isort`, `ruff format`, `prettier`), run that formatter and check again. Test files the agent hasn't touched are left alone |
 | `runner.check_files_are_built` | true | New Rust source files that no `mod` line leads to, and files that dropped out of the build, fail the checks, which would otherwise pass without compiling them |
 | `runner.confirm_rewrites` | true | Refuse once to overwrite a committed file, or work restored from an earlier attempt, with a text that drops most of its lines |
+| `runner.max_text_chars` | 10000 | Stop a developer's reply that has this many characters of text and no tool call yet. 0 = never |
+| `runner.check_after_writes` | 6 | Remind the model to run the checks after this many changed files without any. 0 = never |
 | `runner.stop_long_edits` | 6000 | Stop an `edit_file` call that only repeats a file once it is this long (characters). 0 = never |
 | `runner.save_progress_on_failure` | true | Push a failed or interrupted run's unfinished work to `agent/wip/…` (see [Unfinished work](#unfinished-work-is-pushed-and-picked-up-again)) |
 | `runner.resume_from_remote` | true | Before continuing, resume an existing issue branch and re-apply saved work |

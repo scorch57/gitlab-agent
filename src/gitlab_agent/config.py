@@ -244,6 +244,11 @@ class RunnerSection(BaseModel):
     # Stop an edit_file call while it is being written once it is this long (characters) and only repeats a file, and tell the
     # model to change just the lines that differ. Needs llm.stream. 0 = never.
     stop_long_edits: int = Field(default=6000, ge=0)
+    # Stop a developer's reply that has this many characters of text and no tool call yet, and ask for one small step instead.
+    # Such replies nearly always run on to the output limit and are lost. Needs llm.stream. 0 = never.
+    max_text_chars: int = Field(default=10_000, ge=0)
+    # Tell the model to run the checks after this many changed files in a row without building or testing anything. 0 = never.
+    check_after_writes: int = Field(default=6, ge=0)
     test_file_patterns: list[str] = Field(default_factory=lambda: [
         "tests/*", "test/*", "spec/*", "*/tests/*", "*/test/*", "*/__tests__/*", "*_test.*", "test_*.*",
         "*.test.*", "*.spec.*", "*Test.java", "*Tests.java", "*Test.kt", "*Tests.cs"])

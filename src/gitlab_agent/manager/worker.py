@@ -401,6 +401,7 @@ class ManagerWorker:
 
         checks_usage: dict[str, int] = {}
         created: list[Issue] = []
+        tried = [0]                                # calls of create_issue, also refused ones
         dropped_labels: set[str] = set()
         goal_check = {"retry_pending": False}      # gate mode: the draft after a refused one is created either way
 
@@ -471,6 +472,7 @@ class ManagerWorker:
                          depends_on: list[int] | None = None, existing_test_changes: list[str] | None = None,
                          test_substitutions: list[str] | None = None, follow_up_of: int | None = None,
                          still_missing: str = "") -> str:
+            tried[0] += 1
             title, description = (title or "").strip(), without_footer(description or "")
             if not title or len(title) > 200:
                 raise ToolError("Give a specific title of at most 200 characters.")
@@ -630,8 +632,17 @@ class ManagerWorker:
         changes = {"left": m.max_issue_changes_per_cycle}
         work_cache: dict[str, list[Any]] = {}
 
-        def work_started(issue: Issue) -> str | None:
-            """Why an issue can't be changed any more, or None when it is still untouched."""
+        def people_wrote(issue: Issue) -> bool:
+            try:
+                return any("🤖" not in n.body and not n.system and n.author_username != me.username
+                           for n in self.forge.load_notes(issue, 20))
+            except Exception:
+                log.warning("Could not read the comments on %s", issue.ref, exc_info=True)
+                return False
+
+        def work_started(issue: Issue, closing: bool = False) -> str | None:
+            """Why an issue can't be changed any more, or None when it is still untouched. One that stopped with a question or a
+            failure may still be closed when a person commented on it: that is often the answer that it isn't needed."""
             if not goal.created_by_me(issue):
                 return "you didn't create it; only issues created by you can be changed"
             if issue.iid < 0:
@@ -639,7 +650,7 @@ class ManagerWorker:
             if cfg.labels.human_override in issue.labels:
                 return f"a person took it over (`{cfg.labels.human_override}`)"
             started = [l for l in issue.labels if l in cfg.labels.state_labels()]
-            if started:
+            if started and not (closing and set(started) <= {cfg.labels.needs_info, cfg.labels.failed} and people_wrote(issue)):
                 return "work on it has started (" + ", ".join(f"`{l}`" for l in started) + ")"
             if cfg.labels.allow_test_changes in issue.labels or cfg.labels.awaiting_test_permission in issue.labels:
                 return "a maintainer is reviewing or has approved its allowed test edits; leave it as written"
@@ -650,7 +661,7 @@ class ManagerWorker:
             mr = linked_mr(issue.iid, work_cache["mrs"])
             return f"it already has a merge request (!{mr.iid})" if mr else None
 
-        def change_target(iid: Any, reason: str) -> Issue:
+        def change_target(iid: Any, reason: str, closing: bool = False) -> Issue:
             issue = next((i for i in issues if i.iid == int(iid)), None)
             if issue is None:
                 raise ToolError(f"There is no issue #{iid} in {goal.project_path}.")
@@ -660,7 +671,7 @@ class ManagerWorker:
                 raise ToolError(f"#{issue.iid} is already closed.")
             if goal.is_status_issue(issue):
                 raise ToolError("That is the status issue; you can't change it this way.")
-            why = work_started(issue)
+            why = work_started(issue, closing)
             if why:
                 raise ToolError(f"You can't change #{issue.iid}: {why}. If it is wrong, say so under `questions` "
                                 "in your status report and a person will decide.")
@@ -703,7 +714,7 @@ class ManagerWorker:
             return f"Updated #{issue.iid}" + (f" (new title: {title})" if title else "") + "."
 
         def close_issue(ctx: Any, iid: int, reason: str) -> str:
-            issue = change_target(iid, reason)
+            issue = change_target(iid, reason, closing=True)
             dependents = [o.iid for o in issues if o.state == "opened" and o is not issue and issue.iid in issue_deps(o)]
             if dependents:
                 raise ToolError(f"Open issue(s) {', '.join('#' + str(d) for d in dependents)} depend on #{issue.iid}; "
@@ -743,6 +754,13 @@ class ManagerWorker:
                                             "update_issue", "close_issue"})
         report: dict[str, Any] = {}
         pushback = {"left": 2}
+        idle_pushback = [2]
+
+        def nobody_busy() -> bool:
+            stopped = {cfg.labels.needs_info, cfg.labels.failed, cfg.labels.human_override, cfg.labels.awaiting_test_permission,
+                       m.blocked_label, m.obsolete_label}
+            return not any(i.state == "opened" and goal.owns(i) and not goal.is_status_issue(i) and not stopped & set(i.labels)
+                           for i in issues)
 
         def on_status(call: ToolCall) -> Control:
             args = call.arguments
@@ -759,6 +777,17 @@ class ManagerWorker:
                                    "and leave goal_reached false for a human to decide).", False)
                 if still_open:
                     args = {**args, "goal_reached": False}
+            left = [str(r).strip() for r in args.get("remaining") or [] if str(r).strip()] \
+                if isinstance(args.get("remaining"), list) else [str(args.get("remaining") or "").strip()]
+            if not args.get("goal_reached") and any(left) and not tried[0] and idle_pushback[0] > (1 if args.get("questions") else 0) and nobody_busy() \
+                    and open_created() < m.max_open_created_issues:
+                idle_pushback[0] -= 1
+                transcript.write("steer", {"kind": "idle_project", "remaining": left[:10]})
+                return Control("Not recorded yet: you list work that remains (" + "; ".join(l[:100] for l in left[:5] if l) + "), but there is no open "
+                               "issue that anyone can work on and you didn't propose one, so the project would stand still. Call "
+                               f"`create_issue` for the next of it now (up to {m.max_new_issues_per_cycle}), each with its acceptance "
+                               "criteria. If it really can't go on without a person, say under `questions` what you need from them, "
+                               "and submit again.", False)
             report.update(args, summary=summary)
             return Control("Status recorded.", True)
 

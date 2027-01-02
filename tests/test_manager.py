@@ -22,6 +22,7 @@ ISSUE_B = {"title": "Add the greet command line",
            "depends_on": [1]}
 STATUS = {"summary": "Nothing of the goal exists yet; created the first two issues.",
           "done": [], "remaining": ["greet() (#1)", "CLI (#2)"], "goal_reached": False}
+QUIET = {**STATUS, "remaining": []}
 
 
 def manager(build, script, tmp_path, goal=GOAL, **overrides):
@@ -125,7 +126,7 @@ def test_open_issue_limit_stops_new_issues(build, gitlab, tmp_path):
 
 
 def test_runs_only_when_something_changes_and_reads_human_steering(build, gitlab, tmp_path):
-    service, _, _, _, llm = manager(build, [[("submit_status", STATUS)], [("submit_status", STATUS)]], tmp_path,
+    service, _, _, _, llm = manager(build, [[("submit_status", QUIET)], [("submit_status", QUIET)]], tmp_path,
                                     manager__min_interval_minutes=0)
     service.run_once()
     service.run_once()
@@ -160,7 +161,7 @@ def test_goal_reached_needs_closed_issues_then_stops(build, gitlab, tmp_path):
 
 
 def test_human_override_on_status_issue_pauses_the_goal(build, gitlab, tmp_path):
-    service, _, _, _, llm = manager(build, [[("submit_status", STATUS)]], tmp_path, manager__min_interval_minutes=0,
+    service, _, _, _, llm = manager(build, [[("submit_status", QUIET)]], tmp_path, manager__min_interval_minutes=0,
                                     manager__recheck_hours=0.0001)
     service.run_once()
     st = status_issue(gitlab)
