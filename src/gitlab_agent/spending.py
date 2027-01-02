@@ -109,7 +109,7 @@ class SpendTracker:
     def _save(self) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
+            tmp = self.path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_text(json.dumps({"status": self.status.__dict__, "history": self.history, "items": self.items}))
             os.replace(tmp, self.path)
         except OSError as exc:
@@ -119,9 +119,10 @@ class SpendTracker:
     def reply(self, headers: Any, usage: dict[str, int], model: str, *, streamed: bool) -> None:
         """A model call worked: take the key's numbers from its headers and count it for the running task."""
         cost = self.price(model, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)) or 0.0
+        is_free = self.free(model)
         with self._lock:
             self._checked = time.time()
-            if not self.free(model):              # a free model answers whatever the budget
+            if not is_free:              # a free model answers whatever the budget
                 self.status.refused = False
             spend = _number(headers.get("x-litellm-key-spend")) if headers else None
             if spend is not None:
@@ -138,9 +139,10 @@ class SpendTracker:
         new_cycle = spend is not None and s.spend is not None and spend < s.spend * 0.9
         if new_cycle:      # a new cycle began
             s.resets_at, self._info_at = None, 0.0                                   # ask when the next one ends
+            s.refused = False
         s.spend, s.limit, s.resets_at = spend, limit, resets_at or s.resets_at
         if s.resets_at and s.resets_at < time.time():
-            s.resets_at, self._info_at = None, 0.0
+            s.resets_at = None
         if new_cycle:
             log.info("Budget reset: %s", s.describe())
         said = "" if limit is None else f"{limit:.2f}"
@@ -162,39 +164,47 @@ class SpendTracker:
 
     def can_work(self, llm: Any, role: str) -> bool:
         """Is there budget left, or would this role's work be done by a free model anyway?"""
-        if not self.status.spent:
-            return True
+        with self._lock:
+            if not self.status.spent:
+                return True
         from .model_select import catalog_for, selector_for
 
         step = {"reviewer": "reviewer.review", "manager": "manager.plan"}.get(role, "developer.execute")
         selector = selector_for(self.cfg, llm)
-        model = selector.select(step).model if selector else None
+        model = selector.select(step, probe=False).model if selector else None
         return self.free(model or catalog_for(self.cfg, llm).configured(step))
 
     def check(self, model: str | None = None) -> None:
         """Raise before a model call that the gateway would refuse anyway."""
-        if self.status.spent and not self.free(model):
-            raise BudgetSpent(f"{SPENT}: {self.status.describe()}")
+        with self._lock:
+            spent = self.status.spent
+            desc = self.status.describe()
+        if spent and not self.free(model):
+            raise BudgetSpent(f"{SPENT}: {desc}")
 
     def refresh(self, llm: Any) -> Status:
         """Ask the gateway again if what we know is old, so a reset or a raised limit is noticed while nothing runs. When
         the budget resets is asked just as often while there is work, and also if the key couldn't read it before."""
-        s = self.status
         now = time.time()
         every = self.cfg.spending.recheck_minutes * 60
-        over = bool(s.resets_at and now >= s.resets_at)           # a new cycle has begun
-        due = now - self._checked >= every or (over and s.resets_at > self._checked)
-        known = False
-        if due or over or now - self._info_at >= every:
-            self._info_at = now
-            known = self.read_key_info()
+        with self._lock:
+            s = self.status
+            over = bool(s.resets_at and now >= s.resets_at)           # a new cycle has begun
+            due = now - self._checked >= every or (over and s.resets_at is not None and s.resets_at > self._checked)
+            ask_info = due or over or now - self._info_at >= every
+            if ask_info:
+                self._info_at = now
+        known = self.read_key_info() if ask_info else False
         if not due:
-            return s
-        self._checked = now
-        if s.refused and self.free(None):          # a free model can't tell; let the next paid call find out
-            s.refused = False
+            return self.status
+        is_default_free = self.free(None)
+        with self._lock:
+            self._checked = now
+            if self.status.refused and is_default_free:          # a free model can't tell; let the next paid call find out
+                self.status.refused = False
+            should_probe = self.status.refused or (not known and self.status.limit is not None)
         # Without that route only a model call tells: one token, and only if there is a limit to watch.
-        if s.refused or (not known and s.limit is not None):
+        if should_probe:
             try:
                 llm.probe_budget()
             except BudgetSpent:
@@ -203,12 +213,13 @@ class SpendTracker:
                 log.info("Could not check the model budget: %s: %s", type(exc).__name__, exc)
         with self._lock:
             self._save()
-        return self.status
+            return self.status
 
     def read_key_info(self) -> bool:
         from .model_select import Gateway
 
-        gw = Gateway(self.cfg.llm.base_url, self.cfg.llm.api_key.get_secret_value())
+        gw = Gateway(self.cfg.llm.base_url, self.cfg.llm.api_key.get_secret_value(),
+                     extra_headers=getattr(self.cfg.llm, "extra_headers", None))
         data, why = gw.first(f"{gw.root}/key/info")
         info = data.get("info") if isinstance(data, dict) else None
         if not isinstance(info, dict) or "spend" not in info:
@@ -248,20 +259,22 @@ class SpendTracker:
             with self._lock:
                 total = self.items.pop(ref, None) or {"prompt": 0, "completion": 0, "cost": 0.0}
                 total = {k: total.get(k, 0) + used[k] for k in used}
+                has_usage = bool(total["prompt"] or total["completion"])
                 if finished[0]:
-                    if total["prompt"]:
+                    if has_usage:
                         self.history[kind] = [*self.history.get(kind, []), total][-KEEP_HISTORY:]
-                elif total["prompt"]:
+                elif has_usage:
                     self.items[ref] = total
                     for old in list(self.items)[:-KEEP_ITEMS]:
                         del self.items[old]
                 self._save()
-            if used["prompt"]:
+            if used["prompt"] or used["completion"]:
                 log.info("%s used about $%.2f of model time; budget: %s", ref, used["cost"], self.status.describe())
 
     def estimate(self, kind: str, model: str | None = None) -> float | None:
         """What 4 of 5 finished tasks of this kind cost at most, at `model`'s price. None without enough history."""
-        rows = self.history.get(kind, [])
+        with self._lock:
+            rows = list(self.history.get(kind, []))
         if len(rows) < MIN_HISTORY:
             return None
         costs = []
@@ -274,7 +287,9 @@ class SpendTracker:
         """The same for one item, which needs at least what its unfinished attempts already used."""
         if model and self.free(model):
             return 0.0
-        known = [n for n in (self.estimate(kind, model), (self.items.get(ref) or {}).get("cost")) if n]
+        with self._lock:
+            item_cost = (self.items.get(ref) or {}).get("cost")
+        known = [n for n in (self.estimate(kind, model), item_cost) if n]
         return max(known) if known else None
 
     def too_large_now(self, kind: str, ref: str, model: str | None = None) -> float | None:
@@ -287,7 +302,8 @@ class SpendTracker:
 
     def too_large_ever(self, ref: str) -> bool:
         """Has this item already used a whole cycle's budget without getting finished?"""
-        return bool(self.status.limit) and (self.items.get(ref) or {}).get("cost", 0.0) >= self.status.limit
+        with self._lock:
+            return bool(self.status.limit) and (self.items.get(ref) or {}).get("cost", 0.0) >= self.status.limit
 
     def saving(self, kind: str, model: str | None = None) -> str:
         """Why a cheaper model should be preferred now ('' if it shouldn't)."""

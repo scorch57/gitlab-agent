@@ -174,7 +174,8 @@ def previous_review_section(prev: PreviousReview, max_chars: int) -> list[str]:
 
 def build_review_task_message(mr: MergeRequest, diff: ParsedDiff, max_inline_chars: int,
                               agent_username: str, previous: PreviousReview | None = None,
-                              max_interdiff_chars: int = 30_000) -> str:
+                              max_interdiff_chars: int = 30_000, cfg: object = None) -> str:
+    from ..learning import is_agent_note, trusted
     lines = [
         f"# Merge request {mr.ref}: {mr.title}",
         f"URL: {mr.web_url}",
@@ -185,12 +186,12 @@ def build_review_task_message(mr: MergeRequest, diff: ParsedDiff, max_inline_cha
         "## Description",
         mr.description.strip() or "(no description)",
     ]
-    human_notes = [n for n in mr.notes if n.author_username != agent_username and not MARKER_RX.search(n.body)]
+    human_notes = [n for n in mr.notes if not n.system and n.author_username != agent_username and not MARKER_RX.search(n.body)]
     if human_notes:
         lines += ["", "## Discussion so far (most recent last)"]
         for n in human_notes[-15:]:
             lines += [f"**@{n.author_username}**: {n.body.strip()[:1500]}", ""]
-    people = [n for n in human_notes if "🤖" not in n.body]
+    people = [n for n in human_notes if not is_agent_note(n.body) and (cfg is None or trusted(n.author_username, cfg))]
     if people:
         lines += ["## Already decided",
                   "What these people asked for is a decision about what to build: "

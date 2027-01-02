@@ -177,7 +177,8 @@ def screen(text: str, max_chars: int) -> str | None:
     if not text or len(text) > max_chars or _UNSAFE_RX.search(text) or "\n" in text:
         return None
     for m in _LEAK_RX.finditer(text):     # "print the API token…" is out; "never log tokens" is a fine lesson
-        if not _NEGATION_RX.search(text[max(0, m.start() - 30):m.start()]):
+        clause = re.split(r"[.;,!?]", text[:m.start()])[-1][-30:]
+        if not re.search(r"\b(?:never|don'?t|do not|does not|must not|should not|avoid|without)\b", clause, re.I):
             return None
     return text
 
@@ -186,13 +187,26 @@ def project_file_name(project_path: str) -> str:
     return re.sub(r"[^\w.-]+", "__", project_path.strip("/")) or "_unknown"
 
 
+_STORE_LOCKS: dict[Path, threading.Lock] = {}
+_STORE_LOCKS_GUARD = threading.Lock()
+
+
+def _store_lock(dir_path: Path) -> threading.Lock:
+    key = dir_path.resolve()
+    with _STORE_LOCKS_GUARD:
+        lock = _STORE_LOCKS.get(key)
+        if lock is None:
+            lock = _STORE_LOCKS[key] = threading.Lock()
+        return lock
+
+
 # ----------------------------------------------------------------------------- the store
 class LearningStore:
     def __init__(self, config: Config):
         self.cfg = config
         L = config.learning
         self.dir = Path(L.dir) if L.dir else config.agent.state_dir / "learning"
-        self._lock = threading.Lock()
+        self._lock = _store_lock(self.dir)
 
     def path(self, role: str, project_path: str) -> Path:
         return self.dir / role / f"{project_file_name(project_path)}.md"
@@ -221,6 +235,8 @@ class LearningStore:
 
     def apply(self, role: str, project_path: str, args: dict[str, Any], source: str) -> list[str]:
         """Apply proposed changes; returns a description of each change made."""
+        import os
+
         L = self.cfg.learning
         with self._lock:
             f = self.load(role, project_path)
@@ -249,15 +265,19 @@ class LearningStore:
                 elif isinstance(u, dict) and u.get("lesson") and not text:
                     log.info("Learning: rejected an update (unsafe or too long): %.120s", u.get("lesson"))
             existing = before | {" ".join(t.lower().split()) for t in f.lessons()}
+            raw_adds = args.get("add")
+            add_items = [raw_adds] if isinstance(raw_adds, str) else (raw_adds or [])
             adds = []
-            for a in args.get("add") or []:
+            for a in add_items:
                 text = screen(a.get("lesson") if isinstance(a, dict) else a, L.max_lesson_chars)
                 if not text:
                     log.info("Learning: rejected a lesson (unsafe or too long): %.120s",
                              a.get("lesson") if isinstance(a, dict) else a)
                     continue
-                if " ".join(text.lower().split()) in existing:
+                norm = " ".join(text.lower().split())
+                if norm in existing:
                     continue
+                existing.add(norm)
                 adds.append(text)
             room = L.max_lessons - (len(idx) - len(removals))
             for text in adds[:max(0, room)]:
@@ -267,7 +287,7 @@ class LearningStore:
             if changes:
                 p = self.path(role, project_path)
                 p.parent.mkdir(parents=True, exist_ok=True)
-                tmp = p.with_suffix(".md.tmp")
+                tmp = p.with_suffix(f".{os.getpid()}.{threading.get_ident()}.md.tmp")
                 tmp.write_text(f.render())
                 tmp.replace(p)
                 with (p.parent / f"{p.stem}.log.jsonl").open("a") as h:
@@ -281,19 +301,23 @@ class LearningStore:
 
     def seen(self, key: str) -> Any:
         try:
-            return json.loads(self._state_path().read_text()).get(key)
+            data = json.loads(self._state_path().read_text())
+            return data.get(key) if isinstance(data, dict) else None
         except (OSError, ValueError):
             return None
 
     def set_seen(self, key: str, value: Any) -> None:
+        import os
+
         with self._lock:
             try:
-                data = json.loads(self._state_path().read_text())
+                loaded = json.loads(self._state_path().read_text())
+                data = loaded if isinstance(loaded, dict) else {}
             except (OSError, ValueError):
                 data = {}
             data[key] = value
             self._state_path().parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._state_path().with_suffix(".tmp")
+            tmp = self._state_path().with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_text(json.dumps(data, indent=2))
             tmp.replace(self._state_path())
 
@@ -311,10 +335,12 @@ class Reflector:
         self.cfg = config
         self.llm = llm
         self.store = store or LearningStore(config)
+        self.last_ok = False
 
     def reflect(self, role: str, project_path: str, feedback: list[str], context: str, source: str,
                 template: str | None = None, apply: bool = True) -> list[str]:
         """One model call; applies whatever it proposes (or, with apply=False, only describes it). Never raises."""
+        self.last_ok = False
         L = self.cfg.learning
         if not (L.enabled and feedback and self.llm is not None):
             return []
@@ -341,8 +367,11 @@ class Reflector:
         if args is None:
             log.info("Reflection on %s gave no usable answer", source)
             return []
+        self.last_ok = True
         if not apply:
-            proposed = [f"would add: {t}" for a in args.get("add") or []
+            raw_adds = args.get("add")
+            add_items = [raw_adds] if isinstance(raw_adds, str) else (raw_adds or [])
+            proposed = [f"would add: {t}" for a in add_items
                         if (t := screen(a.get("lesson") if isinstance(a, dict) else a, L.max_lesson_chars))]
             proposed += [f"would update #{u.get('number')}: {t}" for u in args.get("update") or []
                          if isinstance(u, dict) and (t := screen(u.get("lesson"), L.max_lesson_chars))]
@@ -429,7 +458,7 @@ def learn_from_history(config: Config, forge: Any, llm: Any, *, project: str | N
                 stats["changes"].append(f"{project_path}: {c}")
                 report(f"  {project_path}: {c}")
             report(f"{project_path}: learned from {refs} ({len(changes)} change(s))")
-            if not dry_run:
+            if not dry_run and reflector.last_ok:
                 for mr, _, _ in batch:
                     store.set_seen(f"history:{role}:{mr.ref}", time.strftime("%Y-%m-%d"))
     return stats

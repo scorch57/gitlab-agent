@@ -22,9 +22,9 @@ def current_permission(forge: Any, issue: Any, label: str) -> Permission | None:
         live = forge.get_issue(issue.project_id, issue.iid)
         labels, description = live.labels, live.description
     except Exception:
-        log.warning("Could not re-read %s to check test permissions; using what was fetched earlier", issue.ref,
+        log.warning("Could not re-read %s to check test permissions; failing closed", issue.ref,
                     exc_info=True)
-        labels, description = issue.labels, issue.description
+        return None
     if label not in labels:
         return None
     perm = parse_permission(description)

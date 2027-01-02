@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import fnmatch
 import re
+import subprocess
+from pathlib import PurePosixPath
 from typing import Any
 
 from .base import CommandResult, ToolContext
@@ -19,7 +21,7 @@ _RULES = [
     (re.compile(r"^(?:python3? -m )?(?:black|isort)\b.*\s--check(?:-only)?\b"),
      lambda c: re.sub(r"\s--(?:check-only|check|diff)\b", "", c)),
     (re.compile(r"^ruff format\b.*\s--check\b"), lambda c: re.sub(r"\s--(?:check|diff)\b", "", c)),
-    (re.compile(r"^(?:npx )?prettier\b.*\s(?:--check|-c)(?=\s)"), lambda c: re.sub(r"\s(?:--check|-c)(?=\s)", " --write", c)),
+    (re.compile(r"^(?:npx )?prettier\b.*\s(?:--check|-c)(?=\s|$)"), lambda c: re.sub(r"\s(?:--check|-c)(?=\s|$)", " --write", c)),
 ]
 
 
@@ -36,10 +38,24 @@ def fixer(command: str) -> str | None:
 
 def _dirty(ctx: ToolContext) -> dict[str, str]:
     """Changed files and a hash of what is in them now."""
-    out = ctx.run(["git", "-c", "core.quotepath=off", "ls-files", "-m", "-o", "--exclude-standard"])
-    files = [f for f in out.output.splitlines() if f and (ctx.workspace / f).is_file()] if out.exit_code == 0 else []
-    hashes = ctx.run(["git", "hash-object", "--", *files]).output.split() if files else []
-    return dict(zip(files, hashes))
+    try:
+        out = subprocess.run(
+            ["git", "-c", "core.quotepath=off", "ls-files", "-m", "-o", "--exclude-standard"],
+            cwd=ctx.workspace, env=ctx.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=60,
+        )
+        files = [f for f in out.stdout.splitlines() if f and (ctx.workspace / f).is_file()] if out.returncode == 0 else []
+        if not files:
+            return {}
+        hashed = subprocess.run(
+            ["git", "hash-object", "--", *files],
+            cwd=ctx.workspace, env=ctx.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=60,
+        )
+        if hashed.returncode != 0:
+            return {}
+        hashes = hashed.stdout.splitlines()
+        return dict(zip(files, hashes))
+    except (OSError, subprocess.SubprocessError):
+        return {}
 
 
 def run_check(ctx: ToolContext, command: str) -> tuple[CommandResult, str]:
@@ -54,7 +70,8 @@ def run_check(ctx: ToolContext, command: str) -> tuple[CommandResult, str]:
     changed = [f for f, h in after.items() if before.get(f) != h]
     patterns: Any = ctx.state[STATE] or []
     # A test file nobody touched so far isn't ours to rewrite, not even its layout.
-    tests = [f for f in changed if f not in before and any(fnmatch.fnmatch(f, p) for p in patterns)]
+    tests = [f for f in changed if f not in before
+             and any(fnmatch.fnmatch(f, p) or fnmatch.fnmatch(PurePosixPath(f).name, p) for p in patterns)]
     if tests:
         ctx.run(["git", "checkout", "-q", "--", *tests])
         changed = [f for f in changed if f not in tests]

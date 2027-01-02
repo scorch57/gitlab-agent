@@ -64,6 +64,8 @@ def build_app(cfg: Config) -> App:
     forge = GitLabForge(cfg)
     llm = LLMClient(cfg.llm)
     spending = llm.spending = tracker_for(cfg)
+    from .model_select import catalog_for
+    catalog_for(cfg, llm)
 
     def service_for(source: Any, handler: Any, kind_of: Any) -> AgentService:
         return AgentService(cfg, source, metered(spending, kind_of, handler, NO_REPOLL_STATUSES | {"needs_info", "partial"}), state, llm)

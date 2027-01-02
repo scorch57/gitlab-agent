@@ -40,7 +40,7 @@ def _project_path_from_issue(obj: Any, sep: str = "#", url_part: str = "/-/issue
     if full and sep in full:
         return full.rsplit(sep, 1)[0]
     # Fallback: derive from web_url  https://host/group/project/-/issues/12
-    web_url: str = getattr(obj, "web_url", "")
+    web_url: str = getattr(obj, "web_url", None) or ""
     if url_part in web_url:
         path = web_url.split(url_part)[0]
         return path.split("://", 1)[-1].split("/", 1)[-1]
@@ -76,8 +76,13 @@ class _FollowUpMixin:
         objs: list[Any] = []
         if selected:
             for ref in selected:
-                objs += list(self.gl.projects.get(ref, lazy=True).mergerequests.list(
-                    state="opened", author_id=me.id, iterator=True))
+                try:
+                    objs += list(self.gl.projects.get(ref, lazy=True).mergerequests.list(
+                        state="opened", author_id=me.id, iterator=True))
+                except Exception:
+                    if len(selected) == 1:
+                        raise
+                    log.warning("Could not list my open merge requests for %s; skipping", ref, exc_info=True)
         else:
             objs = list(self.gl.mergerequests.list(scope="created_by_me", state="opened", iterator=True))
         return [self._to_mr(o) for o in objs]  # type: ignore[attr-defined]
@@ -157,13 +162,22 @@ class _ReviewMixin(_FollowUpMixin):
             has_conflicts=getattr(obj, "has_conflicts", None) is True,
         )
 
-    def list_open_merge_requests(self) -> list[MergeRequest]:
+    def list_open_merge_requests(self, project: str | int | None = None) -> list[MergeRequest]:
+        if project is not None:
+            objs = list(self.gl.projects.get(project, lazy=True).mergerequests.list(
+                state="opened", iterator=True, order_by="updated_at", sort="desc"))
+            return [self._to_mr(o) for o in objs]
         selected = self.config.selection.projects
         objs: list[Any] = []
         if selected:
             for ref in selected:
-                objs += list(self.gl.projects.get(ref, lazy=True).mergerequests.list(
-                    state="opened", iterator=True, order_by="updated_at", sort="desc"))
+                try:
+                    objs += list(self.gl.projects.get(ref, lazy=True).mergerequests.list(
+                        state="opened", iterator=True, order_by="updated_at", sort="desc"))
+                except Exception:
+                    if len(selected) == 1:
+                        raise
+                    log.warning("Could not list open merge requests for %s; skipping", ref, exc_info=True)
         else:
             # scope=all: every open MR the agent user can see.
             objs = list(self.gl.mergerequests.list(
@@ -176,15 +190,24 @@ class _ReviewMixin(_FollowUpMixin):
         if since:
             params["updated_after"] = since
         found: list[MergeRequest] = []
-        sources = [project] if project else (self.config.selection.projects or [None])
+        sources: list[str | int | None] = [project] if project else (list(self.config.selection.projects) or [None])
         for ref in sources:
-            listing = (self.gl.projects.get(ref, lazy=True).mergerequests.list(**params) if ref
-                       else self.gl.mergerequests.list(scope="all", **params))
-            for obj in listing:
-                found.append(self._to_mr(obj))
-                if len(found) >= limit:
-                    return found
-        return found
+            try:
+                listing = (self.gl.projects.get(ref, lazy=True).mergerequests.list(**params) if ref
+                           else self.gl.mergerequests.list(scope="all", **params))
+                taken = 0
+                for obj in listing:
+                    found.append(self._to_mr(obj))
+                    taken += 1
+                    if taken >= limit:
+                        break
+            except Exception:
+                if len(sources) == 1:
+                    raise
+                log.warning("Could not list %s merge requests for %s; skipping", state, ref, exc_info=True)
+        if len(sources) > 1:
+            found.sort(key=lambda m: m.updated_at or "", reverse=True)
+        return found[:limit]
 
     def mr_diff_text(self, mr: MergeRequest, max_chars: int = 200_000) -> str:
         """The merge request's diff as unified-diff text (from GitLab's stored changes; no clone needed)."""
@@ -268,7 +291,7 @@ class _ReviewMixin(_FollowUpMixin):
         return title
 
 
-_DRAFT_PREFIX_RX = re.compile(r"^\s*(?:\[draft\]|\(draft\)|draft:|draft\s+-|\[wip\]|\(wip\)|wip:|draft\b)\s*", re.I)
+_DRAFT_PREFIX_RX = re.compile(r"^\s*(?:\[draft\]|\(draft\)|draft:|draft\s+-|\[wip\]|\(wip\)|wip:)\s*", re.I)
 
 
 def strip_draft_prefix(title: str) -> str:
@@ -280,8 +303,13 @@ def strip_draft_prefix(title: str) -> str:
         title = stripped
 
 
+_PROJECT_CACHE_TTL = 600.0
+
+
 class GitLabForge(_ReviewMixin):
     def __init__(self, config: Config, client: gitlab.Gitlab | None = None):
+        import threading
+
         self.config = config
         self.gl = client or gitlab.Gitlab(
             config.gitlab.url,
@@ -290,17 +318,19 @@ class GitLabForge(_ReviewMixin):
             timeout=config.gitlab.timeout_seconds,
             retry_transient_errors=True,
         )
+        self._lock = threading.Lock()
         self._me: AgentUser | None = None
-        self._project_cache: dict[int, Any] = {}
+        self._project_cache: dict[int, tuple[float, Any]] = {}
 
     # ------------------------------------------------------------------ identity
     def whoami(self) -> AgentUser:
-        if self._me is None:
-            self.gl.auth()
-            u = self.gl.user
-            email = getattr(u, "commit_email", None) or getattr(u, "public_email", None) or getattr(u, "email", None)
-            self._me = AgentUser(id=u.id, username=u.username, name=u.name, email=email)
-        return self._me
+        with self._lock:
+            if self._me is None:
+                self.gl.auth()
+                u = self.gl.user
+                email = getattr(u, "commit_email", None) or getattr(u, "public_email", None) or getattr(u, "email", None)
+                self._me = AgentUser(id=u.id, username=u.username, name=u.name, email=email)
+            return self._me
 
     def git_credentials(self) -> tuple[str, str] | None:
         # GitLab accepts any username with a PAT/project token as the password; "oauth2" is conventional.
@@ -332,11 +362,16 @@ class GitLabForge(_ReviewMixin):
         selected = self.config.selection.projects
         if selected:
             for ref in selected:
-                project = self.gl.projects.get(ref, lazy=True)
-                for obj in project.issues.list(
-                    assignee_id=me.id, state="opened", iterator=True, order_by="created_at", sort="asc"
-                ):
-                    issues.append(self._to_issue(obj))
+                try:
+                    project = self.gl.projects.get(ref, lazy=True)
+                    for obj in project.issues.list(
+                        assignee_id=me.id, state="opened", iterator=True, order_by="created_at", sort="asc"
+                    ):
+                        issues.append(self._to_issue(obj))
+                except Exception:
+                    if len(selected) == 1:
+                        raise
+                    log.warning("Could not list assigned issues for %s; skipping", ref, exc_info=True)
         else:
             for obj in self.gl.issues.list(
                 scope="assigned_to_me", state="opened", iterator=True, order_by="created_at", sort="asc"
@@ -361,13 +396,13 @@ class GitLabForge(_ReviewMixin):
         return notes[-limit:] if limit else notes
 
     # ------------------------------------------------------------------ project manager
-    def list_project_issues(self, project: str | int, state: str = "all", limit: int = 300) -> list[Issue]:
+    def list_project_issues(self, project: str | int, state: str = "all", limit: int | None = None) -> list[Issue]:
         found = []
         filters: dict[str, Any] = {} if state == "all" else {"state": state}   # no state filter = every issue
         for obj in self.gl.projects.get(project, lazy=True).issues.list(order_by="created_at", sort="asc",
                                                                           iterator=True, **filters):
             found.append(self._to_issue(obj))
-            if len(found) >= limit:
+            if limit and len(found) >= limit:
                 break
         return found
 
@@ -438,7 +473,8 @@ class GitLabForge(_ReviewMixin):
         if not data:
             return
         self.gl.projects.get(issue.project_id, lazy=True).issues.update(issue.iid, data)
-        issue.labels = [l for l in issue.labels if l not in remove] + [l for l in add if l not in issue.labels]
+        kept = [l for l in issue.labels if l not in remove]
+        issue.labels = kept + [l for l in add if l not in kept]
 
     def comment(self, issue: Issue, body: str) -> None:
         self.gl.projects.get(issue.project_id, lazy=True).issues.get(issue.iid, lazy=True).notes.create(
@@ -447,9 +483,15 @@ class GitLabForge(_ReviewMixin):
 
     # ------------------------------------------------------------------ repos
     def _project(self, project_id: int) -> Any:
-        if project_id not in self._project_cache:
-            self._project_cache[project_id] = self.gl.projects.get(project_id)
-        return self._project_cache[project_id]
+        now = time.monotonic()
+        with self._lock:
+            cached = self._project_cache.get(project_id)
+            if cached and now - cached[0] < _PROJECT_CACHE_TTL:
+                return cached[1]
+        proj = self.gl.projects.get(project_id)
+        with self._lock:
+            self._project_cache[project_id] = (now, proj)
+        return proj
 
     def get_repo(self, project_id: int) -> RepoInfo:
         p = self._project(project_id)
@@ -474,9 +516,9 @@ class GitLabForge(_ReviewMixin):
         me = self.whoami()
         namespace = self.config.submission.fork_namespace or me.username
         upstream = self.gl.projects.get(repo.project_id, lazy=True)
-        for f in upstream.forks.list(owned=True, iterator=True):
-            ns = (getattr(f, "namespace", None) or {}).get("full_path")
-            if ns == namespace:
+        for f in upstream.forks.list(iterator=True):
+            ns = (getattr(f, "namespace", None) or {}).get("full_path") or ""
+            if ns.lower() == namespace.lower():
                 log.debug("Using existing fork %s", f.path_with_namespace)
                 return self.gl.projects.get(f.id)
         log.info("Creating fork of %s in namespace %s", repo.path_with_namespace, namespace)

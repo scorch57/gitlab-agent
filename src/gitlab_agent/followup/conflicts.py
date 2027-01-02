@@ -133,18 +133,26 @@ def resolve(runner: AgentRunner, gw: GitWorkspace, *, item: Any, ours: str, thei
     transcript = Transcript(transcript_path)
     asked = {"left_out": False}
 
+    ours_before = set(gw.git("diff", "--name-only", f"{base}..{head}").splitlines())
+
     def problem() -> str | None:
         if gw.git("rev-parse", "HEAD") != head or not gw.merging():
             return "The merge is no longer in progress, because a git command ended it. It can't be finished this way."
         marked = [f for f in files if (gw.path / f).is_file() and has_markers((gw.path / f).read_text(errors="replace"))]
         if marked:
             return "There are still conflict markers in " + ", ".join(f"`{f}`" for f in marked) + ". Resolve them first."
-        touched = {f for _s, f in gw.changes_since(head)} & {f for _s, f in gw.changes_since(TARGET)}
+        since_head = {f for _s, f in gw.changes_since(head)}
+        since_target = {f for _s, f in gw.changes_since(TARGET)}
+        touched = (since_target - ours_before) | (since_head & since_target)
         if bad := sorted(f for f in touched if any(fnmatch.fnmatch(f, p) for p in forbidden)):
             return "You may not change " + ", ".join(f"`{f}`" for f in bad) + ". Put it back as it was."
         return tests_check()
 
     def on_done(call: ToolCall) -> Control:
+        if gw.git("rev-parse", "HEAD") != head or not gw.merging():
+            res.status = UNRESOLVED
+            res.summary = "The merge is no longer in progress, because a git command ended it."
+            return Control(res.summary, True)
         if found := problem():
             return Control("Not finished: " + found.removeprefix("Not finished:").strip(), False)
         lines = left_out(gw, base, files)
@@ -159,6 +167,10 @@ def resolve(runner: AgentRunner, gw: GitWorkspace, *, item: Any, ours: str, thei
             if not ok:
                 return Control("Not finished: the project's checks fail on the merged code. Fix this and call `merge_done` "
                                f"again.\n\n{truncate(report, runner.cfg.max_tool_output_chars)}", False)
+            if gw.git("rev-parse", "HEAD") != head or not gw.merging():
+                res.status = UNRESOLVED
+                res.summary = "The merge is no longer in progress after running checks."
+                return Control(res.summary, True)
             if found := problem():              # the checks may write files
                 return Control("Not finished: " + found.removeprefix("Not finished:").strip(), False)
         res.status, res.summary = RESOLVED, str(call.arguments.get("summary") or "").strip()[:3000]

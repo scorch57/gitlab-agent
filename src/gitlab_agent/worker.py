@@ -140,7 +140,6 @@ class IssueWorker:
         if not dry_run:
             self._labels(issue, add=[L.in_progress], remove=[L.failed, L.needs_info, L.review], dry_run=False)
             self.state.mark_inflight(issue)
-            self.failures.started(issue.ref)
             if self.cfg.agent.post_status_comments:
                 self._comment(issue, f"🤖 I've picked this up and I'm working on it. Changes will arrive as a "
                                      f"{self.request_kind} for review.", dry_run)
@@ -438,6 +437,8 @@ class IssueWorker:
 
         plan = self.splits.load(issue.ref)               # an earlier attempt already split it: keep that plan
         if plan and plan.split and plan.deliver == "stacked":
+            if not dry_run:
+                self.failures.started(issue.ref)
             return self._stacked(issue, plan, repo, target, branch, dry_run, holder)
 
         home = None
@@ -451,6 +452,9 @@ class IssueWorker:
             return Outcome(WAITING, issue.ref, mr_url=home.mr.web_url,
                            detail=f"waiting for {home.mr.ref}: {home.wait}"), None, None
 
+        if not dry_run:
+            self.failures.started(issue.ref)
+
         tracker = tracker_for(cfg)
         forced = bool(tracker and not (plan and plan.split) and tracker.too_large_ever(issue.ref))
         if plan is None or forced:
@@ -463,7 +467,7 @@ class IssueWorker:
                                     model=self._developer_model(issue), forced=forced)
                 log.info("%s: split check: %s (%s)", issue.ref,
                          f"{len(plan.parts)} parts as {plan.deliver}" if plan.split else "no split", plan.source)
-                if not dry_run:
+                if not dry_run and plan.cacheable:
                     self.splits.save(issue.ref, plan)
                 if plan.split:
                     self._comment(issue, self._split_comment(plan, None if home and home.stack else home), dry_run)
@@ -576,9 +580,11 @@ class IssueWorker:
             plan.done.append(k)
             if not dry_run:
                 if committed:
-                    push_part()
+                    push_part(k == n)
                     gw.pushed_sha = gw.git("rev-parse", "HEAD")
                     self._pushed(issue, gw)
+                    if "save" in holder:
+                        self.progress.clear(gw, key=holder["save"][0], url=holder["save"][1], branch=holder["save"][2])
                 self.splits.save(issue.ref, plan)
                 self.state.clear_handoff(issue.ref)
                 if k < n:
@@ -611,7 +617,7 @@ class IssueWorker:
                 continue
             if self._had_request(repo, b):              # merged (or closed by a person): that part is settled
                 log.info("%s: part %d (%s) already had a merge request; moving on", issue.ref, k, b)
-                prev, prev_mr = b, None                 # the next part starts from it, or from the target if gone
+                prev, prev_mr = target, None            # merged/closed: next part starts from the target
                 continue
             if last and last[1] and not (self.cfg.runner.keep_workspaces or dry_run):
                 last[1].cleanup()                       # the previous part is done; process() cleans up the last
@@ -653,7 +659,11 @@ class IssueWorker:
         holder["gw"] = gw
         # Look at the remote first: an earlier attempt (or a person) may already have pushed this branch.
         remote_tip = None
-        if cfg.runner.resume_from_remote:
+        if plan and plan.extend_mr is not None:
+            log.info("%s: %s was staged for !%d; starting fresh on %s", issue.ref, branch, plan.extend_mr, target)
+            plan.done = []
+            plan.extend_mr = None
+        elif cfg.runner.resume_from_remote:
             try:
                 remote_tip = gw.remote_sha(url, branch)
             except GitError:
@@ -740,7 +750,8 @@ class IssueWorker:
                 plan.done = []
             result, stop = self._run_parts(
                 issue, gw, plan, holder, dry_run, run,
-                push_part=lambda: gw.push_progress(url, branch, skip_ci=cfg.runner.progress_skip_ci),
+                push_part=lambda is_final: gw.push_progress(url, branch,
+                                                            skip_ci=cfg.runner.progress_skip_ci and not is_final),
                 first_context=resume_context, work_branch=branch)
             if stop:
                 return stop, gw, result
@@ -758,12 +769,12 @@ class IssueWorker:
         if stop:
             return stop, gw, result
         if not part:
-            stop = self._result_check(issue, gw, result, run, dry_run, checks)
+            stop = self._result_check(issue, gw, result, run, dry_run, checks, reverted=reverted)
             if stop:
                 return stop, gw, result
         accepted = ""
         if final:                    # the issue's criteria can only be met once its last part is done
-            stop, accepted = self._acceptance(issue, gw, result, tasking, run, dry_run, holder)
+            stop, accepted = self._acceptance(issue, gw, result, tasking, run, dry_run, holder, reverted=reverted)
             if stop:
                 return stop, gw, stop.agent or result
 
@@ -775,6 +786,7 @@ class IssueWorker:
         # A branch that existed when we started only gets fast-forwarded (never rewrites anyone's commits).
         gw.push(push_target.push_url, force=not remote_tip, rebase_on_reject=cfg.runner.rebase_on_push_rejection)
         self._pushed(issue, gw)
+        self.progress.clear(gw, key=holder["save"][0], url=url, branch=holder["save"][2])
         stat = gw.git("diff", "--stat", f"{gw.base_sha}..HEAD")
 
         if plan and part:
@@ -796,7 +808,7 @@ class IssueWorker:
         )
         if reverted:
             description += ("\n> **Note:** changes to these protected paths were discarded by policy: "
-                            + ", ".join(f"`{p}`" for p in reverted) + "\n")
+                            + ", ".join(f"`{p}`" for p in dict.fromkeys(reverted)) + "\n")
         description += self._permitted_note(gw, getattr(gw, "tests_base", None))
         description += accepted + self._check_notes(checks)
         description += f"\n---\n{self._footer(result)}\n"
@@ -819,7 +831,6 @@ class IssueWorker:
         mr = self.forge.create_change_request(repo, push_target, spec)
         holder["mr"] = mr
         self.state.clear_handoff(issue.ref)
-        self.progress.clear(gw, key=holder["save"][0], url=url, branch=holder["save"][2])
         if in_commits and not dry_run:
             self.splits.clear(issue.ref)
         if not final:
@@ -865,6 +876,9 @@ class IssueWorker:
                       if cfg.runner.protect_existing_tests else None)
         gw.tests_base = tests_base   # type: ignore[attr-defined]
         if plan:
+            if plan.extend_mr is not None and plan.extend_mr != mr.iid:
+                plan.done = []
+            plan.extend_mr = mr.iid
             self._resume_parts(issue, gw, plan, src.clone_url, mr.source_branch, work)
         self._track(issue, holder, gw, src.clone_url, dry_run)
         resume_context = self._restore(issue, gw, src.clone_url, None)
@@ -905,7 +919,7 @@ class IssueWorker:
         if plan:
             result, stop = self._run_parts(
                 issue, gw, plan, holder, dry_run, run,
-                push_part=lambda: gw.push_progress(src.clone_url, work, skip_ci=cfg.runner.progress_skip_ci),
+                push_part=lambda _final: gw.push_progress(src.clone_url, work, skip_ci=cfg.runner.progress_skip_ci),
                 first_context=resume_context, work_branch=work, mr=mr)
             if stop:
                 return stop, gw, result
@@ -922,10 +936,10 @@ class IssueWorker:
         reverted, stop = self._commit(issue, gw, result, dry_run)
         if stop:
             return stop, gw, result
-        stop = self._result_check(issue, gw, result, run, dry_run, checks, mr=mr)
+        stop = self._result_check(issue, gw, result, run, dry_run, checks, mr=mr, reverted=reverted)
         if stop:
             return stop, gw, result
-        stop, accepted = self._acceptance(issue, gw, result, tasking, run, dry_run, holder, mr=mr)
+        stop, accepted = self._acceptance(issue, gw, result, tasking, run, dry_run, holder, mr=mr, reverted=reverted)
         if stop:
             return stop, gw, stop.agent or result
 
@@ -937,8 +951,14 @@ class IssueWorker:
         # fast-forward only: never rewrite the MR's existing commits; if someone pushed meanwhile, replay on top
         gw.push(src.clone_url, force=False, rebase_on_reject=cfg.runner.rebase_on_push_rejection)
         self._pushed(issue, gw)
+        self.progress.clear(gw, key=issue.ref, url=src.clone_url, branch=holder["save"][2])
+        try:
+            live_mr = self.forge.get_merge_request(mr.project_id, mr.iid)
+        except Exception:
+            live_mr = mr
         self.forge.update_mr_description(mr, self._redact(self._extended_description(
-            mr, issue, result, stat, reverted, self._permitted_note(gw, tests_base) + accepted + self._check_notes(checks))))
+            live_mr, issue, result, stat, list(dict.fromkeys(reverted)),
+            self._permitted_note(gw, tests_base) + accepted + self._check_notes(checks))))
         self.forge.comment_mr(mr, self._redact(
             f"### 🤖 Added {issue.ref}: {issue.title}\n\nThis merge request now also implements {issue.ref}, because "
             f"{home.reason}.\n\n{result.summary[:2000]}\n\n```\n{stat}\n```{self._check_notes(checks, brief=True)}"
@@ -949,7 +969,6 @@ class IssueWorker:
             except Exception:
                 log.exception("Could not flag %s", mr.ref)
         self.state.clear_handoff(issue.ref)
-        self.progress.clear(gw, key=issue.ref, url=src.clone_url, branch=holder["save"][2])
         if plan:
             self.splits.clear(issue.ref)
             try:
@@ -977,7 +996,8 @@ class IssueWorker:
         return check
 
     def _result_check(self, issue: Issue, gw: GitWorkspace, result: AgentResult, run: Any, dry_run: bool,
-                      checks: dict[str, CheckResult | None], mr: Any = None) -> Outcome | None:
+                      checks: dict[str, CheckResult | None], mr: Any = None,
+                      reverted: list[str] | None = None) -> Outcome | None:
         """Ask decisions.result about the committed changes (from the issue and the diff, not the summary). In
         gate mode a low score gets one more session on the branch with the doubt as feedback, then a second look."""
         if self.cfg.acceptance.enabled and self.cfg.decisions.result.mode == "advisory" and criteria(issue.description):
@@ -992,24 +1012,30 @@ class IssueWorker:
         if not (rc and rc.retry):
             return None
         log.info("%s: %s; one more pass", issue.ref, rc.score())
-        again = run(rc.feedback(RESULT_CLAIM, RESULT_ADVICE))
+        again = run(rc.feedback(RESULT_CLAIM, RESULT_ADVICE), fix=True)
         if self._taken_over(issue, mr):
             return Outcome(STOPPED, issue.ref, detail="human override set during the run", agent=result)
         result.iterations += again.iterations
         result.usage = {k: result.usage.get(k, 0) + again.usage.get(k, 0) for k in {*result.usage, *again.usage}}
-        if again.status == COMPLETED and gw.changed_files():
+        has_dirty = bool(gw.git("status", "--porcelain").strip())
+        if again.status == COMPLETED and has_dirty:
             if again.summary:
                 result.summary = f"{result.summary}\n\n**After a check of the changes:** {again.summary}".strip()
-            self._commit(issue, gw, replace(again, commit_message=again.commit_message
-                                            or f"Complete {issue.ref} after a check of the changes"), dry_run)
-        elif gw.changed_files():
+            extra, stop = self._commit(issue, gw, replace(again, commit_message=again.commit_message
+                                                          or f"Complete {issue.ref} after a check of the changes"), dry_run)
+            if reverted is not None:
+                reverted.extend(extra)
+            if stop:
+                return stop
+        elif has_dirty:
             gw.git("reset", "-q", "--hard", "HEAD")          # an unfinished second pass isn't kept
             gw.git("clean", "-q", "-fd")
         checks["result"] = ask(True)
         return None
 
     def _acceptance(self, issue: Issue, gw: GitWorkspace, result: AgentResult, tasking: Any, run: Any, dry_run: bool,
-                    holder: dict[str, Any], mr: Any = None) -> tuple[Outcome | None, str]:
+                    holder: dict[str, Any], mr: Any = None,
+                    reverted: list[str] | None = None) -> tuple[Outcome | None, str]:
         """Check the issue's acceptance criteria on the committed work. Unmet ones go back to the developer; after a
         fix a new session checks all of them again. Returns (outcome if the work can't be submitted, request text)."""
         cfg = self.cfg.acceptance
@@ -1067,8 +1093,10 @@ class IssueWorker:
                 return self._unfinished(issue, again, dry_run, holder), ""
             if again.summary:
                 result.summary = f"{result.summary}\n\n**After checking the acceptance criteria:** {again.summary}".strip()
-            _, stop = self._commit(issue, gw, replace(again, commit_message=again.commit_message
-                                                      or f"Meet the acceptance criteria of {issue.ref}"), dry_run)
+            extra, stop = self._commit(issue, gw, replace(again, commit_message=again.commit_message
+                                                          or f"Meet the acceptance criteria of {issue.ref}"), dry_run)
+            if reverted is not None:
+                reverted.extend(extra)
             if stop:
                 return stop, ""
         raise AssertionError("unreachable")
@@ -1142,12 +1170,19 @@ class IssueWorker:
     def _extended_description(self, mr, issue: Issue, result: AgentResult, stat: str, reverted: list[str],
                               permitted: str = "") -> str:
         desc = mr.description or ""
-        refs = list(LINKED_ISSUE_RX.finditer(desc))
         line = f"Closes {issue.ref}"
-        if refs:
-            end = desc.find("\n", refs[-1].end())
-            end = len(desc) if end == -1 else end
-            desc = desc[:end] + "\n" + line + desc[end:]
+        # Find the last closing/ref link outside fenced code blocks
+        last_end: int | None = None
+        pos, in_fence = 0, False
+        for raw_line in desc.splitlines(keepends=True):
+            stripped = raw_line.lstrip()
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                in_fence = not in_fence
+            elif not in_fence and LINKED_ISSUE_RX.search(raw_line):
+                last_end = pos + len(raw_line.rstrip("\r\n"))
+            pos += len(raw_line)
+        if last_end is not None:
+            desc = desc[:last_end] + "\n" + line + desc[last_end:]
         else:
             desc = line + "\n\n" + desc
         section = (f"\n\n## {issue.ref}: {issue.title}\n\n{result.summary or '(no summary provided)'}\n\n"

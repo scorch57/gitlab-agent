@@ -264,7 +264,7 @@ class Decider:
     def model(self) -> str | None:
         """The decision model: decisions.model, or the one model selection picks for `decisions`."""
         from .model_select import selector_for
-        sel = selector_for(self.cfg) if getattr(self.cfg, "model_selection", None) else None
+        sel = selector_for(self.cfg, self.llm) if getattr(self.cfg, "model_selection", None) else None
         return sel.decision_model() if sel else self.d.model
 
     @property
@@ -274,16 +274,18 @@ class Decider:
     # ------------------------------------------------------------------ public
     def ask(self, text: str, questions: list[Question], *, purpose: str, ref: str = "") -> DecisionResult | None:
         """Answer `questions` about `text`. None when decisions are off or nothing could answer."""
-        if not self.enabled or not questions:
+        if not self.d.enabled or not questions:
+            return None
+        model = self.model
+        if not (model or (self.d.fallback == "chat" and self.llm is not None)):
             return None
         if len(text) > self.d.max_input_chars:
             keep = self.d.max_input_chars
             text = text[: keep * 3 // 4] + "\n\n[… cut …]\n\n" + text[-keep // 4:]
         result, error = None, ""
-        model = self.model
         if model:
             try:
-                result = self._api(text, questions)
+                result = self._api(text, questions, model=model)
             except Exception as exc:
                 error = f"{type(exc).__name__}: {exc}"[:500]
                 log.warning("Decision model %s failed for %s (%s): %s", model, purpose, ref, error)
@@ -326,15 +328,17 @@ class Decider:
                                       max_retries=1, default_headers=self.cfg.llm.extra_headers or None)
             return self._client
 
-    def request(self, text: str, questions: list[Question]) -> tuple[str, dict[str, Any]]:
+    def request(self, text: str, questions: list[Question], *, model: str | None = None) -> tuple[str, dict[str, Any]]:
         """(path, body) for the configured endpoint."""
+        use_model = model if model is not None else self.model
         if self.d.endpoint == "systemone":
-            return "/systemone", {"model": self.model, "state": text,
+            return "/systemone", {"model": use_model, "state": text,
                                   "questions": {q.name: q.to_systemone() for q in questions}}
-        return "/decisions", {"model": self.model, "input": text, "questions": [q.to_api() for q in questions]}
+        return "/decisions", {"model": use_model, "input": text, "questions": [q.to_api() for q in questions]}
 
-    def _api(self, text: str, questions: list[Question]) -> DecisionResult:
-        path, body = self.request(text, questions)
+    def _api(self, text: str, questions: list[Question], *, model: str | None = None) -> DecisionResult:
+        use_model = model if model is not None else self.model
+        path, body = self.request(text, questions, model=use_model)
         # The generic post (not a typed client method) works with every SDK version the image may have.
         data = self._openai().post(path, body=body, cast_to=object)
         if not isinstance(data, dict):
@@ -342,10 +346,11 @@ class Decider:
         answers = parse_answers(data)
         if not answers:
             raise RuntimeError(f"no answers in the response: {str(data)[:300]}")
-        return DecisionResult(answers, f"decisions:{data.get('model') or self.model}", False,
+        return DecisionResult(answers, f"decisions:{data.get('model') or use_model}", False,
                               usage=data.get("usage") or {})
 
     def _chat(self, text: str, questions: list[Question]) -> DecisionResult:
+        import re
         props: dict[str, Any] = {}
         lines = []
         for q in questions:
@@ -367,12 +372,20 @@ class Decider:
         messages = [{"role": "system", "content": EMULATION_SYSTEM},
                     {"role": "user", "content": f"# Input\n\n{text}\n\n# Questions\n\n" + "\n".join(lines)}]
         turn = self.llm.chat(messages, [tool], model=self.d.chat_model, temperature=0)
-        args = next((c.arguments for c in turn.tool_calls if c.name == "answer_questions"), None)
+        args = next((c.arguments for c in turn.tool_calls
+                     if c.name == "answer_questions" and not getattr(c, "parse_error", None)
+                     and isinstance(c.arguments, dict)), None)
         if args is None and turn.content:
-            try:
-                args = json.loads(turn.content.strip().removeprefix("```json").removesuffix("```"))
-            except ValueError:
-                args = None
+            from .agent.loop import parse_text_tool_calls
+            calls = parse_text_tool_calls(turn.content, {"answer_questions"})
+            if calls and isinstance(calls[0].arguments, dict):
+                args = calls[0].arguments
+            else:
+                cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*|\s*```$", "", turn.content.strip())
+                try:
+                    args = json.loads(cleaned)
+                except ValueError:
+                    args = None
         if not isinstance(args, dict):
             raise RuntimeError("the chat model didn't call answer_questions")
         answers: dict[str, Answer] = {}
@@ -385,7 +398,15 @@ class Decider:
             conf = 0.5 if conf is None else conf
             value = raw["answer"]
             if q.type == "predicate":
-                yes = value is True or str(value).lower() in ("true", "yes", "1")
+                if isinstance(value, bool):
+                    yes = value
+                elif str(value).strip().lower() in ("true", "yes", "1"):
+                    yes = True
+                elif str(value).strip().lower() in ("false", "no", "0"):
+                    yes = False
+                else:
+                    answers[q.name] = Answer(q.name, "refusal")
+                    continue
                 answers[q.name] = Answer(q.name, "predicate", probability=conf if yes else 1 - conf)
             elif q.type == "choice":
                 values = [c.value for c in q.choices]

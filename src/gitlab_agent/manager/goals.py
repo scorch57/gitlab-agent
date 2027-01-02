@@ -14,7 +14,7 @@ from typing import Any, ClassVar
 from ..config import Config
 from ..forge.base import Issue, Milestone
 
-CREATED_RX = re.compile(r"<!-- gitlab-agent:pm goal=(?P<goal>[\w.-]+)(?: depends=(?P<deps>[\d,]*))? -->")
+CREATED_RX = re.compile(r"<!-- gitlab-agent:pm goal=(?P<goal>[\w.-]+)(?: depends=(?P<deps>[-\d,]*))? -->")
 _FOOTER_RX = re.compile(r"(?:\n[ \t]*-{3,}[ \t]*)?\n?[ \t]*<sub>\s*Created by [^\n]*?\(project manager\)[^\n]*?</sub>[ \t]*")
 _ANY_MARKER_RX = re.compile(r"\n?[ \t]*<!--\s*gitlab-agent:pm(?:-status)?\b.*?-->", re.S)
 STATUS_RX = re.compile(r"<!-- gitlab-agent:pm-status goal=(?P<goal>[\w.-]+) -->")
@@ -64,9 +64,11 @@ class Goal:
         m = last_marker(issue.description)
         return bool(m and m.group("goal") == self.key)
 
-    def is_status_issue(self, issue: Issue) -> bool:
+    def is_status_issue(self, issue: Issue, me: str | None = None) -> bool:
         m = STATUS_RX.search(issue.description or "")
-        return bool(m and m.group("goal") == self.key)
+        if not (m and m.group("goal") == self.key):
+            return False
+        return me is None or not issue.author_username or issue.author_username == me
 
 
 def last_marker(text: str | None) -> re.Match[str] | None:
@@ -83,7 +85,14 @@ def depends_on(issue: Issue) -> list[int]:
     m = last_marker(issue.description)
     if not m or not m.group("deps"):
         return []
-    return [int(x) for x in m.group("deps").split(",") if x]
+    out: list[int] = []
+    for x in m.group("deps").split(","):
+        if x:
+            try:
+                out.append(int(x))
+            except ValueError:
+                continue
+    return out
 
 
 def created_marker(goal: Goal, deps: list[int]) -> str:
@@ -99,10 +108,10 @@ def norm_title(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
 
 
-def fingerprint(goal: Goal, issues: list[Issue], status: Issue | None) -> str:
+def fingerprint(goal: Goal, issues: list[Issue], status: Issue | None, *, me: str | None = None) -> str:
     """Changes whenever the goal, the goal's issues, or the status issue (human comments) change."""
     rows = sorted((i.iid, i.state, sorted(i.labels), sorted(i.assignees), i.title)
-                  for i in issues if goal.owns(i) and not goal.is_status_issue(i))
+                  for i in issues if goal.owns(i) and not goal.is_status_issue(i, me))
     data = {"goal": goal.text, "context": goal.project_goal, "issues": rows,
             "status": status.updated_at if status else None}
     return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:24]
@@ -151,19 +160,23 @@ class ManagerState:
 
     def _read(self) -> dict[str, Any]:
         try:
-            return json.loads(self.path.read_text())
+            data = json.loads(self.path.read_text())
+            return data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             return {}
 
     def get(self, key: str) -> dict[str, Any]:
-        return dict(self._read().get(key) or {})
+        val = self._read().get(key)
+        return dict(val) if isinstance(val, dict) else {}
 
     def update(self, key: str, **values: Any) -> None:
+        import os
         with self._lock:
             data = self._read()
-            data[key] = {**(data.get(key) or {}), **values}
+            prev = data.get(key)
+            data[key] = {**(prev if isinstance(prev, dict) else {}), **values}
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
+            tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{time.time_ns()}.tmp")
             tmp.write_text(json.dumps(data, indent=2, sort_keys=True))
             tmp.replace(self.path)
 

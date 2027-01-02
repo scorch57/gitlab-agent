@@ -152,7 +152,7 @@ class ReviewWorker:
         gate = self.cfg.decisions.resolved
         if not (gate.enabled and fixed and self.decider.enabled):
             return {}
-        changes = (previous.interdiff if previous and previous.interdiff else diff_text) or ""
+        changes = (previous.interdiff if previous and previous.interdiff is not None else diff_text) or ""
         text = (f"# Merge request {mr.ref}: {mr.title}\n\n# Changes since the earlier review\n\n```diff\n"
                 f"{changes}\n```")
         questions = []
@@ -329,7 +329,7 @@ class ReviewWorker:
         cfg, rv = self.cfg, self.cfg.review
         me = self.forge.whoami()
         refs = mr.diff_refs
-        if not refs:
+        if not refs or not refs.get("base_sha") or not refs.get("start_sha") or refs.get("head_sha") != mr.sha:
             raise ReviewIncomplete("GitLab has not computed the diff for this merge request yet")
 
         repo = self.forge.get_repo(mr.project_id)
@@ -394,6 +394,7 @@ class ReviewWorker:
                     wrong.append(f"`{c.path}:{c.line}` (the file has {n} lines): {c.body[:200]}")
                     taken_out.append(c)
                     acc["comments"].remove(c)
+                    keys.discard(("c", c.path, str(c.line), " ".join(c.body.lower().split())))
             if not wrong:
                 return None
             checks["lines_asked"] = True
@@ -420,7 +421,9 @@ class ReviewWorker:
                 if key not in keys:
                     keys.add(key)
                     acc["comments"].append(item)
-            for x in args.get("general_concerns") or []:
+            raw_gc = args.get("general_concerns")
+            gc_items = [raw_gc] if isinstance(raw_gc, str) else list(raw_gc or [])
+            for x in gc_items:
                 text = str(x).strip()
                 key = ("g", " ".join(text.lower().split()))
                 if text and key not in keys:
@@ -482,7 +485,7 @@ class ReviewWorker:
                     thoroughness=rv.thoroughness)},
                 {"role": "user", "content": build_review_task_message(
                     mr, parsed, rv.max_inline_diff_chars, me.username, previous=previous,
-                    max_interdiff_chars=rv.max_interdiff_chars)},
+                    max_interdiff_chars=rv.max_interdiff_chars, cfg=cfg)},
             ],
             tools=tools, controls={SUBMIT_REVIEW: on_submit}, ctx=ctx, transcript=transcript,
             max_iterations=tasking.max_iterations or rv.max_iterations,
@@ -592,12 +595,18 @@ class ReviewWorker:
             return bool(x) and x == y
         return bool(x and y) and min(len(x), len(y)) >= 6 and len(x & y) / min(len(x), len(y)) >= 0.7
 
+    @staticmethod
+    def _bullet(text: str) -> str:
+        """Render a possibly-multiline item inside a Markdown bullet without bare blank lines."""
+        lines = [line.rstrip() for line in text.strip().splitlines() if line.strip()]
+        return "\n  ".join(lines)
+
     def _previous_review(self, mr: MergeRequest, me: str, gw: GitWorkspace) -> PreviousReview | None:
         """The reviewer's last review of an earlier commit of this MR: its open findings and the changes since."""
         prev_sha, prev_note = None, None
         for n in mr.notes:
             m = MARKER_RX.search(n.body) if n.author_username == me else None
-            if m and m.group(1) != mr.sha:
+            if m and m.group(1) != mr.sha and m.group(2) != "error":
                 prev_sha, prev_note = m.group(1), n
         if not prev_sha:
             return None
@@ -615,7 +624,10 @@ class ReviewWorker:
                 continue
             settled = any(n.author_username == me and n.body.startswith(("✅ Fixed", "No longer applies"))
                           for n in d.notes[1:])
-            if settled and not d.unresolved:
+            last = d.last_note
+            last_settled = bool(last and last.author_username == me
+                                and last.body.startswith(("✅ Fixed", "No longer applies")))
+            if (settled and not d.unresolved) or last_settled:
                 continue
             pos = first.position or {}
             where = f"{pos.get('new_path')}:{pos.get('new_line')}" if pos.get("new_path") else ""
@@ -642,6 +654,10 @@ class ReviewWorker:
                         continue
                     n_items += 1
                     findings.append(Finding(f"s{n_items}", m.group("where") or "", body, thread=False))
+            elif section and line.startswith("  ") and line.strip() and findings and not findings[-1].thread:
+                extra = re.sub(r"\s*<sub>.*?</sub>\s*$", "", line.strip())
+                if extra:
+                    findings[-1].body += "\n" + extra
             elif section and not line.strip():
                 section = None
         interdiff, changed = None, []
@@ -721,13 +737,15 @@ class ReviewWorker:
             log.info("%s: left out %d repeated point(s): %s", mr.ref, len(again),
                      " | ".join(" ".join(concerns[i].split())[:160] for i in sorted(again)))
             concerns = [c for i, c in enumerate(concerns) if i not in again]
-        for f, (st, note) in still_open:          # summary-only items carry forward as concerns
+        for f, (_st, note) in still_open:          # summary-only items carry forward as concerns
             if not f.thread:
-                concerns.append(f"Still open from the previous review: {f.body}"
+                where = f"`{f.where}` **minor**: " if f.where else ""
+                concerns.append(f"{where}Still open from the previous review: {f.body}"
                                 + (f" <sub>Now: {' '.join(re.sub(r'</?sub>', '', note).split())}</sub>" if note else ""))
         for f in unchecked:
             if not f.thread:
-                concerns.append(f"Not re-checked from the previous review: {f.body}")
+                where = f"`{f.where}` **minor**: " if f.where else ""
+                concerns.append(f"{where}Not re-checked from the previous review: {f.body}")
         open_threads = [x for x in still_open if x[0].thread]
         unchecked_threads = [f for f in unchecked if f.thread]
         not_reviewed: list[str] = review.get("not_reviewed") or []
@@ -796,6 +814,7 @@ class ReviewWorker:
                 unplaced.append((c, None))
 
         approval = ""
+        withdrew = False
         handed_to: list[str] = []
         if held:
             approval = "held"
@@ -818,11 +837,13 @@ class ReviewWorker:
                     handed_to = self.forge.add_mr_reviewers(mr, rv.request_reviewers_on_approve)
                 except Exception:
                     log.exception("Could not request human reviewers on %s", mr.ref)
-        elif has_concerns and rv.unapprove_on_concerns:
+        elif (has_concerns or held) and rv.unapprove_on_concerns:
             try:
                 if self.forge.whoami().id in self.forge.mr_approved_by(mr):
                     self.forge.unapprove_mr(mr)
-                    approval = "withdrawn"
+                    withdrew = True
+                    if not held:
+                        approval = "withdrawn"
             except Exception:
                 log.exception("Could not check or withdraw approval on %s", mr.ref)
 
@@ -841,10 +862,11 @@ class ReviewWorker:
 
         parts = [f"### 🤖 Automated review: {title}", "", review["summary"] or "(no summary)"]
         if concerns:
-            parts += ["", "**General concerns**", *[f"- {x}" for x in concerns]]
+            parts += ["", "**General concerns**", *[f"- {self._bullet(x)}" for x in concerns]]
         if unplaced:
             parts += ["", "**Line comments**" + (" (others are posted inline)" if posted else ""),
-                      *[f"- `{c.path}{f':{c.line}' if c.line > 0 else ''}` **{c.severity}**: {c.body}" for c, _ in unplaced]]
+                      *[f"- `{c.path}{f':{c.line}' if c.line > 0 else ''}` **{c.severity}**: {self._bullet(c.body)}"
+                        for c, _ in unplaced]]
         elif posted:
             parts += ["", f"I left {posted} inline comment{'s' if posted != 1 else ''} on the diff."]
         if findings:
@@ -865,8 +887,9 @@ class ReviewWorker:
                           "found so far._"]
         if omitted:
             parts += ["", f"_{omitted} lower-priority comment(s) omitted to keep this review focused._"]
-        if approval == "withdrawn":
-            parts += ["", "I withdrew my earlier approval because this commit raises the concerns above."]
+        if withdrew:
+            parts += ["", ("I withdrew my earlier approval because this commit raises the concerns above."
+                           if has_concerns else "I withdrew my earlier approval because this commit is held for human review.")]
         if approval.startswith("failed"):
             parts += ["", f"I found no concerns but couldn't approve: `{approval[8:]}`"]
         if rc and rc.low and rc.public:

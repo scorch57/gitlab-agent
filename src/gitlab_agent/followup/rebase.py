@@ -32,9 +32,17 @@ class Asked:
     threads: list[Discussion] = field(default_factory=list)          # only the rebase: settled by doing it
     comments: list[DiscussionNote] = field(default_factory=list)
     mixed: bool = False                                              # one that wants more stays open for the round
+    mixed_ids: list[int] = field(default_factory=list)               # newest note IDs of mixed rebase requests
 
     def __bool__(self) -> bool:
         return bool(self.threads or self.comments or self.mixed)
+
+    def max_note_id(self) -> int:
+        ids = list(self.mixed_ids) + [c.id for c in self.comments]
+        for d in self.threads:
+            if d.last_note:
+                ids.append(d.last_note.id)
+        return max(ids, default=0)
 
 
 def from_person(d: Discussion) -> bool:
@@ -64,8 +72,10 @@ def asked(decider: Decider, cfg: Any, me: str, mr: MergeRequest, threads: list[D
                                           if from_person(d) and trusted(d.last_note.author_username, cfg)]
     items += [(c, c.body.strip(), False) for c in comments if not is_agent_note(c.body) and trusted(c.author_username, cfg)]
     if waiting and items:
-        out.threads = [x for x, _text, is_thread in items if is_thread]
+        # Contradiction questions are posted as general MR comments; don't sweep unrelated review threads into settle().
         out.comments = [x for x, _text, is_thread in items if not is_thread]
+        if not out.comments:
+            out.threads = [x for x, text, is_thread in items if is_thread and (_MAYBE.search(text) or len(items) == 1)]
         return out
     items = [(x, _MENTION.sub("", text), t) for x, text, t in items if _MAYBE.search(text)]
     if not items:
@@ -94,6 +104,9 @@ def asked(decider: Decider, cfg: Any, me: str, mr: MergeRequest, threads: list[D
             continue
         if (len(text) > 200 or "\n" in text) if more is None else more >= 0.5:
             out.mixed = True
+            note_id = x.last_note.id if is_thread and x.last_note else (0 if is_thread else x.id)
+            if note_id:
+                out.mixed_ids.append(note_id)
         elif is_thread:
             out.threads.append(x)
         else:

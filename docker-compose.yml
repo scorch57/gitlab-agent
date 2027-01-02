@@ -36,7 +36,7 @@ services:
 
   reviewer:
     profiles: ["reviewer"]
-    image: gitlab-agent:latest
+    image: gitlab-agent-reviewer:latest
     build:
       context: .
       args:
@@ -60,7 +60,7 @@ services:
 
   manager:
     profiles: ["manager"]
-    image: gitlab-agent:latest
+    image: gitlab-agent-manager:latest
     build:
       context: .
       args:

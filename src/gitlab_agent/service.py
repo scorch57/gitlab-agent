@@ -104,6 +104,8 @@ class AgentService:
                 log.exception("Failed to look for work")
                 self._last_error = f"{type(exc).__name__}: {exc}"
         for item in items[:capacity]:
+            if item.ref in self._active:
+                continue
             fut = self._executor.submit(self.handler, item)
             self._active[item.ref] = fut
             fut.add_done_callback(self._on_done)
@@ -119,6 +121,7 @@ class AgentService:
         return [f.result() for f in futures]
 
     def run_forever(self) -> None:
+        self._signal: int | None = None
         self._install_signal_handlers()
         self.source.recover()
         log.info("Agent loop started: role %s, polling every %ss, up to %d concurrent task(s)",
@@ -147,6 +150,8 @@ class AgentService:
                 self._wake.wait(timeout)
                 self._wake.clear()
                 self._heartbeat()
+        if self._signal is not None:
+            log.info("Received signal %s; finishing current work and stopping", self._signal)
         self.shutdown()
 
     def shutdown(self) -> None:
@@ -159,8 +164,9 @@ class AgentService:
 
     def _install_signal_handlers(self) -> None:
         def handler(signum: int, _frame: object) -> None:
-            log.info("Received signal %s; finishing current work and stopping", signum)
+            self._signal = signum
             self.stop_event.set()
+            self._wake.set()
 
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:

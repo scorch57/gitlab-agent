@@ -61,16 +61,22 @@ class Skill:
     roles: list[str] = field(default_factory=list)
 
     def files(self) -> list[str]:
-        return sorted(str(p.relative_to(self.path)) for p in self.path.rglob("*")
-                      if p.is_file() and p.name != "SKILL.md" and not any(part.startswith(".") for part in p.parts))
+        return sorted(
+            str(p.relative_to(self.path))
+            for p in self.path.rglob("*")
+            if p.is_file() and p.name != "SKILL.md" and not any(part.startswith(".") for part in p.relative_to(self.path).parts)
+        )
 
     def matches_file(self, path: str) -> bool:
         name = PurePosixPath(path).name
         return any(fnmatch(path.lower(), p.lower()) or fnmatch(name.lower(), p.lower()) for p in self.applies_to)
 
-    def matches_text(self, text: str) -> bool:
+    def matched_keywords(self, text: str) -> list[str]:
         low = (text or "").lower()
-        return any(re.search(r"(?<!\w)" + re.escape(k.lower()) + r"(?!\w)", low) for k in self.keywords if k.strip())
+        return [k for k in self.keywords if k.strip() and re.search(r"(?<!\w)" + re.escape(k.lower()) + r"(?!\w)", low)]
+
+    def matches_text(self, text: str) -> bool:
+        return bool(self.matched_keywords(text))
 
 
 def parse_skill(folder: Path) -> Skill | None:
@@ -84,10 +90,14 @@ def parse_skill(folder: Path) -> Skill | None:
     body = text
     if m:
         try:
-            meta = yaml.safe_load(m.group("meta")) or {}
+            loaded = yaml.safe_load(m.group("meta"))
         except yaml.YAMLError as exc:
             log.warning("Skill %s: invalid front matter (%s); skipped", md, exc)
             return None
+        if loaded is not None and not isinstance(loaded, dict):
+            log.warning("Skill %s: front matter must be a YAML mapping; skipped", md)
+            return None
+        meta = loaded or {}
         body = m.group("body")
     name = str(meta.get("name") or folder.name).strip()
     if not _NAME_RX.match(name):
@@ -127,8 +137,8 @@ def select_auto(skills: dict[str, Skill], files: list[str], text: str, max_count
         hit = next((f for f in files if s.matches_file(f)), None)
         if hit:
             chosen.append((s, f"`{hit}` matches {', '.join(s.applies_to)}"))
-        elif s.matches_text(text):
-            chosen.append((s, "the task mentions " + ", ".join(k for k in s.keywords if s.matches_text(k))))
+        elif matched := s.matched_keywords(text):
+            chosen.append((s, "the task mentions " + ", ".join(matched)))
     return chosen[:max_count]
 
 

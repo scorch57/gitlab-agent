@@ -40,7 +40,10 @@ def named(text: str) -> dict[str, list[str]]:
     hits = [(m.start(), m.group(1), m.group(2)) for m in _AFTER.finditer(text)]
     hits += [(m.start(), m.group(2), m.group(1)) for m in _BEFORE.finditer(text)]
     for _at, rfc, numbers in sorted(hits):
-        known = found.setdefault(rfc.lstrip("0"), [])
+        num = rfc.lstrip("0")
+        if not num:
+            continue
+        known = found.setdefault(num, [])
         known += [n for n in _numbers(numbers) if n not in known]
     return found
 

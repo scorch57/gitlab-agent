@@ -99,6 +99,7 @@ def open_question(notes: list[Note], developers: set[str], me: str) -> tuple[Not
 
 
 def find_questions(cfg: Config, forge: Any, store: ManagerState, goals: list[Goal], issues: list[Issue]) -> list[Question]:
+    from ..grouping import implements
     a = cfg.manager.answers
     developers = {u.lstrip("@").lower() for u in cfg.manager.assign_to}
     if a.mode == "off" or not developers or not goals:
@@ -106,8 +107,9 @@ def find_questions(cfg: Config, forge: Any, store: ManagerState, goals: list[Goa
     L, me = cfg.labels, forge.whoami().username
     items: list[Any] = [i for i in issues if i.state == "opened" and L.needs_info in i.labels
                         and L.awaiting_test_permission not in i.labels]
-    items += [mr for mr in forge.list_open_merge_requests()
+    items += [mr for mr in forge.list_open_merge_requests(project=goals[0].project_id)
               if mr.project_id == goals[0].project_id and mr.author_username.lower() in developers]
+    by_iid = {i.iid: i for i in issues}
     found = []
     for item in items:
         if L.human_override in item.labels:
@@ -117,7 +119,11 @@ def find_questions(cfg: Config, forge: Any, store: ManagerState, goals: list[Goa
         if not asked:
             continue
         note, answered = asked
-        goal = next((g for g in goals if isinstance(item, Issue) and g.owns(item)), goals[0])
+        if isinstance(item, Issue):
+            goal = next((g for g in goals if g.owns(item)), goals[0])
+        else:
+            linked = [by_iid[iid] for iid in implements(item) if iid in by_iid]
+            goal = next((g for g in goals if any(g.owns(i) for i in linked)), goals[0])
         q = Question(goal, item, _END_RX.split(note.body)[0].strip(), note.created_at, answered)
         item.notes = notes
         rec = store.get(q.state_key)
@@ -174,6 +180,7 @@ def check_answer(args: dict[str, Any], q: Question, book: ReferenceBook, workspa
         return f"Give evidence: the source and an exact quote for each fact. If there is none, call `{LEAVE}`.", ""
     if m := _PEOPLE_RX.search(answer):
         return f"This touches on {m.group(0)!r}, which is for people to decide. Call `{LEAVE}`.", ""
+    verified_texts: list[str] = []
     for e in evidence:
         source, quote = str(e.get("source") or "").strip(), str(e.get("quote") or "").strip()
         if len(_squash(quote)) < 12:
@@ -184,12 +191,16 @@ def check_answer(args: dict[str, Any], q: Question, book: ReferenceBook, workspa
             return f"Can't check the source {source!r}: {exc}", ""
         if _squash(quote) not in _squash(text):
             return f"This quote isn't in {source}: {quote[:200]!r}. Copy the exact words, or call `{LEAVE}`.", ""
-    problem, filled = book.prepare("write_file", {"path": "answer", "content": answer})
-    if problem:
-        return problem, ""
-    answer = filled["content"]
-    if any(not any(lit.digits in k for k in book.known) for lit in literals(answer, 64)):
-        return "The answer has a long value that isn't in any source. Write `{{ref:<id>}}` instead of digits.", ""
+        verified_texts.append(text)
+    if book.cfg.enabled:
+        problem, filled = book.prepare("write_file", {"path": "answer", "content": answer})
+        if problem:
+            return problem, ""
+        answer = filled["content"]
+        verified_lits = {v.digits for t in verified_texts for v in literals(t, 64)}
+        if any(lit.digits not in verified_lits and not any(lit.digits in k for k in book.known)
+               for lit in literals(answer, 64)):
+            return "The answer has a long value that isn't in any source. Write `{{ref:<id>}}` instead of digits.", ""
     quotes = "\n".join(f"- {e['source']}: “{' '.join(str(e['quote']).split())[:300]}”" for e in evidence[:8])
     return "", safe_comment(f"{answer}\n\nSources:\n{quotes}")
 

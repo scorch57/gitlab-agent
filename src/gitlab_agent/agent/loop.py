@@ -549,8 +549,10 @@ class AgentRunner:
         model = tasking.planner_model or (planning.model if planning else None)
         if not model:
             return None
+        from ..config import PlanningSection
         from .prompts import guidance_sections
 
+        cfg_plan = planning if planning is not None else PlanningSection()
         tools = {t.name: t for t in readonly_tools(False, self.cfg.denied_command_patterns)}
         if getattr(tasking, "skills", None):
             from ..skills import use_skill_tool
@@ -562,7 +564,7 @@ class AgentRunner:
             text = str(call.arguments.get("plan") or "").strip()
             if len(text) < 20:
                 return Control("The plan is empty or too short. Write the concrete plan, then call submit_plan.", False)
-            submitted["plan"] = text[:planning.max_plan_chars]
+            submitted["plan"] = text[:cfg_plan.max_plan_chars]
             return Control("Plan submitted.", True)
 
         system = "\n\n".join([PLANNER_SYSTEM, *guidance_sections(tasking)])
@@ -572,10 +574,10 @@ class AgentRunner:
         try:
             loop = self.run_loop(messages=messages, tools=tools, controls={SUBMIT_PLAN: on_plan},
                                  ctx=self.make_context(workspace, item, tasking), transcript=transcript,
-                                 max_iterations=planning.max_iterations, model=model,
-                                 temperature=planning.temperature, metadata={**(metadata or {}), "phase": "planning"},
-                                 max_runtime_minutes=planning.max_runtime_minutes,
-                                 max_tokens=planning.max_reply_tokens,
+                                 max_iterations=cfg_plan.max_iterations, model=model,
+                                 temperature=cfg_plan.temperature, metadata={**(metadata or {}), "phase": "planning"},
+                                 max_runtime_minutes=cfg_plan.max_runtime_minutes,
+                                 max_tokens=cfg_plan.max_reply_tokens,
                                  nudge="Keep exploring with the read-only tools, then call `submit_plan`.")
         except Exception:
             log.warning("Planning step failed; continuing without a plan", exc_info=True)
@@ -641,8 +643,10 @@ class AgentRunner:
             messages[-1] = {**messages[-1], "content": f"{messages[-1]['content']}\n\n{note}"}
 
         def steer(text: str, kind: str) -> None:
-            msg = {"role": "user", "content": text}
-            messages.append(msg)
+            if messages and messages[-1].get("role") == "user":
+                messages[-1] = {**messages[-1], "content": f"{messages[-1]['content']}\n\n{text}"}
+            else:
+                messages.append({"role": "user", "content": text})
             transcript.write("steer", {"kind": kind, "content": text})
 
         for iteration in range(1, max_iterations + 1):
@@ -664,7 +668,7 @@ class AgentRunner:
                 return result
             for k, v in turn.usage.items():
                 result.usage[k] = result.usage.get(k, 0) + v
-            last_prompt_tokens = turn.usage.get("prompt_tokens", last_prompt_tokens)   # a stopped reply has none
+            last_prompt_tokens = turn.usage.get("prompt_tokens", 0)   # don't reuse a stale pre-compaction count
             if turn.model:
                 result.served_model = turn.model
             messages.append(turn.as_message())
@@ -729,6 +733,14 @@ class AgentRunner:
                     transcript.write("looping", {"tool": cut_off.name, "unit": unit[:300]})
                 shorten_cut_off(cut_off)
                 messages[-1] = turn.as_message()
+            # Providers that parse historical tool_calls[].function.arguments reject malformed JSON on the next turn.
+            repaired_calls = False
+            for tc in turn.tool_calls:
+                if tc is not cut_off and tc.parse_error:
+                    tc.raw_arguments = json.dumps({"_invalid_arguments": tc.raw_arguments[:300]})
+                    repaired_calls = True
+            if repaired_calls:
+                messages[-1] = turn.as_message()
 
             done = False
             went_back = ""
@@ -782,7 +794,7 @@ class AgentRunner:
                 if call is not cut_off and not output.startswith("Error"):
                     cut_offs.pop(call.name, None)
                     loops.pop(call.name, None)
-                if call.name not in controls and call is not cut_off:   # cut-off calls are counted separately
+                if (call.name not in controls or (not done and call.name != FINISH)) and call is not cut_off:   # cut-off calls are counted separately
                     returned = False
                     if call.name in ("write_file", "edit_file") and not output.startswith("Error"):
                         file, text_hash = file_version(ctx.workspace, call.arguments)
@@ -804,9 +816,10 @@ class AgentRunner:
                             not returned and not (call.name == "run_command" and _FAILED_COMMAND.match(output)):
                         unchanged.clear()
                     unchanged[key] = unchanged.get(key, 0) + 1
-                    if seen[key] >= self.cfg.repeat_warning_threshold:
+                    if seen[key] >= self.cfg.repeat_warning_threshold or unchanged[key] >= self.cfg.repeat_stop_unchanged:
                         repeat_hits.append((call.name, seen[key], unchanged[key], output))
-                    error_streak = error_streak + 1 if output.startswith("Error") else 0
+                    if call.name not in controls:
+                        error_streak = error_streak + 1 if output.startswith("Error") else 0
                     if call.name in ("edit_file", "write_file") and isinstance(call.arguments, dict):
                         file = str(call.arguments.get("path"))
                         if "old_string was not found" in output[:200]:
@@ -902,13 +915,21 @@ class AgentRunner:
         """One extra, tool-less model call that summarises progress for the next attempt or a human."""
         if not self.cfg.handoff_on_exhaustion or not result.messages:
             return ""
-        messages = [*result.messages, {"role": "user", "content": HANDOFF_PROMPT}]
+        messages = [dict(m) for m in result.messages]
+        budget = self.budget_for(model or result.model or self.llm.cfg.model) if self.budget_for else None
+        self._compact(messages, budget=budget)
+        if messages[-1].get("role") == "user":
+            messages[-1] = {**messages[-1], "content": f"{messages[-1]['content']}\n\n{HANDOFF_PROMPT}"}
+        else:
+            messages.append({"role": "user", "content": HANDOFF_PROMPT})
         try:
             turn = self.llm.chat(messages, [t.schema() for t in tools.values()], model=model,
                                  metadata=metadata, tool_choice="none")
         except Exception:
             log.exception("Hand-off summary call failed")
             return ""
+        for k, v in turn.usage.items():
+            result.usage[k] = result.usage.get(k, 0) + v
         return truncate((turn.content or "").strip(), 3000)
 
     # ------------------------------------------------------------------ developer role
@@ -1017,14 +1038,16 @@ class AgentRunner:
 
         def on_give_up(call: ToolCall) -> Control:
             book = ctx.state.get("references")
-            questions = " ".join(str(q) for q in call.arguments.get("questions") or [])
+            raw_q = call.arguments.get("questions")
+            q_list = [raw_q] if isinstance(raw_q, str) and raw_q.strip() else [str(q) for q in (raw_q or [])]
+            questions = " ".join(q_list)
             if book and not book.needless_requests and (problem := book.needless(questions)):
                 return Control(problem, False)
             if book and (problem := book.have_already(questions)):
                 return Control(problem, False)
             result.status = GAVE_UP
             result.detail = str(call.arguments.get("reason", "")).strip()
-            result.questions = [str(q) for q in call.arguments.get("questions") or []]
+            result.questions = q_list
             return Control("Acknowledged.", True)
 
         def on_request(call: ToolCall) -> Control:

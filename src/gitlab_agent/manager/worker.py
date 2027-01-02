@@ -6,12 +6,12 @@ from __future__ import annotations
 import logging
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from ..agent import DONE, ERROR, TEXT_ONLY, AgentRunner, Control, Transcript, merge_tools
+from ..agent import ERROR, TEXT_ONLY, AgentRunner, Control, Transcript, merge_tools
 from ..agent.loop import TOOL_CALLING_PROBLEM
 from ..agent.references import FETCH, ReferenceBook
 from ..agent.test_guard import permission_section
@@ -233,12 +233,20 @@ class ManagerWorker:
         log.info("%s: %s", q.ref, "answered the developer's question" if text else f"question left to people ({why})")
         return ManagerOutcome(ANSWERED if text else LEFT, q.ref, detail=why)
 
+    @staticmethod
+    def _as_bool(v: Any) -> bool:
+        if isinstance(v, bool):
+            return v
+        return str(v or "").strip().lower() in ("true", "1", "yes")
+
     def _find_answer(self, q: Question, holder: dict[str, GitWorkspace]) -> tuple[str, str]:
         """(comment text or '', why not)"""
         cfg, a = self.cfg, self.cfg.manager.answers
         if word := q.for_people:
             return "", f"it mentions {word!r}"
-        book = ReferenceBook(cfg.references, cfg.agent.workspace_dir, [])
+        sources = [q.goal.text, q.goal.project_goal, q.item.description or "",
+                   *(n.body for n in q.item.notes if not n.system and "🤖" not in n.body)]
+        book = ReferenceBook(cfg.references, cfg.agent.workspace_dir, [s for s in sources if s])
         if cfg.references.enabled:
             book.task_section(f"{q.item.title}\n{q.item.description}\n{q.body}")      # fetches the RFCs it points to
             if text := answers.reference_answer(q, book):
@@ -351,7 +359,7 @@ class ManagerWorker:
             return "work on it has started"
         if {L.allow_test_changes, L.awaiting_test_permission} & set(issue.labels):
             return "a maintainer is judging its test edits"
-        mrs = [mr for mr in self.forge.list_open_merge_requests() if mr.project_id == issue.project_id]
+        mrs = [mr for mr in self.forge.list_open_merge_requests(project=issue.project_id) if mr.project_id == issue.project_id]
         if mr := linked_mr(issue.iid, mrs + self.forge.list_merged_merge_requests(issue.project_path, limit=200)):
             return f"it already has a merge request (!{mr.iid})"
         waiting = [i.iid for i in self.forge.list_project_issues(issue.project_id, state="opened")
@@ -359,14 +367,14 @@ class ManagerWorker:
         return f"#{waiting[0]} is waiting for it" if waiting else ""
 
     # ------------------------------------------------------------------ the cycle
-    def _open_requests(self, goal: Goal, issues: list[Issue]) -> dict[int, MergeRequest]:
+    def _open_requests(self, goal: Goal, issues: list[Issue], me: str | None = None) -> dict[int, MergeRequest]:
         """The open merge request of each open issue, with its pipeline: work that isn't on the default branch yet."""
         out: dict[int, MergeRequest] = {}
         try:
-            mrs = [mr for mr in self.forge.list_open_merge_requests() if mr.project_id == goal.project_id]
+            mrs = [mr for mr in self.forge.list_open_merge_requests(project=goal.project_id) if mr.project_id == goal.project_id]
             full: dict[int, MergeRequest] = {}
             for i in issues:
-                if i.state != "opened" or goal.is_status_issue(i):
+                if i.state != "opened" or goal.is_status_issue(i, me):
                     continue
                 mr = next((m for m in mrs if i.iid in implements(m)), None) or linked_mr(
                     i.iid, [m for m in mrs if not implements(m)])
@@ -380,12 +388,12 @@ class ManagerWorker:
 
     def _cycle(self, goal: Goal, dry_run: bool, holder: dict[str, GitWorkspace]) -> ManagerOutcome:
         cfg, m = self.cfg, self.cfg.manager
+        me = self.forge.whoami()
         issues = self.forge.list_project_issues(goal.project_id, state="all")
-        status_issue = next((i for i in issues if goal.is_status_issue(i)), None)
+        status_issue = next((i for i in issues if goal.is_status_issue(i, me.username)), None)
         if status_issue and cfg.labels.human_override in status_issue.labels:
             return ManagerOutcome(PAUSED, goal.ref, detail="paused by a human on the status issue")
-        me = self.forge.whoami()
-        requests = self._open_requests(goal, issues)
+        requests = self._open_requests(goal, issues, me.username)
         human_notes = []
         if status_issue:
             human_notes = [n for n in self.forge.load_notes(status_issue, 0)
@@ -402,7 +410,6 @@ class ManagerWorker:
         checks_usage: dict[str, int] = {}
         created: list[Issue] = []
         tried = [0]                                # calls of create_issue, also refused ones
-        dropped_labels: set[str] = set()
         goal_check = {"retry_pending": False}      # gate mode: the draft after a refused one is created either way
 
         duplicates = DuplicateCheck(self.runner.llm, model=tasking.model or m.model,
@@ -413,7 +420,7 @@ class ManagerWorker:
 
         # ---------------------------------------------------------- issue tools
         def list_issues(ctx: Any, state: str = "all", search: str = "", whole_project: bool = False) -> str:
-            rows = [i for i in issues if (whole_project or goal.owns(i)) and not goal.is_status_issue(i)
+            rows = [i for i in issues if (whole_project or goal.owns(i)) and not goal.is_status_issue(i, me.username)
                     and state in ("all", i.state) and search.lower() in i.title.lower()]
             if not rows:
                 return "No matching issues."
@@ -453,8 +460,13 @@ class ManagerWorker:
             """Why an issue to fix finished code isn't created: nobody showed that the code on the default branch is wrong."""
             if not m.prove_fixes or not FIX_TITLE.match(title):
                 return ""
+            proof_tasking = replace(
+                tasking,
+                model=tasking.model or m.model,
+                temperature=tasking.temperature if tasking.temperature is not None else m.temperature,
+            )
             (v,), _n, used = proof.check_claims(
-                self.runner, cfg, goal, gw.path, tasking, [("", f"{title}\n\n{description}")], [], transcript, role="manager",
+                self.runner, cfg, goal, gw.path, proof_tasking, [("", f"{title}\n\n{description}")], [], transcript, role="manager",
                 title=f"Code on the default branch of {goal.project_path}. A project manager wants to open an issue that says it is wrong "
                       "(whether its pipeline passes isn't known here)")
             for k, n in used.items():
@@ -504,7 +516,7 @@ class ManagerWorker:
                 description = f"{description}\n\nFollow-up of #{before.iid}. Still missing: {still_missing.strip()}"
             deps = sorted({int(d) for d in (depends_on or [])})
             by_iid = {i.iid: i for i in issues}
-            unknown = [d for d in deps if d not in by_iid]
+            unknown = [d for d in deps if d not in by_iid or goal.is_status_issue(by_iid[d], me.username)]
             if unknown:
                 raise ToolError("Unknown issue number(s) in depends_on: " + ", ".join(f"#{d}" for d in unknown))
             blocked = [d for d in deps if by_iid[d].state != "closed"]
@@ -547,7 +559,15 @@ class ManagerWorker:
             if problem := not_proven(title, description):
                 raise ToolError(problem)
             kept = []
+            dropped_labels: set[str] = set()
             protected = ("agent::", "agent-pm::")
+            protected_exact = {
+                cfg.labels.human_override, cfg.labels.allow_test_changes, cfg.labels.awaiting_test_permission,
+                *cfg.labels.state_labels(), m.created_label, m.status_label, m.blocked_label,
+                m.obsolete_label, m.duplicate_label,
+            }
+            if cfg.decisions.flag_label:
+                protected_exact.add(cfg.decisions.flag_label)
             for label in labels or []:
                 label = str(label).strip()
                 prefix = cfg.grouping.group_label_prefix
@@ -555,7 +575,7 @@ class ManagerWorker:
                     label = prefix + label[len(prefix) - 1:].strip()      # `agent-group:x`: one colon short
                 if not label:
                     continue
-                if (label.startswith(protected) or label == cfg.labels.human_override
+                if (label.startswith(protected) or label in protected_exact
                         or (m.allowed_labels and label not in m.allowed_labels
                             and not (cfg.grouping.mode != "off" and label.startswith(cfg.grouping.group_label_prefix)))):
                     dropped_labels.add(label)
@@ -649,27 +669,37 @@ class ManagerWorker:
                 return None
             if cfg.labels.human_override in issue.labels:
                 return f"a person took it over (`{cfg.labels.human_override}`)"
+            if closing and m.obsolete_label in issue.labels:
+                return f"it is already flagged obsolete (`{m.obsolete_label}`)"
             started = [l for l in issue.labels if l in cfg.labels.state_labels()]
             if started and not (closing and set(started) <= {cfg.labels.needs_info, cfg.labels.failed} and people_wrote(issue)):
                 return "work on it has started (" + ", ".join(f"`{l}`" for l in started) + ")"
             if cfg.labels.allow_test_changes in issue.labels or cfg.labels.awaiting_test_permission in issue.labels:
                 return "a maintainer is reviewing or has approved its allowed test edits; leave it as written"
             if "mrs" not in work_cache:
-                found = [mr for mr in self.forge.list_open_merge_requests() if mr.project_id == goal.project_id]
+                found = [mr for mr in self.forge.list_open_merge_requests(project=goal.project_id)
+                         if mr.project_id == goal.project_id]
                 found += self.forge.list_merged_merge_requests(goal.project_path, limit=200)
                 work_cache["mrs"] = found
             mr = linked_mr(issue.iid, work_cache["mrs"])
             return f"it already has a merge request (!{mr.iid})" if mr else None
 
         def change_target(iid: Any, reason: str, closing: bool = False) -> Issue:
-            issue = next((i for i in issues if i.iid == int(iid)), None)
-            if issue is None:
+            idx = next((idx for idx, i in enumerate(issues) if i.iid == int(iid)), None)
+            if idx is None:
                 raise ToolError(f"There is no issue #{iid} in {goal.project_path}.")
+            issue = issues[idx]
             if not (reason or "").strip() or len(reason.strip()) < 15:
                 raise ToolError("Give a specific reason (what makes this change necessary).")
+            if issue.iid > 0 and not dry_run:
+                try:
+                    live = self.forge.get_issue(issue.project_id, issue.iid)
+                    issues[idx] = issue = live
+                except Exception:
+                    log.warning("Could not re-read %s before editing; using cached state", issue.ref, exc_info=True)
             if issue.state != "opened":
                 raise ToolError(f"#{issue.iid} is already closed.")
-            if goal.is_status_issue(issue):
+            if goal.is_status_issue(issue, me.username):
                 raise ToolError("That is the status issue; you can't change it this way.")
             why = work_started(issue, closing)
             if why:
@@ -728,7 +758,8 @@ class ManagerWorker:
                 self.forge.comment(issue, self._redact(text))
                 if flag:
                     self.forge.update_labels(issue, [m.obsolete_label], [])
-                    issue.labels.append(m.obsolete_label)
+                    if m.obsolete_label not in issue.labels:
+                        issue.labels.append(m.obsolete_label)
                 else:
                     self.forge.close_issue(issue)
             elif not flag:
@@ -759,16 +790,18 @@ class ManagerWorker:
         def nobody_busy() -> bool:
             stopped = {cfg.labels.needs_info, cfg.labels.failed, cfg.labels.human_override, cfg.labels.awaiting_test_permission,
                        m.blocked_label, m.obsolete_label}
-            return not any(i.state == "opened" and goal.owns(i) and not goal.is_status_issue(i) and not stopped & set(i.labels)
-                           for i in issues)
+            return not any(i.state == "opened" and goal.owns(i) and not goal.is_status_issue(i, me.username)
+                           and not stopped & set(i.labels) for i in issues)
 
         def on_status(call: ToolCall) -> Control:
-            args = call.arguments
+            args = dict(call.arguments)
             summary = str(args.get("summary") or "").strip()
             if not summary:
                 return Control("The summary is empty. Describe where the project stands, then call it again.", False)
-            if args.get("goal_reached"):
-                still_open = [i for i in issues if goal.owns(i) and i.state == "opened" and not goal.is_status_issue(i)]
+            goal_reached = self._as_bool(args.get("goal_reached"))
+            args["goal_reached"] = goal_reached
+            if goal_reached:
+                still_open = [i for i in issues if goal.owns(i) and i.state == "opened" and not goal.is_status_issue(i, me.username)]
                 if still_open and pushback["left"] > 0:
                     pushback["left"] -= 1
                     return Control("The goal can't be reached while issues for it are open: "
@@ -776,10 +809,10 @@ class ManagerWorker:
                                    + ". Set goal_reached to false (or explain in the summary why those don't matter "
                                    "and leave goal_reached false for a human to decide).", False)
                 if still_open:
-                    args = {**args, "goal_reached": False}
+                    args["goal_reached"] = False
             left = [str(r).strip() for r in args.get("remaining") or [] if str(r).strip()] \
                 if isinstance(args.get("remaining"), list) else [str(args.get("remaining") or "").strip()]
-            if not args.get("goal_reached") and any(left) and not tried[0] and idle_pushback[0] > (1 if args.get("questions") else 0) and nobody_busy() \
+            if not args["goal_reached"] and any(left) and not tried[0] and idle_pushback[0] > (1 if args.get("questions") else 0) and nobody_busy() \
                     and open_created() < m.max_open_created_issues:
                 idle_pushback[0] -= 1
                 transcript.write("steer", {"kind": "idle_project", "remaining": left[:10]})
@@ -823,25 +856,29 @@ class ManagerWorker:
             if loop.status == TEXT_ONLY and loop.text_tool_call_failures:
                 detail = TOOL_CALLING_PROBLEM
             if not dry_run:
-                self.store.update(goal.state_key, last_run=now(), last_error=detail[-500:])
+                if not is_spent(detail):
+                    self.store.update(goal.state_key, last_run=now(), last_error=detail[-500:])
                 if created:
                     self._post_status(goal, status_issue, {"summary": f"⚠️ This cycle ended without a status "
                                       f"report ({detail[:300]})."}, created, issues, head,
-                                      self._footer(loop.iterations, loop.usage, loop.model_text))
+                                      self._footer(loop.iterations, loop.usage, loop.model_text), me.username)
             return ManagerOutcome(INCOMPLETE, goal.ref, detail=detail, created=refs)
 
-        reached = bool(report.get("goal_reached"))
+        reached = self._as_bool(report.get("goal_reached"))
+        raw_q = report.get("questions")
+        questions_list = [raw_q] if isinstance(raw_q, str) else list(raw_q or [])
+        questions_clean = [str(q).strip() for q in questions_list if str(q).strip()]
         footer = self._footer(loop.iterations, loop.usage, loop.model_text)
         status_ref = None
         if not dry_run:
-            status_issue = self._post_status(goal, status_issue, report, created, issues, head, footer)
+            status_issue = self._post_status(goal, status_issue, report, created, issues, head, footer, me.username)
             status_ref = status_issue.ref if status_issue else None
             self._notify(goal, status_issue, report, previous, reached)
             fresh = self.forge.list_project_issues(goal.project_id, state="all")
-            fresh_status = next((i for i in fresh if goal.is_status_issue(i)), None)
-            self.store.update(goal.state_key, last_run=now(), fingerprint=fingerprint(goal, fresh, fresh_status),
+            fresh_status = next((i for i in fresh if goal.is_status_issue(i, me.username)), None)
+            self.store.update(goal.state_key, last_run=now(), fingerprint=fingerprint(goal, fresh, fresh_status, me=me.username),
                               status="reached" if reached else "active", summary=report["summary"][:4000],
-                              questions=list(report.get("questions") or []), head=head, last_error="")
+                              questions=questions_clean, head=head, last_error="")
         transcript.write("result", {"status": REACHED if reached else PLANNED, "created": refs, "report": report})
         return ManagerOutcome(REACHED if reached else PLANNED, goal.ref, created=refs, status_issue=status_ref,
                               detail=report["summary"][:2000])
@@ -853,14 +890,15 @@ class ManagerWorker:
 
     # ------------------------------------------------------------------ status issue
     def _post_status(self, goal: Goal, status_issue: Issue | None, report: dict[str, Any], created: list[Issue],
-                     issues: list[Issue], head: str, footer: str) -> Issue | None:
+                     issues: list[Issue], head: str, footer: str, me: str | None = None) -> Issue | None:
         m = self.cfg.manager
-        reached = bool(report.get("goal_reached"))
-        open_issues = [i for i in issues if goal.owns(i) and i.state == "opened" and not goal.is_status_issue(i)]
+        reached = self._as_bool(report.get("goal_reached"))
+        open_issues = [i for i in issues if goal.owns(i) and i.state == "opened" and not goal.is_status_issue(i, me)]
 
         def bullets(items: Any) -> str:
-            items = [str(x).strip() for x in (items or []) if str(x).strip()]
-            return "\n".join(f"- {x}" for x in items) if items else "_None._"
+            seq = [items] if isinstance(items, str) else list(items or [])
+            cleaned = [str(x).strip() for x in seq if str(x).strip()]
+            return "\n".join(f"- {x}" for x in cleaned) if cleaned else "_None._"
 
         body = "\n".join([
             f"# 🤖 Project status: {goal.title}",
@@ -904,7 +942,9 @@ class ManagerWorker:
         if reached and previous.get("status") != "reached":
             lines.append(f"🎉 The goal “{goal.title}” looks reached: the code on `{goal.default_branch}` meets it and "
                          "no issue for it is open. Please confirm; I'll look again if anything changes.")
-        questions = [str(q).strip() for q in (report.get("questions") or []) if str(q).strip()]
+        raw_q = report.get("questions")
+        q_seq = [raw_q] if isinstance(raw_q, str) else list(raw_q or [])
+        questions = [str(q).strip() for q in q_seq if str(q).strip()]
         new = [q for q in questions if q not in (previous.get("questions") or [])]
         if new:
             lines.append("❓ I need input on:\n" + "\n".join(f"- {q}" for q in new))

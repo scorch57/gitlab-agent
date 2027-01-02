@@ -128,9 +128,19 @@ _COLOUR = re.compile(r"\b(black|red|green|yellow|blue|magenta|cyan|white|orange|
 _ANSI = re.compile(r"(?:\x1b|\\x1b|\\u\{?0*1b\}?|\\033|\\e)?\[(?:[01];)?([39][0-7])m", re.I)
 
 
-# "the pipeline is green" isn't about what the program prints
-_CI_COLOUR = re.compile(r"\b(?:pipelines?|ci|builds?|tests?|jobs?)\b(?:\s+\w+){0,3}\s+(?:green|red)\b|"
-                        r"\b(?:green|red)\s+(?:pipelines?|ci|builds?|tests?|jobs?)\b", re.I)
+# "the pipeline is green" / "red-black tree" / "black-box" / "`black` formatter" aren't about terminal colours
+_CI_COLOUR = re.compile(
+    r"\b(?:pipelines?|ci|builds?|tests?|jobs?)\b(?:\s+\w+){0,3}\s+(?:green|red)\b"
+    r"|\b(?:green|red)\s+(?:pipelines?|ci|builds?|tests?|jobs?)\b"
+    r"|\b(?:red-black|black-box|white-box|blue-green|black\s+formatter|python3?\s+-m\s+black)\b"
+    r"|`black(?:\s+[^`]*)?`",
+    re.I,
+)
+
+
+def _canon_colour(c: str) -> str:
+    low = c.lower()
+    return "gray" if low == "grey" else low
 
 
 def colour_codes(text: str) -> dict[str, str]:
@@ -146,34 +156,37 @@ def _wrong_detail(d: Any) -> str:
     pair = f"required “{required[:120]}”, actual “{actual[:120]}”"
     if str(d.get("matches")).lower() == "false":
         return pair
-    want, codes = {c.lower() for c in _COLOUR.findall(required)}, set(colour_codes(actual).values())
-    got = {c.lower() for c in _COLOUR.findall(actual)}
+    want, codes = {_canon_colour(c) for c in _COLOUR.findall(required)}, set(colour_codes(actual).values())
+    got = {_canon_colour(c) for c in _COLOUR.findall(actual)}
     if want and (codes and not codes & want or got and not got & want):
         return pair + (f" (that code is {', '.join(sorted(codes))})" if codes else "")
     return ""
 
 
 def _colours(text: str) -> set[str]:
-    return {c.lower() for c in _COLOUR.findall(text)}
+    return {_canon_colour(c) for c in _COLOUR.findall(_CI_COLOUR.sub(" ", text))}
 
 
-def _about_colours(v: Verdict, results: Any) -> bool:
+def _about_colours(v: Verdict, results: Any, open_colours: list[str] | None = None) -> bool:
     """Whether a criterion is about colours, going by its text or by what the check itself wrote about it."""
     text = v.criterion.full() + " " + v.evidence
     for r in results if isinstance(results, list) else []:
         if isinstance(r, dict) and str(r.get("criterion")).strip().strip("#.") == str(v.number):
             text += " " + json.dumps(r.get("details") or "", ensure_ascii=False)
-    return bool(re.search(r"colou?r", text, re.I) or _colours(text) or colour_codes(text))
+    found = _colours(text)
+    if open_colours is not None:
+        return bool(re.search(r"colou?r", text, re.I) or colour_codes(text) or (found & {_canon_colour(c) for c in open_colours}))
+    return bool(re.search(r"colou?r", text, re.I) or found or colour_codes(text))
 
 
 def _colours_unchecked(asked: str, results: Any) -> list[str]:
     """Colours the issue asks for that no `details` entry compares with something the code does."""
-    wanted = list(dict.fromkeys(c.lower() for c in _COLOUR.findall(_CI_COLOUR.sub(" ", asked))))
+    wanted = list(dict.fromkeys(_canon_colour(c) for c in _COLOUR.findall(_CI_COLOUR.sub(" ", asked))))
     seen: set[str] = set()
     for r in results if isinstance(results, list) else []:
         for d in (r.get("details") if isinstance(r, dict) and isinstance(r.get("details"), list) else []):
             if isinstance(d, dict) and str(d.get("actual") or "").strip():
-                seen |= {c.lower() for c in _COLOUR.findall(str(d.get("required") or ""))}
+                seen |= {_canon_colour(c) for c in _COLOUR.findall(str(d.get("required") or ""))}
     return [c for c in wanted if c not in seen]
 
 
@@ -284,10 +297,26 @@ def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, task
         tools["run_command"] = keep_committed(tools["run_command"])
 
     def on_submit(call: ToolCall) -> Control:
+        raw_items = _as_list(call.arguments.get("results"))
         sent: dict[int, list[Any]] = {}
-        for r in _as_list(call.arguments.get("results")):
-            for v in _parse([r], criteria)[0]:
-                sent.setdefault(v.number, []).append(r)
+        invalid: list[int] = []
+        for r in raw_items:
+            parsed = _parse([r], criteria)[0]
+            if parsed:
+                for v in parsed:
+                    sent.setdefault(v.number, []).append(r)
+            elif isinstance(r, dict):
+                try:
+                    n = int(str(r.get("criterion")).strip().strip("#."))
+                    if 1 <= n <= len(criteria):
+                        invalid.append(n)
+                except ValueError:
+                    pass
+        if raw_items and not sent and invalid:
+            return Control("Not accepted: your resubmission for criterion "
+                           + ", ".join(str(n) for n in sorted(set(invalid)))
+                           + " is incomplete (needs a valid `verdict` and `evidence` of at least 10 characters). "
+                           + f"One entry looks like this: {_EXAMPLE % invalid[0]}", False)
         kept.update(sent)
         results = [r for n in sorted(kept) for r in kept[n]]
         verdicts, problem = _parse(results, criteria)
@@ -326,7 +355,7 @@ def check_acceptance(runner: AgentRunner, *, issue: Issue, workspace: Path, task
         # colours since, which the check judges by their comments.
         if open_colours and not _colours(" ".join([later, *(n.body for n in people)])) - _colours(issue.description or ""):
             for v in verdicts:
-                if v.verdict == MET and _about_colours(v, results):
+                if v.verdict == MET and _about_colours(v, results, open_colours):
                     v.verdict = NOT_MET
                     v.evidence = (f"The issue asks for {', '.join(open_colours)}, and the check didn't show which code prints "
                                   f"{'that colour' if len(open_colours) == 1 else 'each of those colours'}, so compare them with what the "

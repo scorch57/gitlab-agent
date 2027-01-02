@@ -45,6 +45,7 @@ class ErrorItem:
     file: str = ""       # as reported (may be an absolute CI path)
     line: int | None = None
     code: str = ""
+    test_file: str = ""  # test source file when known (e.g. pytest FAILED file::name)
 
     @property
     def short_file(self) -> str:
@@ -55,6 +56,9 @@ class ErrorItem:
     def key(self) -> str:
         """Identity across CI and local runs: ignores line numbers, which shift as code is edited."""
         if self.kind == TEST:
+            if self.test_file:
+                short = "/".join(PurePosixPath(self.test_file.replace("\\", "/")).parts[-2:])
+                return f"{TEST}|{short}|{self.code or self.headline}"
             return f"{TEST}|{self.code or self.headline}"   # a test is its name, wherever it panicked
         return "|".join((self.kind, self.code, self.headline if self.kind != FORMAT else "", self.short_file))
 
@@ -70,7 +74,24 @@ def _clip(text: str) -> str:
 
 def _test_name(raw: str) -> str:
     """`tests/test_x.py::TestA::test_b[1]` and `TestA.test_b[1]` both become `test_b[1]`."""
-    return re.split(r"::|\.", raw.split("::")[-1])[-1]
+    if "[" in raw:
+        head, params = raw.split("[", 1)
+        return re.split(r"::|\.", head)[-1] + "[" + params
+    return re.split(r"::|\.", raw)[-1]
+
+
+def _is_fmt_boundary(line: str) -> bool:
+    stripped = line.strip()
+    return bool(
+        _FMT_RX.match(stripped)
+        or _RUST_HEAD_RX.match(stripped)
+        or _TEST_BLOCK_RX.match(stripped)
+        or _TEST_LINE_RX.match(stripped)
+        or _GCC_RX.match(stripped)
+        or _PYTEST_SECTION_RX.match(stripped)
+        or _PYTEST_RX.match(stripped)
+        or line.startswith(("warning:", "running ", "test result:", "=====", "ERROR: "))
+    )
 
 
 def split_errors(log: str) -> list[ErrorItem]:
@@ -125,7 +146,9 @@ def split_errors(log: str) -> list[ErrorItem]:
         if m:
             block = [line]
             j = i + 1
-            while j < n and not _FMT_RX.match(lines[j].strip()) and not _RUST_HEAD_RX.match(lines[j].strip()):
+            while j < n and not _is_fmt_boundary(lines[j]):
+                if not lines[j].strip() and j + 1 < n and not re.match(r"^(?:\d+|[+-]| )", lines[j + 1]):
+                    break
                 block.append(lines[j])
                 j += 1
             items.append(ErrorItem(kind=FORMAT, headline="formatting differs from rustfmt/formatter output",
@@ -164,7 +187,8 @@ def split_errors(log: str) -> list[ErrorItem]:
             name = _test_name(m.group("name"))
             items.append(ErrorItem(kind=TEST, headline=f"test `{name}` failed"
                                    + (f": {m.group('msg')}" if m.group("msg") else ""),
-                                   text="\n".join(context + [stripped]), file=m.group("file"), code=name))
+                                   text="\n".join(context + [stripped]), file=m.group("file"),
+                                   code=name, test_file=m.group("file")))
             i += 1
             continue
         i += 1
@@ -172,6 +196,14 @@ def split_errors(log: str) -> list[ErrorItem]:
     # A test with both a stdout block and a FAILED line, or the same compile error from two jobs: keep the first.
     seen: dict[str, ErrorItem] = {}
     for item in items:
+        if item.kind == TEST and item.test_file:
+            unscoped_key = f"{TEST}|{item.code or item.headline}"
+            if unscoped_key in seen and not seen[unscoped_key].test_file:
+                prev = seen.pop(unscoped_key)
+                if len(prev.text) > len(item.text):
+                    item.text = prev.text
+                seen[item.key] = item
+                continue
         if item.key not in seen:
             seen[item.key] = item
         elif item.kind == FORMAT:                  # one error per file, with every place in it

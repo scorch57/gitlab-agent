@@ -20,14 +20,17 @@ log = logging.getLogger(__name__)
 
 
 def _interpreter_for(path: Path) -> list[str]:
-    if os.access(path, os.X_OK):
-        return [str(path)]
-    first = path.read_text(errors="ignore").split("\n", 1)[0]
+    resolved = path.resolve()
+    if os.access(resolved, os.X_OK):
+        return [str(resolved)]
+    first = resolved.read_text(errors="ignore").split("\n", 1)[0]
     if first.startswith("#!"):
-        return first[2:].strip().split() + [str(path)]
-    if path.suffix == ".py":
-        return [sys.executable, str(path)]
-    return ["/bin/bash", str(path)]
+        shebang = first[2:].strip().split()
+        if shebang:
+            return shebang + [str(resolved)]
+    if resolved.suffix == ".py":
+        return [sys.executable, str(resolved)]
+    return ["/bin/bash", str(resolved)]
 
 
 def _argument_list(args: Any) -> list[str]:
@@ -41,8 +44,11 @@ def _argument_list(args: Any) -> list[str]:
         if not isinstance(args, list):
             raise ToolError(f"`args` arrived as {text[:80]!r}, which isn't a list. Send it as a JSON list with one string per "
                             'argument, for example {"args": ["--test", "name"]}, or leave it out.')
+    elif args is not None and not isinstance(args, (list, tuple)):
+        raise ToolError(f"`args` arrived as {type(args).__name__}, which isn't a list. Send it as a JSON list with one string "
+                        'per argument, for example {"args": ["--test", "name"]}, or leave it out.')
     out = [str(a) for a in (args or [])]
-    if bad := next((a for a in out if re.search(r'"\s*,\s*"|^\[|"\]$', a)), None):
+    if bad := next((a for a in out if re.search(r'"\s*,\s*"|^\[\s*"|"\]$', a)), None):
         raise ToolError(f"The argument {bad[:80]!r} looks like several arguments in one. Send `args` as a JSON list with one "
                         'string per argument, for example {"args": ["--test", "name"]}, or leave it out.')
     return out
@@ -51,14 +57,15 @@ def _argument_list(args: Any) -> list[str]:
 def script_tool(spec: ScriptSpec) -> Tool:
     def handler(ctx: ToolContext, args: list[str] | None = None) -> str:
         argv = _argument_list(args)
+        resolved = spec.path.resolve()
         env = {
             "AGENT_WORKSPACE": str(ctx.workspace),
             "AGENT_PROJECT_PATH": ctx.issue.project_path,
             "AGENT_ISSUE_IID": str(ctx.issue.iid),
             "AGENT_ISSUE_TITLE": ctx.issue.title,
-            "AGENT_TASKING_LAYER_DIR": str(spec.path.parent.parent),
+            "AGENT_TASKING_LAYER_DIR": str(resolved.parent.parent),
         }
-        return ctx.run(_interpreter_for(spec.path) + argv, timeout=spec.timeout, extra_env=env).render()
+        return ctx.run(_interpreter_for(resolved) + argv, timeout=spec.timeout, extra_env=env).render()
 
     return Tool(
         name=spec.tool_name,
@@ -76,12 +83,17 @@ def script_tool(spec: ScriptSpec) -> Tool:
 
 
 def load_python_tools(path: Path) -> list[Tool]:
-    module_name = "gitlab_agent_user_tool_" + hashlib.sha1(str(path).encode()).hexdigest()[:12]
+    module_name = "gitlab_agent_user_tool_" + hashlib.sha1(str(path.resolve()).encode()).hexdigest()[:12]
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
         raise ToolError(f"Cannot import tool module {path}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
     tools = []
     for obj in vars(module).values():
         t = getattr(obj, "_agent_tool", None)

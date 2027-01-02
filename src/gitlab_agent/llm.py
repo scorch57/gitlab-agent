@@ -95,6 +95,7 @@ class LLMClient:
             default_headers=cfg.extra_headers or None,
         )
         self._stream = cfg.stream
+        self._no_stream: set[str] = set()
         self.spending: SpendTracker | None = None     # set by build_app: counts replies and stops when the budget is used up
 
     def reachable(self, timeout: float = 10.0) -> bool:
@@ -113,7 +114,7 @@ class LLMClient:
     def _guarded(self, call: Any) -> Any:
         try:
             return call()
-        except APIStatusError as exc:
+        except (APIStatusError, APIError) as exc:
             if self.spending is None or not is_spent(exc):
                 raise
             self.spending.refused(str(exc))
@@ -165,7 +166,8 @@ class LLMClient:
         if extra_body:
             params["extra_body"] = extra_body
 
-        return self._guarded(lambda: (self._stream and self._chat_streaming(params, watch, max_text)) or self._complete(params))
+        can_stream = self._stream and params["model"] not in self._no_stream
+        return self._guarded(lambda: (can_stream and self._chat_streaming(params, watch, max_text)) or self._complete(params))
 
     def _complete(self, params: dict[str, Any]) -> AssistantTurn:
         raw = None
@@ -194,6 +196,7 @@ class LLMClient:
     def _chat_streaming(self, params: dict[str, Any], watch: Any = None, max_text: int = 0) -> AssistantTurn | None:
         """The same reply, read while it is written, so one that gets stuck repeating itself is stopped after seconds
         instead of running to the output limit. None if this gateway or model can't stream (then it isn't tried again)."""
+        model_name = params["model"]
         for attempt in range(self.cfg.max_retries + 1):
             try:
                 stream = self.client.chat.completions.create(**params, stream=True,
@@ -201,21 +204,21 @@ class LLMClient:
             except BadRequestError as exc:
                 if "stream" not in str(exc).lower():
                     raise
-                log.warning("The model gateway refuses streaming; replies can't be stopped early: %s", exc)
-                self._stream = False
+                log.warning("The model gateway refuses streaming for %s; replies can't be stopped early: %s", model_name, exc)
+                self._no_stream.add(model_name)
                 return None
             try:
-                turn = self._read_stream(stream, params["model"], watch, max_text)
+                turn = self._read_stream(stream, model_name, watch, max_text)
             except APIStatusError:
                 raise
             except Exception as exc:
-                if attempt >= self.cfg.max_retries or not _broke_off(exc):
+                if is_spent(exc) or attempt >= self.cfg.max_retries or not _broke_off(exc):
                     raise
                 log.warning("The model's reply broke off (%s); asking again", type(exc).__name__)
                 continue
             if turn is None:
-                log.warning("The model gateway answered a streaming request without a stream; not streaming any more")
-                self._stream = False
+                log.warning("The model gateway answered a streaming request for %s without a stream; not streaming it any more", model_name)
+                self._no_stream.add(model_name)
             return turn
         return None
 
@@ -241,7 +244,13 @@ class LLMClient:
                 text += (delta.content or "") if delta else ""
                 last = None
                 for tc in (delta.tool_calls or []) if delta else []:
-                    last = calls.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                    if tc.index is not None:
+                        idx = int(tc.index)
+                    elif tc.id or not calls:
+                        idx = (max(calls) + 1) if calls else 0
+                    else:
+                        idx = max(calls)
+                    last = calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
                     last["id"] = tc.id or last["id"]
                     if tc.function:
                         last["name"] += tc.function.name or ""

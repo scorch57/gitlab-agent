@@ -142,14 +142,50 @@ def _rust_preamble_start(src: str, attr_start: int) -> int:
 
 def _rust_spans(src: str) -> list[tuple[str, int, int]]:
     out = []
+    seen_ends: set[int] = set()
     for m in _RUST_TEST_ATTR.finditer(src):
         fn = _RUST_FN.search(src, m.end())
         if not fn:
             continue
         span = _brace_body(src, fn.end(), _skip_rust_literal)
-        if span:
+        if span and span[1] not in seen_ends:
+            seen_ends.add(span[1])
             out.append((fn.group(1), _rust_preamble_start(src, m.start()), span[1] + 1))
     return out
+
+
+def _py_triple_quote_lines(text_lines: list[str]) -> set[int]:
+    """Line indices that start inside an open triple-quoted string."""
+    inside: set[int] = set()
+    delim: str | None = None
+    for idx, line in enumerate(text_lines):
+        if delim is not None:
+            inside.add(idx)
+        i, n = 0, len(line)
+        while i < n:
+            if delim is not None:
+                if line[i] == "\\":
+                    i += 2
+                    continue
+                if line.startswith(delim, i):
+                    delim = None
+                    i += 3
+                    continue
+                i += 1
+            else:
+                ch = line[i]
+                if ch == "#":
+                    break
+                if line.startswith('"""', i) or line.startswith("'''", i):
+                    delim = line[i:i + 3]
+                    i += 3
+                    continue
+                if ch in ('"', "'"):
+                    i += 1
+                    while i < n and line[i] != ch:
+                        i += 2 if line[i] == "\\" else 1
+                i += 1
+    return inside
 
 
 def _python_spans(src: str) -> list[tuple[str, int, int]]:
@@ -159,20 +195,40 @@ def _python_spans(src: str) -> list[tuple[str, int, int]]:
     for line in lines:
         offsets.append(offsets[-1] + len(line))
     text_lines = [l.rstrip("\r\n") for l in lines]
-    starts = {src[:m.start()].count("\n"): m for m in _PY_TEST.finditer(src)}
+    in_string = _py_triple_quote_lines(text_lines)
+    starts = {src[:m.start()].count("\n"): m for m in _PY_TEST.finditer(src) if src[:m.start()].count("\n") not in in_string}
     for idx, m in starts.items():
         indent = len(m.group(1).expandtabs())
         end = idx + 1
         while end < len(text_lines):
             line = text_lines[end]
-            if line.strip() and len(line) - len(line.lstrip()) <= indent and not line.lstrip().startswith(")"):
-                break
+            if end not in in_string:
+                lead = len(line[:len(line) - len(line.lstrip())].expandtabs())
+                if line.strip() and lead <= indent and not line.lstrip().startswith(")"):
+                    break
             end += 1
         while end > idx + 1 and not text_lines[end - 1].strip():      # trailing blank lines aren't the test's
             end -= 1
         top = idx
-        while top > 0 and text_lines[top - 1].strip().startswith("@"):      # decorators (pytest marks ...)
-            top -= 1
+        while top > 0:                                                # single-line and multi-line decorators
+            prev = text_lines[top - 1].strip()
+            if prev.startswith("@"):
+                top -= 1
+            elif prev.endswith(")"):
+                # Walk back to see if this closes a multi-line @decorator(...)
+                depth, scan = 0, top - 1
+                while scan >= 0:
+                    s = text_lines[scan]
+                    depth += s.count(")") - s.count("(")
+                    if depth <= 0:
+                        break
+                    scan -= 1
+                if scan >= 0 and text_lines[scan].strip().startswith("@"):
+                    top = scan
+                else:
+                    break
+            else:
+                break
         out.append((m.group(2), offsets[top], offsets[end - 1] + len(text_lines[end - 1])))
     return out
 
@@ -248,8 +304,10 @@ def _same(a: str, b: str) -> bool:
 
 
 _SWITCHES_OFF = re.compile(
-    r"#\[\s*(?:ignore|should_panic)|pytest\.mark\.(?:skip|xfail)|pytest\.(?:skip|xfail)\(|unittest\.(?:skip|expectedFailure)"
-    r"|\.Skip(?:Now)?\(|\btodo!|\bunimplemented!|^return\b[^;]*;?$|^return$")
+    r"#\[\s*(?:ignore|should_panic|cfg\s*\(\s*(?:any\s*\(\s*\)|false|not\s*\(\s*test\s*\)))"
+    r"|pytest\.mark\.(?:skip|xfail)|pytest\.(?:skip|xfail)\(|unittest\.(?:skip|expectedFailure)"
+    r"|\.Skip(?:Now)?\(|\btodo!|\bunimplemented!|^return\b[^;]*;?$|^return$"
+    r"|\bif\s+(?:true|True|1)\b[^\n]*\breturn\b")
 _ITEM_CHARS = re.compile(r"^[\w,.:\"'()\[\]<>&_\-]*$")
 
 
@@ -268,20 +326,38 @@ def _innermost_open(prefix: str) -> str:
     return stack[-1] if stack else ""
 
 
+def _in_string(prefix: str) -> bool:
+    """Whether the end of `prefix` is inside a single- or double-quoted string literal."""
+    quote: str | None = None
+    i = 0
+    while i < len(prefix):
+        ch = prefix[i]
+        if quote is not None:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+        i += 1
+    return quote is not None
+
+
 def _extends(old: str, new: str) -> bool:
     """`new` is `old` plus items inserted into a list / table literal (`[...]` or `{...}`): no operator, no value
     changed, no word split, and not into a call's arguments (adding an argument changes what is called)."""
     sm = difflib.SequenceMatcher(None, old, new, autojunk=False)
-    for op, i1, i2, j1, j2 in sm.get_opcodes():
+    for op, i1, _i2, j1, j2 in sm.get_opcodes():
         if op == "equal":
             continue
         if op != "insert":
             return False
         ins = new[j1:j2]
-        if not _ITEM_CHARS.match(ins) or _innermost_open(old[:i1]) not in ("[", "{"):
+        if not _ITEM_CHARS.match(ins) or _innermost_open(old[:i1]) not in ("[", "{") or _in_string(old[:i1]):
             return False
-        if (i1 > 0 and old[i1 - 1].isalnum() and ins[0].isalnum()) or \
-           (i1 < len(old) and old[i1].isalnum() and ins[-1].isalnum()):
+        if (i1 > 0 and (old[i1 - 1].isalnum() or old[i1 - 1] in "_.") and (ins[0].isalnum() or ins[0] in "_.-")) or \
+           (i1 < len(old) and (old[i1].isalnum() or old[i1] in "_.") and (ins[-1].isalnum() or ins[-1] in "_.-")):
             return False                    # would alter a word or number rather than add an item
     return True
 
@@ -395,8 +471,11 @@ def permission_section(entries: list[str], subs: list[str], label: str) -> str:
     lines += [f"- `{e.split(' — ')[0].split(': ')[0].strip('` ')}`" + (f" — {e.split(' — ', 1)[1].strip()}"
                                                                     if " — " in e else "") for e in entries]
     if subs:
-        lines += ["", "Substitutions the developer will apply:"]
-        lines += [f"- `{a.strip('` ')}` => `{b.strip('` ')}`" for a, b in (x.split("=>", 1) for x in subs)]
+        pairs = [re.split(r"=>|→", x, maxsplit=1) if ("=>" in x or "→" in x) else x.split("->", 1) for x in subs]
+        valid = [(a.strip("` "), b.strip("` ")) for p in pairs if len(p) == 2 for a, b in [p] if a.strip("` ") and b.strip("` ")]
+        if valid:
+            lines += ["", "Substitutions the developer will apply:"]
+            lines += [f"- `{a}` => `{b}`" for a, b in valid]
     return "\n".join(lines)
 
 
@@ -608,6 +687,8 @@ def restore_protected_tests(
             continue
         out, at = [], 0
         for start, end, _seq, text in sorted(edits, key=lambda e: (e[0], e[1], e[2])):
+            if start < at:
+                continue
             out += [new_text[at:start], text]
             at = end
         out.append(new_text[at:])

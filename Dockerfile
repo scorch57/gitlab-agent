@@ -39,7 +39,7 @@ RUN if [ -n "$RUST_TOOLCHAIN" ]; then \
       && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
          | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "$RUST_TOOLCHAIN" \
               --component rustfmt --component clippy \
-      && chmod -R a+rwX /opt/rust \
+      && chmod -R a+rX /opt/rust \
       && /opt/rust/cargo/bin/cargo --version; \
     fi
 
@@ -62,13 +62,14 @@ RUN if [ -n "$EXTRA_PIP_PACKAGES" ]; then pip install --no-cache-dir $EXTRA_PIP_
 
 # Unprivileged runtime user. Workspaces and state live on a volume.
 RUN useradd --create-home --uid 10001 --shell /bin/bash agent \
-    && mkdir -p /var/lib/gitlab-agent/workspaces /var/lib/gitlab-agent/state /etc/gitlab-agent /tasking \
-    && chown -R agent:agent /var/lib/gitlab-agent
+    && mkdir -p /var/lib/gitlab-agent/workspaces /var/lib/gitlab-agent/state /etc/gitlab-agent /tasking /home/agent/.cargo \
+    && chown -R agent:agent /var/lib/gitlab-agent /home/agent/.cargo
 
 # Defaults baked in; mount your own over these paths in production.
 COPY config/agent.yaml /etc/gitlab-agent/agent.yaml
 COPY tasking /tasking
 
+ENV CARGO_HOME=/home/agent/.cargo
 USER agent
 WORKDIR /home/agent
 VOLUME ["/var/lib/gitlab-agent"]

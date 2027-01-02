@@ -129,7 +129,7 @@ def build_manager_task(goal: Goal, issues: list[Issue], *, head: str, previous: 
     lines = [f"# Goal: {goal.title}", f"Source: {goal.source}", "", goal.text, ""]
     if goal.project_goal and goal.kind == "milestone":
         lines += ["## Overall project goal (context; this cycle works on the stage above)", goal.project_goal, ""]
-    lines += [f"## Code", f"The repository is checked out read-only at `{goal.default_branch}` @ `{head[:10]}`.", ""]
+    lines += ["## Code", f"The repository is checked out read-only at `{goal.default_branch}` @ `{head[:10]}`.", ""]
     scope = f"in milestone “{goal.milestone.title}”" if goal.milestone else "in the project"
     shown = sorted(mine, key=lambda i: (i.state != "opened", i.iid))[:max_list]
     lines.append(f"## Issues {scope} ({len(mine)}; open first)")

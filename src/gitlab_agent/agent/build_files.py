@@ -12,7 +12,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-_COMMENT = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+_COMMENT_OR_STR = re.compile(r'b?r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
 _MOD = re.compile(r"\bmod\s+(?:r#)?(\w+)\s*;")
 _INLINE_MOD = re.compile(r"\bmod\s+\w+\s*\{")
 _PATH = re.compile(r"#\[\s*path\s*=\s*\"([^\"]+)\"\s*\]")
@@ -20,16 +20,29 @@ _INCLUDE = re.compile(r"\binclude(?:_str|_bytes)?!\s*\(\s*\"([^\"]+)\"")
 _TARGET_PATH = re.compile(r"^\s*path\s*=\s*\"([^\"]+\.rs)\"", re.M)
 
 
+def _strip_comments(text: str) -> str:
+    """Strip Rust // and /* */ comments while leaving string literals intact."""
+    return _COMMENT_OR_STR.sub(lambda m: "" if m.group(0).startswith("/") else m.group(0), text)
+
+
 def _git(workspace: Path, *args: str) -> list[str]:
     res = subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=workspace, capture_output=True, timeout=60)
     return [l for l in res.stdout.decode("utf-8", "replace").splitlines() if l] if res.returncode == 0 else []
+
+
+def _remote_filter(workspace: Path) -> list[str]:
+    if _git(workspace, "for-each-ref", "--format=%(refname)", "refs/remotes/origin"):
+        return ["--not", "--remotes=origin"]
+    if _git(workspace, "for-each-ref", "--format=%(refname)", "refs/remotes"):
+        return ["--not", "--remotes"]
+    return []
 
 
 def _new_files(workspace: Path) -> list[str]:
     """Files this branch adds: untracked, staged, or in commits that no remote branch had when the work started."""
     names = _git(workspace, "ls-files", "-o", "--exclude-standard")
     names += _git(workspace, "diff", "--name-only", "--diff-filter=A", "HEAD")
-    names += _git(workspace, "log", "--name-only", "--diff-filter=A", "--format=", "HEAD", "--not", "--remotes=origin")
+    names += _git(workspace, "log", "--name-only", "--diff-filter=A", "--format=", "HEAD", *_remote_filter(workspace))
     return sorted({n for n in names if n.endswith(".rs") and (workspace / n).is_file()})
 
 
@@ -48,14 +61,18 @@ def _compiled(package: Path) -> set[Path]:
         if file in seen or not file.is_file():
             continue
         seen.add(file)
-        text = _COMMENT.sub("", file.read_text("utf-8", "replace"))
+        text = _strip_comments(file.read_text("utf-8", "replace"))
         folder = file.parent if file in crate_roots or file.name == "mod.rs" else file.parent / file.stem
         for name in _MOD.findall(text):
             found = [folder / f"{name}.rs", folder / name / "mod.rs"]
             if _INLINE_MOD.search(text) and folder.is_dir():      # `mod a { mod b; }` is a/b.rs: any depth will do
                 found += [*folder.rglob(f"{name}.rs"), *folder.rglob(f"{name}/mod.rs")]
             todo += [p.resolve() for p in found]
-        todo += [(file.parent / p).resolve() for p in (*_PATH.findall(text), *_INCLUDE.findall(text))]
+        for p in _PATH.findall(text):
+            todo.append((folder / p).resolve())
+            if folder != file.parent:
+                todo.append((file.parent / p).resolve())
+        todo += [(file.parent / p).resolve() for p in _INCLUDE.findall(text)]
     return seen
 
 
@@ -89,7 +106,8 @@ def dropped(workspace: Path) -> list[str]:
                                     if n not in new and (workspace / n).is_file()])
     if not now:
         return []
-    own = _git(workspace, "rev-list", "HEAD", "--not", "--remotes=origin") if _git(workspace, "remote") else []
+    rf = _remote_filter(workspace)
+    own = _git(workspace, "rev-list", "HEAD", *rf) if rf else []
     base = f"{own[-1]}~1" if own else "HEAD"
     if not _git(workspace, "rev-parse", "--verify", "-q", base):
         return []
@@ -107,15 +125,16 @@ def dropped(workspace: Path) -> list[str]:
 
 def lost_mod_lines(workspace: Path) -> dict[str, list[str]]:
     """{file: the `mod` lines it had before this branch's work and has no more}"""
-    own = _git(workspace, "rev-list", "HEAD", "--not", "--remotes=origin") if _git(workspace, "remote") else []
+    rf = _remote_filter(workspace)
+    own = _git(workspace, "rev-list", "HEAD", *rf) if rf else []
     bases = ["HEAD", *([f"{own[-1]}~1"] if own else [])]
     for base in bases:
         out = {}
         for name in _git(workspace, "diff", "--name-only", base, "--", "*.rs"):
             old = _git(workspace, "show", f"{base}:{name}")
             now = (workspace / name).read_text("utf-8", "replace") if (workspace / name).is_file() else ""
-            have = set(_MOD.findall(_COMMENT.sub("", now)))
-            if gone := [l.strip() for l in old if (m := _MOD.search(_COMMENT.sub("", l))) and m.group(1) not in have]:
+            have = set(_MOD.findall(_strip_comments(now)))
+            if gone := [l.strip() for l in old if (m := _MOD.search(_strip_comments(l))) and m.group(1) not in have]:
                 out[name] = gone
         if out:
             return out

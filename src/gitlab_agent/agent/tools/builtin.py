@@ -57,8 +57,8 @@ def read_file(ctx: ToolContext, path: str, start_line: int = 1, end_line: int | 
     if b"\0" in data[:8000]:
         return f"{path} appears to be a binary file ({len(data)} bytes)"
     lines = data.decode("utf-8", "replace").splitlines()
-    start = max(start_line, 1)
-    end = min(end_line or len(lines), len(lines))
+    start = max(start_line or 1, 1)
+    end = min(end_line if end_line is not None else len(lines), len(lines))
     body = "\n".join(f"{i:>6}\t{lines[i - 1]}" for i in range(start, end + 1))
     header = f"{path} (lines {start}-{end} of {len(lines)})\n"
     limit = ctx.max_output_chars
@@ -155,6 +155,8 @@ def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str, rep
     target = ctx.resolve(path)
     if not target.is_file():
         raise ToolError(f"File not found: {path}")
+    if not old_string:
+        raise ToolError("old_string is empty. Use write_file to create or replace a file, or quote real text to replace.")
     text = target.read_text()
     count = text.count(old_string)
     if count == 0:
@@ -243,8 +245,20 @@ def _not_found_hint(text: str, old: str, new: str) -> str:
 
 
 def delete_file(ctx: ToolContext, path: str) -> str:
+    root = ctx.workspace.resolve()
+    raw = (root / path) if not os.path.isabs(path) else Path(path)
+    parent = raw.parent.resolve()
+    if parent != root and root not in parent.parents:
+        raise ToolError(f"Path {path!r} is outside the repository workspace")
+    link = parent / raw.name
+    if link.is_symlink():
+        rel = link.relative_to(root)
+        if rel.parts and rel.parts[0] == ".git":
+            raise ToolError("Direct access to the .git directory is not allowed")
+        link.unlink()
+        return f"Deleted {path}"
     target = ctx.resolve(path)
-    if target == ctx.workspace.resolve():
+    if target == root:
         raise ToolError("Refusing to delete the repository root")
     if target.is_dir():
         shutil.rmtree(target)
@@ -257,13 +271,15 @@ def delete_file(ctx: ToolContext, path: str) -> str:
 
 def search(ctx: ToolContext, pattern: str, path: str = ".", glob: str | None = None, max_results: int = 200) -> str:
     root = ctx.resolve(path)
+    workspace_root = ctx.workspace.resolve()
     if shutil.which("rg"):
-        cmd = ["rg", "--line-number", "--no-heading", "--color=never", "-m", "50", "--hidden", "-g", "!.git"]
+        cmd = ["rg", "--line-number", "--no-heading", "--color=never", "-m", "50", "--hidden"]
         if glob:
             cmd += ["-g", glob]
-        cmd += ["-e", pattern, str(root)]
+        # Place .git exclusions last so user-supplied globs cannot re-include .git.
+        cmd += ["-g", "!.git", "-g", "!.git/**", "-e", pattern, str(root)]
         res = ctx.run(cmd)
-        out = res.output.replace(str(ctx.workspace.resolve()) + "/", "")
+        out = res.output.replace(str(workspace_root) + "/", "")
     else:  # pragma: no cover - rg is installed in the image
         try:
             rx = re.compile(pattern)
@@ -275,7 +291,7 @@ def search(ctx: ToolContext, pattern: str, path: str = ".", glob: str | None = N
                 try:
                     for i, line in enumerate(p.read_text(errors="ignore").splitlines(), 1):
                         if rx.search(line):
-                            hits.append(f"{p.relative_to(ctx.workspace)}:{i}:{line}")
+                            hits.append(f"{p.relative_to(workspace_root)}:{i}:{line}")
                 except OSError:
                     continue
         out = "\n".join(hits)
@@ -304,6 +320,10 @@ def make_run_command(denied: list[str]) -> Tool:
                     f"Command refused by policy (matches {rx.pattern!r}). Pushing, remotes and credentials "
                     "are handled by the orchestrator; just make your changes in the working tree."
                 )
+        if timeout_seconds is not None:
+            if timeout_seconds <= 0:
+                raise ToolError("timeout_seconds must be positive")
+            timeout_seconds = min(timeout_seconds, ctx.command_timeout)
         return ctx.run(command, timeout=timeout_seconds).render()
 
     return Tool(

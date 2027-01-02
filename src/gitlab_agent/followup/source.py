@@ -65,6 +65,7 @@ class FollowUp:
     unmet: str = ""             # acceptance criteria that merge broke, for the task
     settled: int = 0            # newest general comment that was dealt with and taken out of `comments`
     rebase_waiting: bool = False    # a rebase stopped at a question to a person, and this is the answer
+    rebased_upto: int = 0       # newest request note id already rebased for (prevents repeat rebase loops)
     rebase_done: str = ""       # said in the task when a rebase was asked for along with other things
     base_conflict: str = ""     # newer commits of the branch below that couldn't be merged in, for the note and the task
 
@@ -143,7 +144,8 @@ class FollowUpSource:
                 elif last.author_username not in others_ignored:
                     fu.threads.append(d)
             for d in discussions:
-                if not d.individual_note:
+                # Individual notes, plus non-resolvable multi-note discussions that aren't handled as threads above.
+                if not d.individual_note and d.resolvable:
                     continue
                 for n in d.notes:
                     if n.system or n.author_username in others_ignored or n.id <= upto:
@@ -161,7 +163,10 @@ class FollowUpSource:
             fu.conflict = not tried or any(not REVIEW_MARKER_RX.search(n.body) for n in fu.comments)  # maybe the decision
         if not (fu.pipeline or fu.threads or fu.comments or fu.conflict):
             return None, REVIEW_LIMIT if left else "nothing to follow up"
-        fu.rebase_waiting = any(m.get("rebase") and m.get("sha") == mr.sha for m in agent_markers)
+        action_markers = [m for m in agent_markers if m.get("sha") == mr.sha and m.get("action")]
+        fu.rebase_waiting = bool(action_markers and action_markers[-1].get("rebase"))
+        fu.rebased_upto = max((int(m["rebased_upto"]) for m in agent_markers
+                               if m.get("rebased_upto", "").isdigit()), default=0)
         if fu.pipeline:
             progress = {m["sha"] for m in agent_markers
                         if m.get("sha") and (m.get("action") == "updated"      # only merged the branch below in
@@ -238,7 +243,7 @@ class FollowUpSource:
         Called only when `analyze` found no follow-up work. Skipped when the agent asked for help or
         gave up on this commit (a human needs to look first), or already marked this commit ready.
         """
-        if not (self.cfg.followup.mark_ready_when_pipeline_passes and mr.draft):
+        if not (self.cfg.followup.mark_ready_when_pipeline_passes and mr.draft) or mr.has_conflicts:
             return False
         p = mr.head_pipeline
         if not (p and p.sha == mr.sha and p.status == "success"):
@@ -278,9 +283,13 @@ class FollowUpSource:
                 except Exception:
                     log.exception("Could not acknowledge the human override on %s", summary.ref)
                 continue
-            mr = self.forge.get_merge_request(summary.project_id, summary.iid)
-            discussions = self.forge.list_mr_discussions(mr)
-            fu, why = self.analyze(mr, discussions)
+            try:
+                mr = self.forge.get_merge_request(summary.project_id, summary.iid)
+                discussions = self.forge.list_mr_discussions(mr)
+                fu, why = self.analyze(mr, discussions)
+            except Exception:
+                log.exception("Could not inspect %s for follow-up work", summary.ref)
+                continue
             if fu is None:
                 log.debug("No follow-up for %s: %s", mr.ref, why)
                 try:
@@ -290,15 +299,33 @@ class FollowUpSource:
                 except Exception:
                     log.exception("Could not mark %s ready for review", mr.ref)
                 continue
-            if self._base_not_ready(fu, mine):
+            try:
+                if self._base_not_ready(fu, mine, active):
+                    continue
+            except Exception:
+                log.exception("Could not check base merge request for %s", mr.ref)
                 continue
             ready.append(fu)
         ready = self._by_priority(ready, mine)
-        for fu in ready[:limit]:
+        by_branch = {(m.project_id, m.source_branch): m for m in mine}
+        picked: list[FollowUp] = []
+        picked_refs: set[str] = set()
+        later: list[FollowUp] = []
+        for fu in ready:
+            below = by_branch.get((fu.mr.project_id, fu.mr.target_branch))
+            if below is not None and (below.ref in active or (fu.conflict and below.ref in picked_refs)):
+                later.append(fu)
+                continue
+            if len(picked) < limit:
+                picked.append(fu)
+                picked_refs.add(fu.ref)
+            else:
+                later.append(fu)
+        for fu in picked:
             log.info("Follow-up needed on %s: %s", fu.ref, fu.describe())
-        if ready[limit:]:
-            log.info("Follow-up needed later on %s", ", ".join(fu.ref for fu in ready[limit:]))
-        return ready[:limit]
+        if later:
+            log.info("Follow-up needed later on %s", ", ".join(fu.ref for fu in later))
+        return picked
 
     def _idle(self, mr: MergeRequest) -> bool:
         days = self.cfg.followup.conflict_max_idle_days
@@ -308,11 +335,16 @@ class FollowUpSource:
         except (ValueError, TypeError):
             return True                     # unknown: leave it alone
 
-    def _base_not_ready(self, fu: FollowUp, mine: list[MergeRequest]) -> bool:
+    def _base_not_ready(self, fu: FollowUp, mine: list[MergeRequest], active: set[str] | None = None) -> bool:
         """A conflict with a merge request below that is about to change is left until that one is ready; True if that was
         all there was to do."""
         below = next((m for m in mine if (m.project_id, m.source_branch) == (fu.mr.project_id, fu.mr.target_branch)), None)
-        if not fu.conflict or below is None:
+        if below is None:
+            return False
+        if active and below.ref in active:
+            log.info("%s waits for %s, which is currently active", fu.ref, below.ref)
+            return True
+        if not fu.conflict:
             return False
         why = not_ready(self.cfg, self.forge.get_merge_request(below.project_id, below.iid))
         if why:

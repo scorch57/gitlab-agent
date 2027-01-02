@@ -32,7 +32,8 @@ class StateStore:
 
     def inflight(self) -> dict[str, dict[str, Any]]:
         try:
-            return json.loads(self._inflight.read_text())
+            data = json.loads(self._inflight.read_text())
+            return data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             return {}
 
@@ -55,7 +56,8 @@ class StateStore:
 
     def workspaces(self) -> dict[str, dict[str, Any]]:
         try:
-            return json.loads(self._workspaces.read_text())
+            data = json.loads(self._workspaces.read_text())
+            return data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             return {}
 
@@ -76,7 +78,8 @@ class StateStore:
 
     def read_heartbeat(self) -> dict[str, Any] | None:
         try:
-            return json.loads(self.heartbeat_path.read_text())
+            data = json.loads(self.heartbeat_path.read_text())
+            return data if isinstance(data, dict) and "ts" in data else None
         except (OSError, ValueError):
             return None
 
@@ -85,9 +88,17 @@ class StateStore:
     # just avoids re-reading notes for unchanged MRs on every poll.
     def _review_state(self) -> dict[str, Any]:
         try:
-            return json.loads((self.dir / "review_state.json").read_text())
+            data = json.loads((self.dir / "review_state.json").read_text())
+            if isinstance(data, dict):
+                reviewed = data.get("reviewed")
+                attempts = data.get("attempts")
+                return {
+                    "reviewed": reviewed if isinstance(reviewed, dict) else {},
+                    "attempts": attempts if isinstance(attempts, dict) else {},
+                }
         except (OSError, ValueError):
-            return {"reviewed": {}, "attempts": {}}
+            pass
+        return {"reviewed": {}, "attempts": {}}
 
     def _save_review_state(self, data: dict[str, Any]) -> None:
         self._atomic_write(self.dir / "review_state.json", data)
@@ -111,7 +122,8 @@ class StateStore:
 
     # ---------------------------------------------------------------- hand-off notes
     def _handoff_path(self, key: str) -> Path:
-        safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in key)
+        tagged = key.replace("#", "__issue_").replace("!", "__mr_")
+        safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in tagged)
         return self.dir / "handoffs" / f"{safe}.md"
 
     def save_handoff(self, key: str, text: str) -> None:

@@ -89,10 +89,15 @@ def cmd_check(cfg: Config, args: argparse.Namespace) -> int:
         try:
             llm = LLMClient(cfg.llm)
             llm.spending = tracker = tracker_for(cfg)
+            prev_limit = tracker.status.limit if tracker else None
             if tracker:
                 tracker.status.refused = False       # ask the gateway, whatever it said before
                 tracker.status.limit = None
-            reply = llm.ping()
+            try:
+                reply = llm.ping()
+            finally:
+                if tracker and tracker.status.limit is None and prev_limit is not None:
+                    tracker.status.limit = prev_limit
             print(f"Model gateway OK: {cfg.llm.base_url} model={cfg.llm.model} replied {reply[:40]!r}")
             if tracker:
                 tracker.read_key_info()
@@ -338,7 +343,8 @@ def _show_review_tasking(cfg: Config, args: argparse.Namespace, labels: list[str
     print(f"Tools: {', '.join(tools)}")
     if args.prompt:
         print("\n===== SYSTEM PROMPT =====\n" + build_review_system_prompt(
-            agent_name=cfg.agent.name, mr=mr, max_comments=t.max_comments or cfg.review.max_comments, tasking=t))
+            agent_name=cfg.agent.name, mr=mr, max_comments=t.max_comments or cfg.review.max_comments, tasking=t,
+            thoroughness=cfg.review.thoroughness))
         print("===== TASK MESSAGE =====\n" + build_review_task_message(mr, parse_diff(""), 1000, "agent"))
     return 0
 

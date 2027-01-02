@@ -229,8 +229,8 @@ def check_url(url: str, allowed_hosts: list[str]) -> str:
     if host not in {h.lower() for h in allowed_hosts}:
         raise ToolError(f"{host or 'that host'} is not on the allowlist. Allowed: {', '.join(allowed_hosts)}. If the "
                         f"data is only available elsewhere, call `{REQUEST}`.")
-    if parts.query or len(parts.path) > 200:   # nothing about the project can leave in the address
-        raise ToolError("Addresses with a query string or a very long path can't be fetched")
+    if parts.query or len(parts.path) > 200 or any(c.isspace() or ord(c) < 32 for c in parts.path):
+        raise ToolError("Addresses with a query string, whitespace, or a very long path can't be fetched")
     return f"https://{host}{parts.path or '/'}"
 
 
@@ -257,6 +257,8 @@ class _Redirects(urllib.request.HTTPRedirectHandler):
 
 def fetch_text(url: str, cfg: Any) -> str:
     """GET a public text document. No credentials, cookies or project details are sent."""
+    import http.client
+
     url = check_url(url, cfg.allowed_hosts)
     _check_public(urlsplit(url).hostname or "")
     request = urllib.request.Request(url, headers={"User-Agent": "reference-fetch/1.0", "Accept": "text/*"})
@@ -268,7 +270,7 @@ def fetch_text(url: str, cfg: Any) -> str:
             data = r.read(cfg.max_bytes + 1)
     except urllib.error.HTTPError as exc:
         raise ToolError(f"{url} answered HTTP {exc.code}")
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         raise ToolError(f"Could not fetch {url}: {exc}")
     if len(data) > cfg.max_bytes:
         raise ToolError(f"{url} is larger than {cfg.max_bytes:,} bytes")
@@ -374,7 +376,7 @@ class ReferenceBook:
     def _task_section(self, task: str, low: str) -> str:
         words = [k for k in self.cfg.keywords if re.search(rf"(?<![a-z]){re.escape(k.lower())}", low)]
         wanted = sections.named(task)
-        rfcs = {n.lstrip("0") for n in re.findall(r"\brfc[ -]?(\d{3,5})\b", low)} | set(wanted)
+        rfcs = {n.lstrip("0") for n in re.findall(r"\brfc[ -]?(\d{3,5})\b", low) if n.lstrip("0")} | {r for r in wanted if r}
         rfcs.update(rfc for rx, rfc in sections.SAME_AS if rx.search(task))
         if not words and not rfcs:
             return ""

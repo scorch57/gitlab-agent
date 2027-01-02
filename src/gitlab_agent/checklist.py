@@ -92,9 +92,17 @@ def _list_under_heading(lines: list[str], ref: str) -> int | None:
         if not (m and want and _norm(m.group(1)) == want):
             continue
         end = at = i + 1
-        while at < len(lines) and not re.match(r"#{1,6}\s", lines[at]) and lines[at].strip() not in ("---", "***"):
-            if _ITEM.match(lines[at]):
-                end = at + 1
+        inner_fence = False
+        while at < len(lines):
+            if _FENCE.match(lines[at]):
+                inner_fence = not inner_fence
+                at += 1
+                continue
+            if not inner_fence:
+                if re.match(r"#{1,6}\s", lines[at]) or lines[at].strip() in ("---", "***"):
+                    break
+                if _ITEM.match(lines[at]):
+                    end = at + 1
             at += 1
         return end
     return None
@@ -257,7 +265,9 @@ def _criteria_lines(lines: list[str]) -> tuple[set[int], bool]:
             depth = len(h.group(1)) if h else 7               # a bold line is below every real heading
             name = h.group(2) if h else plain.group(1) or plain.group(2)      # type: ignore[union-attr]
             in_progress = line.strip() == PROGRESS_HEADING
-            if _CRITERIA_NAME.search(name):
+            if in_progress:
+                level = 0
+            elif _CRITERIA_NAME.search(name):
                 level, found = depth, True
             elif level and depth <= level:
                 level = 0
@@ -311,12 +321,19 @@ def mark_criteria(description: str, verdicts: dict[str, bool]) -> str:
         if met is None:
             continue
         for i in c.lines if met else c.lines[:1]:
-            if _ITEM.match(lines[i]):
+            m = _BULLET.match(lines[i])
+            if m and m.group("mark") is not None:
                 lines[i] = re.sub(r"\[[ xX]\]", "[x]" if met else "[ ]", lines[i], count=1)
     return eol.join(lines)
 
 
 def unticked(description: str) -> str:
     """The description with every checkbox empty, for someone who should judge for themselves."""
-    return "\n".join(re.sub(r"\[[xX]\]", "[ ]", line, count=1) if _ITEM.match(line) else line
-                     for line in description.replace("\r\n", "\n").split("\n"))
+    out = []
+    for line in description.replace("\r\n", "\n").split("\n"):
+        m = _BULLET.match(line)
+        if m and m.group("mark") is not None:
+            out.append(re.sub(r"\[[xX]\]", "[ ]", line, count=1))
+        else:
+            out.append(line)
+    return "\n".join(out)

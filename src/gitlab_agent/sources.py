@@ -58,14 +58,21 @@ class IssueSource:
             if rec.kind == SPEND and (tracker := tracker_for(self.cfg)) and not tracker.can_work(self.llm, self.cfg.agent.role):
                 continue                                   # waits for the budget without using up a retry
             policy = getattr(R, rec.kind)
+            try:
+                self.forge.update_labels(issue, add=[], remove=[L.failed])
+            except Exception:
+                log.exception("Could not remove %s from %s for auto-retry", L.failed, issue.ref)
+                continue
+            issue.labels = [l for l in issue.labels if l != L.failed]
             rec.used[rec.kind] = used + 1
             rec.pending_retry = True
             failures.put(issue.ref, rec)
-            self.forge.update_labels(issue, add=[], remove=[L.failed])
-            issue.labels = [l for l in issue.labels if l != L.failed]
-            self.forge.comment(issue, (
-                f"🔁 Retrying automatically (attempt {used + 1} of {policy.retries}): the last failure looked "
-                f"recoverable ({KIND_TEXT[rec.kind]}: {rec.reason or 'see above'})."))
+            try:
+                self.forge.comment(issue, (
+                    f"🔁 Retrying automatically (attempt {used + 1} of {policy.retries}): the last failure looked "
+                    f"recoverable ({KIND_TEXT[rec.kind]}: {rec.reason or 'see above'})."))
+            except Exception:
+                log.exception("Could not post auto-retry comment on %s", issue.ref)
             log.info("Auto-retrying %s (%s, attempt %d of %d)", issue.ref, rec.kind, used + 1, policy.retries)
             released.append(issue)
         return released
@@ -88,7 +95,8 @@ class IssueSource:
             return False, "already running"
         return True, ""
 
-    def must_wait(self, issue: Issue, active: set[str]) -> bool:
+    def must_wait(self, issue: Issue, active: set[str], claimed_mrs: set[str] | None = None, *,
+                  _out_mr: list[str] | None = None) -> bool:
         """Does the issue belong with an open merge request that can't be built on yet? It's left alone until then,
         and other issues go first. When a failed pipeline is the reason, the issue gets one comment saying so."""
         if self.grouper is None:
@@ -99,10 +107,14 @@ class IssueSource:
             log.exception("Could not check %s against open merge requests", issue.ref)
             return False
         why = home.wait if home else ""
-        if home and home.stack and not why and home.mr.ref in active:
+        if home and not why and home.mr.ref in active:
             why = "I'm still working on it"
+        if home and not home.stack and not why and claimed_mrs and home.mr.ref in claimed_mrs:
+            why = "another issue is already being added to it"
         if not (home and why):
             self._waiting.pop(issue.ref, None)
+            if home and not home.stack and _out_mr is not None:
+                _out_mr.append(home.mr.ref)
             return False
         if self._waiting.get(issue.ref) != why:
             log.info("%s waits for %s: %s", issue.ref, home.mr.ref, why)
@@ -165,6 +177,7 @@ class IssueSource:
 
     def find_work(self, active: set[str], limit: int) -> list[Issue]:
         ready = []
+        claimed_mrs: set[str] = set()
         issues = self.forge.list_assigned_issues()
         try:
             self.auto_retry(issues)
@@ -175,8 +188,10 @@ class IssueSource:
             if not ok:
                 log.debug("Skipping %s: %s", issue.ref, why)
                 continue
-            if self.must_wait(issue, active) or self.over_budget(issue):
+            ext_mr: list[str] = []
+            if self.must_wait(issue, active, claimed_mrs, _out_mr=ext_mr) or self.over_budget(issue):
                 continue
+            claimed_mrs.update(ext_mr)
             ready.append(issue)
             if len(ready) >= limit:
                 break
@@ -189,11 +204,16 @@ class IssueSource:
             try:
                 issue = self.forge.get_issue(info["project_id"], info["iid"])
                 self.forge.update_labels(issue, add=[], remove=[self.cfg.labels.in_progress])
+                self.state.clear_inflight(ref)
                 if self.cfg.agent.post_status_comments:
-                    self.forge.comment(issue, "🔄 The agent restarted while working on this issue; it will be retried.")
-            except Exception:
+                    try:
+                        self.forge.comment(issue, "🔄 The agent restarted while working on this issue; it will be retried.")
+                    except Exception:
+                        log.exception("Could not post recovery comment on %s", ref)
+            except Exception as exc:
+                if getattr(exc, "response_code", None) == 404:
+                    self.state.clear_inflight(ref)
                 log.exception("Could not release claim on %s", ref)
-            self.state.clear_inflight(ref)
 
 
 class DeveloperSource:

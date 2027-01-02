@@ -117,10 +117,36 @@ class GitWorkspace:
     def _write_askpass(helper_dir: Path) -> Path:
         helper_dir.mkdir(parents=True, exist_ok=True)
         path = helper_dir / "git-askpass.sh"
-        if not path.exists() or path.read_text() != _ASKPASS_SCRIPT:
-            path.write_text(_ASKPASS_SCRIPT)
-        path.chmod(stat.S_IRWXU)
+        try:
+            if path.exists() and not path.is_symlink() and path.read_text() == _ASKPASS_SCRIPT:
+                path.chmod(stat.S_IRWXU)
+                return path
+        except OSError:
+            pass
+        tmp = helper_dir / f".git-askpass.{os.getpid()}.{id(helper_dir)}.tmp"
+        tmp.write_text(_ASKPASS_SCRIPT)
+        tmp.chmod(stat.S_IRWXU)
+        os.replace(tmp, path)
         return path
+
+    _UNSAFE_CONFIG_RX = re.compile(
+        r"(?im)^\s*(?:insteadOf|pushInsteadOf|fsmonitor|sshCommand|gitProxy|uploadpack|receivepack|"
+        r"hooksPath|extraHeader|askPass)\s*="
+    )
+
+    def _assert_safe_git_config(self, cwd: Path) -> None:
+        """Refuse authenticated git calls if untrusted repo code tampered with .git/config."""
+        cfg = cwd / ".git" / "config"
+        if cfg.is_symlink():
+            raise GuardrailViolation("Refusing authenticated git operation: .git/config is a symlink")
+        if cfg.is_file():
+            text = cfg.read_text(errors="replace")
+            if m := self._UNSAFE_CONFIG_RX.search(text):
+                raise GuardrailViolation(f"Refusing authenticated git operation: unsafe .git/config entry ({m.group(0).strip()})")
+            if re.search(r'(?im)^\s*\[\s*(?:url|credential|include|includeIf)\b', text):
+                raise GuardrailViolation("Refusing authenticated git operation: untrusted section in .git/config")
+            if re.search(r'(?im)^\s*proxy\s*=', text):
+                raise GuardrailViolation("Refusing authenticated git operation: proxy override in .git/config")
 
     def _env(self, authenticated: bool) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GITLAB_AGENT_GIT_")}
@@ -142,11 +168,19 @@ class GitWorkspace:
         return env
 
     def git(self, *args: str, authenticated: bool = False, cwd: Path | None = None, check: bool = True) -> str:
-        # Disable any credential helper configured on the host so credentials never get cached.
-        cmd = ["git", "-c", "credential.helper=", "-c", "core.hooksPath=.git/hooks", *args]
+        target_cwd = cwd or self.path
+        if authenticated:
+            self._assert_safe_git_config(target_cwd)
+            # Never execute repo-writable hooks (e.g. reference-transaction) with credentials in env;
+            # push guardrails are enforced in Python by verify_before_push() / _assert_agent_branch().
+            hooks_path = "/dev/null"
+        else:
+            hooks_path = ".git/hooks"
+        # Disable any credential helper or fsmonitor configured on the host or repo.
+        cmd = ["git", "-c", "credential.helper=", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={hooks_path}", *args]
         proc = subprocess.run(
             cmd,
-            cwd=str(cwd or self.path),
+            cwd=str(target_cwd),
             env=self._env(authenticated),
             capture_output=True,
             text=True,
@@ -185,6 +219,8 @@ class GitWorkspace:
         hooks = self.path / ".git" / "hooks"
         hooks.mkdir(parents=True, exist_ok=True)
         hook = hooks / "pre-push"
+        if hook.is_symlink():
+            hook.unlink()
         hook.write_text(_READ_ONLY_HOOK if self.read_only else _PRE_PUSH_HOOK.format(prefix=self.branch_prefix))
         hook.chmod(stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP)
 
@@ -224,12 +260,12 @@ class GitWorkspace:
         """Files changed relative to the base commit, including uncommitted/untracked."""
         files: set[str] = set()
         if self.base_sha:
-            out = self.git("diff", "--name-only", self.base_sha)
+            out = self.git("-c", "core.quotePath=false", "diff", "--name-only", self.base_sha)
             files.update(l for l in out.splitlines() if l)
         # (Not `git status --porcelain`: its output is stripped, which would cut the first character off
         # the first entry when it starts with a space.)
-        files.update(l for l in self.git("diff", "--name-only", "HEAD").splitlines() if l)
-        files.update(l for l in self.git("ls-files", "--others", "--exclude-standard").splitlines() if l)
+        files.update(l for l in self.git("-c", "core.quotePath=false", "diff", "--name-only", "HEAD").splitlines() if l)
+        files.update(l for l in self.git("-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard").splitlines() if l)
         return sorted(files)
 
     def changes_against(self, url: str, target_branch: str) -> list[tuple[str, str]] | None:
@@ -238,7 +274,7 @@ class GitWorkspace:
         try:
             self.git("fetch", "--no-tags", url, f"+refs/heads/{target_branch}:refs/agent/target", authenticated=True)
             base = self.git("merge-base", "refs/agent/target", "HEAD")
-            out = self.git("diff", "--name-status", "--no-renames", base, "HEAD")
+            out = self.git("-c", "core.quotePath=false", "diff", "--name-status", "--no-renames", base, "HEAD")
         except GitError:
             return None
         return [tuple(l.split("\t", 1)) for l in out.splitlines() if "\t" in l]  # type: ignore[misc]
@@ -346,6 +382,8 @@ class GitWorkspace:
         """Commit the result on the target; `push` then replaces the branch. The branch's own commits are kept if replaying
         them gives the same files, otherwise the result is one commit. False if nothing of its own is left."""
         old, onto, start = self._rebase
+        if not old or not onto:
+            raise GitError("finish_rebase called without an active rebase")
         resolved = self.merging()
         if resolved:
             self.git("add", "-A")
@@ -366,14 +404,19 @@ class GitWorkspace:
         if not kept:
             self.git("reset", "-q", "--hard", self.git("commit-tree", tree, "-p", onto, "-m", message))
         self.base_sha, self.replaces = onto, old
+        self._rebase = ("", "", "")
         return True
 
     def abort_rebase(self) -> None:
         """Back to the branch as it was before `start_rebase`."""
         old, onto, _start = self._rebase
+        self._rebase = ("", "", "")
         self.abort_merge()
-        self.git("update-ref", "refs/agent/target", onto)
-        self.git("reset", "-q", "--hard", old)
+        if onto:
+            self.git("update-ref", "refs/agent/target", onto)
+        if old:
+            self.git("reset", "-q", "--hard", old)
+            self.git("clean", "-fdq")
 
     def merge_base_with(self, url: str, target_branch: str) -> str | None:
         """The commit this branch forked from `target_branch` (fetched from `url`), or None if unknown."""
@@ -385,16 +428,21 @@ class GitWorkspace:
 
     def changes_since(self, base: str) -> list[tuple[str, str]]:
         """(status, path) of files that differ from `base` in the working tree, including new untracked files."""
-        out = self.git("diff", "--name-status", "--no-renames", base)
+        out = self.git("-c", "core.quotePath=false", "diff", "--name-status", "--no-renames", base)
         changes = [tuple(l.split("\t", 1)) for l in out.splitlines() if "\t" in l]
-        changes += [("A", l) for l in self.git("ls-files", "--others", "--exclude-standard").splitlines() if l]
+        changes += [("A", l) for l in self.git("-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard").splitlines() if l]
         return changes  # type: ignore[return-value]
 
     def read_at(self, ref: str, path: str) -> str | None:
-        try:
-            return self.git("show", f"{ref}:{path}")
-        except GitError:
+        proc = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "show", f"{ref}:{path}"],
+            cwd=str(self.path),
+            env=self._env(False),
+            capture_output=True,
+        )
+        if proc.returncode != 0:
             return None
+        return proc.stdout.decode("utf-8", "replace")
 
     # Set by the worker while a maintainer's permission to adapt existing tests is in force (see test_guard).
     test_permission: Any = None
@@ -420,20 +468,25 @@ class GitWorkspace:
         if not patterns:
             return []
         reverted = []
+        base = self.base_sha or "HEAD"
         for f in self.changed_files():
             if any(fnmatch.fnmatch(f, p) for p in patterns):
                 exists_in_base = (
                     subprocess.run(
-                        ["git", "cat-file", "-e", f"{self.base_sha}:{f}"], cwd=self.path, capture_output=True
+                        ["git", "cat-file", "-e", f"{base}:{f}"], cwd=self.path, capture_output=True
                     ).returncode
                     == 0
                 )
+                target = self.path / f
                 if exists_in_base:
-                    self.git("checkout", self.base_sha or "HEAD", "--", f)
+                    if target.is_dir() and not target.is_symlink():
+                        shutil.rmtree(target)
+                    self.git("checkout", base, "--", f)
                 else:
                     self.git("rm", "-rf", "--cached", "--ignore-unmatch", "--", f)
-                    target = self.path / f
-                    if target.is_file() or target.is_symlink():
+                    if target.is_dir() and not target.is_symlink():
+                        shutil.rmtree(target)
+                    elif target.is_file() or target.is_symlink():
                         target.unlink()
                 reverted.append(f)
         return reverted
@@ -441,7 +494,8 @@ class GitWorkspace:
     def commit_all(self, message: str) -> str | None:
         """Stage and commit everything. Returns new HEAD sha, or None if nothing to commit."""
         self.git("add", "-A")
-        if not self.git("status", "--porcelain"):
+        # Check staged index rather than status --porcelain so dirty submodules don't make git commit fail.
+        if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=self.path, capture_output=True).returncode == 0:
             return None
         self.git("commit", "--no-verify", "-m", message)
         return self.git("rev-parse", "HEAD")
@@ -499,9 +553,14 @@ class GitWorkspace:
         except GitError as exc:
             if force or lease or not rebase_on_reject or not _REJECTED_RX.search(str(exc)):
                 raise
+            prev_head = self.git("rev-parse", "HEAD")
             note = self.rebase_onto_remote(url, self.branch)
-            self.verify_before_push()
-            self.git("push", "--porcelain", url, refspec, authenticated=True)
+            try:
+                self.verify_before_push()
+                self.git("push", "--porcelain", url, refspec, authenticated=True)
+            except Exception:
+                self.git("reset", "-q", "--hard", prev_head, check=False)
+                raise
             self.pushed_sha = self.git("rev-parse", "HEAD")
             log.info("Pushed %s after replaying onto the remote branch (%s)", self.branch, note)
             return note
@@ -513,7 +572,9 @@ class GitWorkspace:
         """Replay local commits that aren't on the remote `branch` onto its current tip."""
         self.git("fetch", "--no-tags", url, f"+refs/heads/{branch}:refs/agent/remote", authenticated=True)
         theirs = self.git("log", "--format=%h %an: %s", "HEAD..refs/agent/remote").splitlines()
-        proc = subprocess.run(["git", "-c", "core.hooksPath=.git/hooks", "rebase", "refs/agent/remote"],
+        has_merges = bool(self.git("rev-list", "--merges", "refs/agent/remote..HEAD", check=False))
+        rebase_args = ["rebase", "--rebase-merges", "refs/agent/remote"] if has_merges else ["rebase", "refs/agent/remote"]
+        proc = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *rebase_args],
                               cwd=self.path, env=self._env(False), capture_output=True, text=True)
         if proc.returncode != 0:
             self.git("rebase", "--abort", check=False)

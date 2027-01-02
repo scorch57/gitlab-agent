@@ -125,24 +125,36 @@ def check_claims(runner: Any, cfg: Any, item: Any, workspace: Path, tasking: Any
                   "item": item.ref, "tags": [cfg.agent.name, role, item.project_path]},
         user=f"{cfg.agent.name}:{item.ref}", nudge=f"Follow the code with the read-only tools, then call `{SUBMIT}`.",
         max_tokens=6000)
+    from ..spending import is_spent
+    total_iterations = 0
+    total_usage: dict[str, int] = {}
     for wait in (*BUSY_WAITS, None):
         loop = runner.run_loop(messages=messages, tools=tools, max_iterations=cfg.review.claim_check_iterations,
                                max_runtime_minutes=15, **common)
-        if loop.status != ERROR or wait is None:
+        total_iterations += loop.iterations
+        for k, n in loop.usage.items():
+            total_usage[k] = total_usage.get(k, 0) + n
+        if loop.status != ERROR or wait is None or is_spent(loop.detail):
             break
         log.info("%s: the model gateway didn't answer the check of the review's claims; trying again in %ds", item.ref, wait)
         time.sleep(wait)
         messages = loop.messages or messages
     if loop.status == STUCK:             # it went round in circles searching; what it read so far is often enough
         first = loop
+        prompt = (f"Stop searching. Call `{SUBMIT}` now with a verdict for every claim, "
+                  "based on the code you have read. Use `unproven` where that isn't enough.")
+        next_msgs = list(first.messages)
+        if next_msgs and next_msgs[-1].get("role") == "user":
+            next_msgs[-1] = {**next_msgs[-1], "content": f"{next_msgs[-1].get('content', '')}\n\n{prompt}"}
+        else:
+            next_msgs.append({"role": "user", "content": prompt})
         loop = runner.run_loop(
-            messages=[*first.messages, {"role": "user", "content": f"Stop searching. Call `{SUBMIT}` now with a verdict for every claim, "
-                                        "based on the code you have read. Use `unproven` where that isn't enough."}],
+            messages=next_msgs,
             tools={SUBMIT: TOOL}, max_iterations=3, max_runtime_minutes=5, **common)
-        loop.iterations += first.iterations
-        for k, n in first.usage.items():
-            loop.usage[k] = loop.usage.get(k, 0) + n
+        total_iterations += loop.iterations
+        for k, n in loop.usage.items():
+            total_usage[k] = total_usage.get(k, 0) + n
     if loop.status != DONE:
         log.warning("%s: the check of the review's claims didn't finish (%s); leaving them as they are", item.ref, loop.detail or loop.status)
-        return [found.get(n, Verdict(OTHER)) for n in range(1, len(claims) + 1)], loop.iterations, loop.usage
-    return [found.get(n, Verdict(UNPROVEN)) for n in range(1, len(claims) + 1)], loop.iterations, loop.usage
+        return [found.get(n, Verdict(OTHER)) for n in range(1, len(claims) + 1)], total_iterations, total_usage
+    return [found.get(n, Verdict(UNPROVEN)) for n in range(1, len(claims) + 1)], total_iterations, total_usage

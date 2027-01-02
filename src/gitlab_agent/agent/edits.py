@@ -43,6 +43,8 @@ def _shift(lines: list[str], by: int, char: str) -> list[str] | None:
 def _reindent(old: list[str], found: list[str], new: list[str]) -> list[str] | None:
     """The new lines, moved from the indentation of `old` to that of the lines found in the file."""
     indents = [(_split(o)[0], _split(f)[0]) for o, f in zip(old, found) if _split(o)[1]]
+    if indents and all(a == b for a, b in indents):
+        return list(new)                                # only blank lines differed in trailing whitespace
     chars = set("".join(a + b for a, b in indents))
     if len(chars) != 1:
         return None                                     # tabs against spaces: no telling how many make a level
@@ -61,6 +63,8 @@ def _reindent(old: list[str], found: list[str], new: list[str]) -> list[str] | N
              for m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks()
              for k in range(m.size) if a[m.a + k]}
     if moved == {0}:                                    # the rest already fits the file
+        if _split(new[0])[1] and _split(new[0])[0] == _split(found[0])[0]:
+            return list(new)                            # new[0] already has the file's indentation
         head = _shift(new[:1], first, char)
         return head and head + new[1:]
     if moved == {-first}:                               # all of it was written to go with the wrong first line
@@ -88,7 +92,9 @@ def indentation_match(text: str, old: str, new: str) -> IndentMatch | None:
         return None                                     # old ends in a newline that the file doesn't have
     fitted = _reindent(want, found, new.split("\n")) if new else [""]
     if fitted is None:
-        n = next(k for k, (w, f) in enumerate(zip(want, found)) if _split(w)[1] and w != f)
+        n = next((k for k, (w, f) in enumerate(zip(want, found)) if _split(w)[1] and w != f), None)
+        if n is None:
+            n = next((k for k, (w, f) in enumerate(zip(want, found)) if w != f), 0)
         return IndentMatch(at + 1, problem=(
             f"Only the indentation is wrong: line {n + 1} of old_string starts with {_describe(want[n])}, but line "
             f"{at + n + 1} of the file starts with {_describe(found[n])}. Fix that in old_string, and indent "

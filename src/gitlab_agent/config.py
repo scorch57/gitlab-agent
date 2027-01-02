@@ -36,7 +36,8 @@ def _lookup_env(name: str) -> str | None:
     file_path = os.environ.get(f"{name}_FILE")
     if file_path:
         try:
-            return Path(file_path).read_text().strip()
+            text = Path(file_path).read_text().strip()
+            return text or None
         except OSError as exc:
             raise ConfigError(f"{name}_FILE points to unreadable file {file_path}: {exc}") from exc
     return None
@@ -144,7 +145,8 @@ class SubmissionSection(BaseModel):
     @field_validator("branch_prefix")
     @classmethod
     def _prefix_ok(cls, v: str) -> str:
-        if not v or not re.fullmatch(r"[A-Za-z0-9._\-/]+", v) or v.startswith("/"):
+        if (not v or not re.fullmatch(r"[A-Za-z0-9._\-/]+", v) or v.startswith(("/", "-", "."))
+                or ".." in v or "//" in v or "/." in v or v.endswith(".lock")):
             raise ValueError("branch_prefix must be a non-empty, ref-safe string such as 'agent/'")
         return v
 
@@ -256,10 +258,10 @@ class RunnerSection(BaseModel):
     # Regexes; a run_command matching any of these is refused. The orchestrator owns all pushes.
     denied_command_patterns: list[str] = Field(
         default_factory=lambda: [
-            r"\bgit\s+push\b",
-            r"\bgit\s+remote\s+(add|set-url|rename)\b",
-            r"\bgit\s+config\b.*\b(credential|url\.|remote\.)",
-            r"/proc/\d+/environ",
+            r"\bgit\b(?:\s+-[A-Za-z]\s+\S+|\s+--[a-z-]+(?:=\S+)?)*\s+push\b",
+            r"\bgit\b(?:\s+-[A-Za-z]\s+\S+|\s+--[a-z-]+(?:=\S+)?)*\s+remote\s+(add|set-url|rename)\b",
+            r"\bgit\b(?:\s+-[A-Za-z]\s+\S+|\s+--[a-z-]+(?:=\S+)?)*\s+config\b.*\b(credential|url\.|remote\.|hooksPath|fsmonitor|sshCommand|proxy)",
+            r"/proc/[^\s/]+/environ\b",
             r"/proc/self/environ",
         ]
     )
@@ -689,6 +691,14 @@ class LoggingSection(BaseModel):
     level: str = "INFO"
     format: Literal["text", "json"] = "text"
 
+    @field_validator("level")
+    @classmethod
+    def _level_ok(cls, v: str) -> str:
+        up = v.strip().upper()
+        if up not in ("DEBUG", "INFO", "WARNING", "WARN", "ERROR", "CRITICAL"):
+            raise ValueError(f"logging.level must be a valid log level, got {v!r}")
+        return up
+
 
 class ModelSelectionSection(BaseModel):
     """Choose the model per step from what the gateway offers (README "Choosing models automatically")."""
@@ -745,7 +755,10 @@ def load_config(path: str | os.PathLike[str] | None = None) -> Config:
     path = Path(path or os.environ.get("GITLAB_AGENT_CONFIG") or DEFAULT_CONFIG_PATH)
     if not path.exists():
         raise ConfigError(f"Config file not found: {path}")
-    raw = yaml.safe_load(path.read_text()) or {}
+    try:
+        raw = yaml.safe_load(path.read_text()) or {}
+    except (OSError, yaml.YAMLError) as exc:
+        raise ConfigError(f"Could not read config file {path}: {exc}") from exc
     if not isinstance(raw, dict):
         raise ConfigError(f"Config file {path} must contain a mapping at the top level")
     try:

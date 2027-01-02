@@ -40,13 +40,19 @@ class ParsedDiff:
     files: list[FileDiff]
 
     def file(self, path: str) -> FileDiff | None:
-        path = normalize_path(path)
-        return next((f for f in self.files if path in (f.new_path, f.old_path)), None)
+        exact = path.strip().removeprefix("./").lstrip("/")
+        hit = next((f for f in self.files if exact in (f.new_path, f.old_path)), None)
+        if hit is not None:
+            return hit
+        norm = normalize_path(path)
+        return next((f for f in self.files if norm in (f.new_path, f.old_path)), None)
 
     def position(self, path: str, line: int, diff_refs: dict[str, str] | None) -> dict[str, Any] | None:
         """GitLab discussion position for a comment on ``path:line`` (new-file numbering), or None."""
         f = self.file(path)
-        if not f or not diff_refs or f.status in ("deleted", "binary") or line not in f.new_lines:
+        if not f or not diff_refs or not all(diff_refs.get(k) for k in ("base_sha", "start_sha", "head_sha")):
+            return None
+        if f.status in ("deleted", "binary") or line not in f.new_lines:
             return None
         pos: dict[str, Any] = {
             "position_type": "text",
@@ -107,7 +113,8 @@ def parse_diff(text: str) -> ParsedDiff:
             elif raw.startswith("rename to "):
                 cur.new_path = raw[len("rename to "):]
             elif raw.startswith("Binary files "):
-                cur.status = "binary"
+                if cur.status != "deleted":
+                    cur.status = "binary"
             elif raw.startswith("--- ") and raw[4:] != "/dev/null":
                 cur.old_path = _strip_prefix(raw[4:])
             elif raw.startswith("+++ ") and raw[4:] != "/dev/null":

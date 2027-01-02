@@ -65,7 +65,7 @@ class ReviewSource:
 
         Cheap when nothing changed: a merge request's discussions are only loaded when its `updated_at` moved.
         """
-        L = self.cfg.learning
+        L, rv, sel = self.cfg.learning, self.cfg.review, self.cfg.selection
         llm = getattr(self, "llm", None)
         if not (L.enabled and llm is not None):
             return 0
@@ -74,13 +74,21 @@ class ReviewSource:
         for mr in summaries:
             if done >= L.max_reflections_per_poll:
                 break
-            if mr.author_id == me.id or self.cfg.labels.human_override in mr.labels:
+            labels = set(mr.labels)
+            if (mr.author_id == me.id or mr.author_username in rv.skip_authors
+                    or (rv.skip_drafts and mr.draft) or self.cfg.labels.human_override in labels
+                    or any(l not in labels for l in sel.required_labels)
+                    or any(l in labels for l in sel.exclude_labels)):
                 continue
             key = f"reviewer:{mr.ref}"
             seen = store.seen(key) or {}
             if seen.get("updated_at") == mr.updated_at:
                 continue
-            discussions = self.forge.list_mr_discussions(mr)
+            try:
+                discussions = self.forge.list_mr_discussions(mr)
+            except Exception:
+                log.warning("Could not load discussions of %s for reflection", mr.ref, exc_info=True)
+                continue
             notes = [n for d in discussions for n in d.notes]
             if not any(n.author_username == me.username and MARKER_RX.search(n.body) for n in notes):
                 continue                       # not reviewed yet: nothing to compare with
@@ -99,13 +107,17 @@ class ReviewSource:
                     pos = first.position or {}
                     where = f" on `{pos.get('new_path')}:{pos.get('new_line')}`" if pos.get("new_path") else ""
                     human.append(f"@{first.author_username}{where}: {first.body.strip()}")
-            store.set_seen(key, {"updated_at": mr.updated_at, "upto": max([upto] + [n.id for n in notes])})
+            next_seen = {"updated_at": mr.updated_at, "upto": max([upto] + [n.id for n in notes])}
             if not human:
+                store.set_seen(key, next_seen)
                 continue
             context = (f"Merge request {mr.ref}: {mr.title}\n\nThe automated reviewer's own findings on it:\n"
                        + ("\n".join(own) or "(none: it found nothing to raise)"))
-            Reflector(self.cfg, llm, store).reflect("reviewer", mr.project_path, human, context, source=mr.ref)
-            done += 1
+            reflector = Reflector(self.cfg, llm, store)
+            reflector.reflect("reviewer", mr.project_path, human, context, source=mr.ref)
+            if reflector.last_ok:
+                store.set_seen(key, next_seen)
+                done += 1
         return done
 
     def _pipeline_skip(self, mr: MergeRequest) -> str | None:
@@ -132,14 +144,19 @@ class ReviewSource:
             if why:
                 log.debug("Skipping %s: %s", summary.ref, why)
                 continue
-            mr = self.forge.get_merge_request(summary.project_id, summary.iid)  # pipeline + diff refs
-            why = self._pipeline_skip(mr)
-            if not why and (not mr.diff_refs or mr.diff_refs.get("head_sha") != mr.sha):
-                why = "diff not ready"
-            if why:
-                log.debug("Skipping %s: %s", mr.ref, why)
+            try:
+                mr = self.forge.get_merge_request(summary.project_id, summary.iid)  # pipeline + diff refs
+                why = self._pipeline_skip(mr)
+                if not why and (not mr.diff_refs or not mr.diff_refs.get("base_sha")
+                                or not mr.diff_refs.get("start_sha") or mr.diff_refs.get("head_sha") != mr.sha):
+                    why = "diff not ready"
+                if why:
+                    log.debug("Skipping %s: %s", mr.ref, why)
+                    continue
+                mr.notes = self.forge.load_mr_notes(mr)
+            except Exception:
+                log.exception("Could not inspect %s for review", summary.ref)
                 continue
-            mr.notes = self.forge.load_mr_notes(mr)
             if any(n.author_username == me.username and (m := MARKER_RX.search(n.body)) and m.group(1) == mr.sha
                    for n in mr.notes):
                 self.state.set_reviewed(mr.ref, mr.sha)

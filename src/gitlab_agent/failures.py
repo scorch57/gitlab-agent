@@ -131,26 +131,43 @@ class FailureRecord:
     pending_retry: bool = False                          # set when we remove the label ourselves
 
 
+_FAILURE_LOCKS: dict[Path, threading.Lock] = {}
+_FAILURE_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(path: Path) -> threading.Lock:
+    key = path.resolve()
+    with _FAILURE_LOCKS_GUARD:
+        lock = _FAILURE_LOCKS.get(key)
+        if lock is None:
+            lock = _FAILURE_LOCKS[key] = threading.Lock()
+        return lock
+
+
 class FailureLog:
     def __init__(self, state_dir: Path):
         self.path = Path(state_dir) / "failures.json"
-        self._lock = threading.Lock()
+        self._lock = _lock_for(self.path)
 
     def _read(self) -> dict[str, Any]:
         try:
-            return json.loads(self.path.read_text())
+            data = json.loads(self.path.read_text())
+            return data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             return {}
 
     def _write(self, data: dict[str, Any]) -> None:
+        import os
+
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
+        tmp = self.path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(data, indent=2))
         tmp.replace(self.path)
 
     def get(self, ref: str) -> FailureRecord | None:
-        raw = self._read().get(ref)
-        return FailureRecord(**raw) if raw else None
+        with self._lock:
+            raw = self._read().get(ref)
+        return FailureRecord(**raw) if isinstance(raw, dict) else None
 
     def put(self, ref: str, rec: FailureRecord) -> None:
         with self._lock:

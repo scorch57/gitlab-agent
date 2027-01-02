@@ -47,6 +47,8 @@ class SplitPlan:
     created: str = ""
     deliver: str = "stacked"       # "stacked" (a merge request per part) or "commits" (one branch, a commit per part)
     done: list[int] = field(default_factory=list)   # commits: parts already committed and pushed
+    extend_mr: int | None = None                    # commits: MR iid if parts were staged for _extend
+    cacheable: bool = True
 
     def outline(self, current: int | None = None) -> str:
         return "\n".join(f"{i}. {'**' if i == current else ''}{p.title}{'** ← this part' if i == current else ''}"
@@ -94,14 +96,23 @@ class SplitStore:
             data = json.loads(self._path(key).read_text())
         except (OSError, ValueError):
             return None
+        if not isinstance(data, dict):
+            return None
         return SplitPlan(split=bool(data.get("split")), parts=[Part(**p) for p in data.get("parts") or []],
                          probability=data.get("probability"), source=data.get("source", ""),
                          created=data.get("created", ""), deliver=data.get("deliver", "stacked"),
-                         done=[int(k) for k in data.get("done") or []])
+                         done=[int(k) for k in data.get("done") or []],
+                         extend_mr=int(data["extend_mr"]) if data.get("extend_mr") is not None else None)
 
     def save(self, key: str, plan: SplitPlan) -> None:
+        import os
         self.dir.mkdir(parents=True, exist_ok=True)
-        self._path(key).write_text(json.dumps(asdict(plan), indent=2))
+        path = self._path(key)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        payload = asdict(plan)
+        payload.pop("cacheable", None)
+        tmp.write_text(json.dumps(payload, indent=2))
+        tmp.replace(path)
 
     def clear(self, key: str) -> None:
         self._path(key).unlink(missing_ok=True)
@@ -134,20 +145,21 @@ def decide_split(cfg: Any, decider: Decider, llm: Any, issue: Any, gate: Any = N
     if forced:            # it used a whole budget cycle without getting finished (spending.py): no need to ask
         parts = plan_parts(cfg, llm, text, gate.max_parts, tokens=tokens, deliver=deliver)
         return SplitPlan(len(parts) > 1, parts=parts if len(parts) > 1 else [], created=now, deliver=deliver,
-                         source="it needs more than one budget cycle")
+                         source="it needs more than one budget cycle", cacheable=len(parts) > 1)
     if len(f"{issue.title}\n{issue.description or ''}") < gate.min_issue_chars:
         return SplitPlan(False, source="too short to split", created=now)
     result = decider.ask(text, [customized(SPLIT_QUESTION, gate)], purpose="developer.split", ref=issue.ref)
     a = result.get("should_split") if result else None
     if a is None or a.probability is None:
         why = result.why("should_split") if result else "nothing answered"
-        return SplitPlan(False, source=f"no usable answer from the split check: {why}", created=now)
+        return SplitPlan(False, source=f"no usable answer from the split check: {why}", created=now,
+                         cacheable=result is not None)
     if a.probability < gate.threshold:
         return SplitPlan(False, probability=a.probability, source=result.note(), created=now)
     parts = plan_parts(cfg, llm, text, gate.max_parts, tokens=tokens, deliver=deliver)
     if len(parts) < 2:
         log.info("%s: the split check said split (%.0f%%) but no usable plan came back", issue.ref, a.probability * 100)
-        return SplitPlan(False, probability=a.probability, source="no usable split plan", created=now)
+        return SplitPlan(False, probability=a.probability, source="no usable split plan", created=now, cacheable=False)
     return SplitPlan(True, parts=parts, probability=a.probability, source=result.note(), created=now, deliver=deliver)
 
 

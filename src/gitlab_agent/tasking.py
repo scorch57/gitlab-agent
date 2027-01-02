@@ -37,8 +37,6 @@ from typing import Any
 
 import yaml
 
-from .forge.base import Issue
-
 log = logging.getLogger(__name__)
 
 _TOOL_NAME_RX = re.compile(r"[^a-zA-Z0-9_]+")
@@ -114,7 +112,8 @@ class TaskingContext:
 def _script_description(path: Path) -> tuple[str, int | None]:
     sidecar = next((path.with_name(path.name + ext) for ext in (".yaml", ".yml") if path.with_name(path.name + ext).exists()), None)
     if sidecar:
-        meta = yaml.safe_load(sidecar.read_text()) or {}
+        loaded = yaml.safe_load(sidecar.read_text())
+        meta = loaded if isinstance(loaded, dict) else {}
         return str(meta.get("description", f"Run {path.name}")), meta.get("timeout")
     desc_lines = []
     try:
@@ -150,7 +149,12 @@ def _load_layer(name: str, path: Path) -> TaskingLayer | None:
         layer.tool_files = sorted(p for p in tools.glob("*.py") if not p.name.startswith("_"))
     cfg = path / "config.yaml"
     if cfg.is_file():
-        data = yaml.safe_load(cfg.read_text()) or {}
+        loaded = yaml.safe_load(cfg.read_text())
+        if loaded is not None and not isinstance(loaded, dict):
+            log.warning("Ignoring non-mapping YAML in %s", cfg)
+            data: dict[str, Any] = {}
+        else:
+            data = loaded or {}
         unknown = set(data) - _ALLOWED_OVERRIDES
         if unknown:
             log.warning("Ignoring unknown keys %s in %s", sorted(unknown), cfg)
@@ -164,7 +168,7 @@ def resolve_tasking(
     repo_dir: Path | None = None,
     repo_instruction_files: list[str] | None = None,
 ) -> TaskingContext:
-    tasking_dir = Path(tasking_dir)
+    tasking_dir = Path(tasking_dir).resolve()
     project = project_dir_name(issue.project_path)
     candidates: list[tuple[str, Path]] = [
         ("global", tasking_dir / "global"),
@@ -184,10 +188,21 @@ def resolve_tasking(
 
     repo_instructions: list[tuple[str, str]] = []
     if repo_dir and repo_instruction_files:
+        root = Path(repo_dir).resolve()
         for rel in repo_instruction_files:
-            f = Path(repo_dir) / rel
-            if f.is_file():
-                repo_instructions.append((rel, f.read_text(errors="replace").strip()))
+            raw = root / rel
+            if raw.is_symlink():
+                log.warning("Ignoring symlinked repo instruction file: %s", rel)
+                continue
+            try:
+                f = raw.resolve()
+                rel_parts = f.relative_to(root).parts
+            except (OSError, ValueError):
+                log.warning("Ignoring repo instruction file outside repository: %s", rel)
+                continue
+            if (rel_parts and rel_parts[0] == ".git") or not f.is_file():
+                continue
+            repo_instructions.append((rel, f.read_text(errors="replace").strip()))
 
     ctx = TaskingContext(layers=layers, repo_instructions=repo_instructions)
     for layer in layers:
@@ -206,7 +221,14 @@ def resolve_tasking(
             ctx.max_verify_attempts = int(o["max_verify_attempts"])
         if "split" in o:
             v = o["split"]
-            ctx.split.update({"enabled": bool(v)} if isinstance(v, bool) else dict(v or {}))
+            if isinstance(v, bool):
+                ctx.split["enabled"] = v
+            elif isinstance(v, dict):
+                for sk, sv in v.items():
+                    if sk == "criteria" and isinstance(sv, dict) and isinstance(ctx.split.get("criteria"), dict):
+                        ctx.split["criteria"] = {**ctx.split["criteria"], **sv}
+                    else:
+                        ctx.split[sk] = sv
         ctx.disabled_tools |= set(o.get("disabled_tools") or [])
         ctx.env.update({str(k): str(v) for k, v in (o.get("env") or {}).items()})
         ctx.setup += [str(c) for c in (o.get("setup") or [])]

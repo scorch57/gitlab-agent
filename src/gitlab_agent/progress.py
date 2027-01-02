@@ -146,7 +146,13 @@ class ProgressKeeper:
             gw.restore_protected_tests(tests_base, self.test_patterns, additive=self.additive_tests)
         except Exception:
             log.warning("Could not restore protected tests before saving progress", exc_info=True)
+        attempt_base = gw.pushed_sha or gw.base_sha
         for v in gw.protected_test_changes(tests_base, self.test_patterns, additive=self.additive_tests):
+            if attempt_base and attempt_base != tests_base:
+                gw.git("checkout", attempt_base, "--", v.path, check=False)
+                if not any(o.path == v.path for o in gw.protected_test_changes(
+                        tests_base, self.test_patterns, additive=self.additive_tests)):
+                    continue
             gw.git("checkout", tests_base, "--", v.path, check=False)     # what can't be repaired in place
 
     def _paths(self, key: str) -> tuple[Path, Path]:
@@ -307,9 +313,17 @@ def salvage(cfg: Any, forge: Any, state: Any) -> int:
     if not entries:
         return 0
     keeper = ProgressKeeper.from_config(cfg)
+    ws_root = Path(cfg.agent.workspace_dir).resolve()
     count = 0
     for key, info in entries.items():
-        path = Path(info.get("path", ""))
+        if not isinstance(info, dict):
+            state.unregister_workspace(key)
+            continue
+        raw_path = str(info.get("path") or "").strip()
+        if not raw_path:
+            state.unregister_workspace(key)
+            continue
+        path = Path(raw_path)
         try:
             if cfg.runner.save_progress_on_failure and info.get("base") and (path / ".git").exists():
                 me = forge.whoami()
@@ -322,6 +336,13 @@ def salvage(cfg: Any, forge: Any, state: Any) -> int:
                                   ssl_verify=cfg.gitlab.ssl_verify)
                 gw.base_sha, gw.pushed_sha = info["base"], info.get("pushed")
                 gw.tests_base = info.get("tests_base")   # type: ignore[attr-defined]
+                if info.get("kind") != "mr" and info.get("project_id") and info.get("iid"):
+                    try:
+                        from .test_permission import current_permission
+                        issue_obj = forge.get_issue(info["project_id"], info["iid"])
+                        gw.test_permission = current_permission(forge, issue_obj, cfg.labels.allow_test_changes)
+                    except Exception:
+                        pass
                 saved = keeper.save(gw, key=info["progress_key"], push_url=info.get("url"), branch=info["wip"],
                                     reason="the agent restarted in the middle of the task")
                 if saved:
@@ -332,7 +353,11 @@ def salvage(cfg: Any, forge: Any, state: Any) -> int:
                     else:
                         forge.comment(forge.get_issue(info["project_id"], info["iid"]), body)
             if path.exists() and not cfg.runner.keep_workspaces:
-                shutil.rmtree(path, ignore_errors=True)
+                resolved = path.resolve()
+                if resolved != ws_root and ws_root in resolved.parents:
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    log.warning("Refusing to remove workspace path outside workspace_dir: %s", path)
         except Exception:
             log.exception("Could not save the unfinished work left in %s", path)
         state.unregister_workspace(key)

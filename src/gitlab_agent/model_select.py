@@ -140,7 +140,10 @@ def _as_list(v: Any) -> list[str]:
         return []
     if isinstance(v, str):
         return [x.strip() for x in v.split(",") if x.strip()]
-    return [str(x).strip() for x in v if str(x).strip()]
+    if isinstance(v, (list, tuple, set)):
+        return [str(x).strip() for x in v if str(x).strip()]
+    s = str(v).strip()
+    return [s] if s else []
 
 
 def _int(v: Any) -> int | None:
@@ -200,14 +203,16 @@ def load_rules(path: Path) -> Rules:
 class Gateway:
     """The few read-only GETs the catalog needs, with the gateway's key."""
 
-    def __init__(self, base_url: str, api_key: str, timeout: float = 15.0):
+    def __init__(self, base_url: str, api_key: str, timeout: float = 15.0, extra_headers: dict[str, str] | None = None):
         self.base = base_url.rstrip("/")
         self.root = self.base[:-3] if self.base.endswith("/v1") else self.base
         self.key = api_key
         self.timeout = timeout
+        self.extra_headers = dict(extra_headers or {})
 
     def get(self, url: str) -> Any:
-        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {self.key}", "Accept": "application/json"})
+        headers = {**self.extra_headers, "Authorization": f"Bearer {self.key}", "Accept": "application/json"}
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:   # noqa: S310 (configured gateway URL)
             return json.loads(resp.read().decode() or "null")
 
@@ -232,10 +237,14 @@ def fetch_catalog(gw: Gateway, use_info: bool = True) -> tuple[dict[str, ModelIn
     def entry(name: str) -> ModelInfo:
         return cat.setdefault(name, ModelInfo(name))
 
+    def _rows(data: Any) -> list[dict[str, Any]]:
+        rows = data.get("data") if isinstance(data, dict) else None
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
     data, why = gw.first(f"{gw.base}/models")
     if data is None:
         notes.append(f"model list: {why}")
-    for m in (data or {}).get("data", []) if isinstance(data, dict) else []:
+    for m in _rows(data):
         if m.get("id"):
             entry(str(m["id"])).sources.append("models")
     if not use_info:
@@ -244,7 +253,7 @@ def fetch_catalog(gw: Gateway, use_info: bool = True) -> tuple[dict[str, ModelIn
     data, why = gw.first(f"{gw.root}/model_group/info", f"{gw.base}/model_group/info")
     if data is None:
         notes.append(f"model_group/info: {why}")
-    for g in (data or {}).get("data", []) if isinstance(data, dict) else []:
+    for g in _rows(data):
         name = g.get("model_group")
         if not name:
             continue
@@ -260,7 +269,7 @@ def fetch_catalog(gw: Gateway, use_info: bool = True) -> tuple[dict[str, ModelIn
     data, why = gw.first(f"{gw.root}/model/info", f"{gw.base}/model/info")
     if data is None:
         notes.append(f"model/info: {why}")
-    for d in (data or {}).get("data", []) if isinstance(data, dict) else []:
+    for d in _rows(data):
         name, info = d.get("model_name"), d.get("model_info") or {}
         if not name:
             continue
@@ -307,8 +316,11 @@ class ModelSelector:
         self.cfg = cfg
         self.ms = cfg.model_selection
         self.llm = llm
-        self.gateway = gateway or Gateway(cfg.llm.base_url, cfg.llm.api_key.get_secret_value())
-        self._lock = threading.Lock()
+        self.gateway = gateway or Gateway(
+            cfg.llm.base_url, cfg.llm.api_key.get_secret_value(),
+            extra_headers=getattr(cfg.llm, "extra_headers", None),
+        )
+        self._lock = threading.RLock()
         self._fetched = 0.0
         self._raw: dict[str, ModelInfo] = {}
         self.notes: list[str] = []
@@ -326,10 +338,14 @@ class ModelSelector:
             client = getattr(self.llm, "client", None)
             if client is not None and hasattr(client, "with_options"):
                 from .llm import LLMClient
-                self._probe_llm = LLMClient(self.llm.cfg, client.with_options(
+                probe = LLMClient(self.llm.cfg, client.with_options(
                     timeout=self.ms.probe_timeout_seconds, max_retries=0))
+                probe.spending = getattr(self.llm, "spending", None)
+                self._probe_llm = probe
             else:
                 self._probe_llm = self.llm
+        elif getattr(self.llm, "spending", None) is not None and getattr(self._probe_llm, "spending", None) is None:
+            self._probe_llm.spending = self.llm.spending
         return self._probe_llm
 
     @property
@@ -339,11 +355,15 @@ class ModelSelector:
 
     # ------------------------------------------------------------------ catalog
     def rules(self) -> Rules:
-        path = self.rules_path
-        mtime = path.stat().st_mtime if path.is_file() else None
-        if mtime != self._rules_mtime:
-            self._rules, self._rules_mtime = load_rules(path), mtime
-        return self._rules
+        with self._lock:
+            path = self.rules_path
+            try:
+                mtime: float | None = path.stat().st_mtime if path.is_file() else None
+            except OSError:
+                mtime = None
+            if mtime != self._rules_mtime:
+                self._rules, self._rules_mtime = load_rules(path), mtime
+            return self._rules
 
     def catalog(self, refresh: bool = False) -> dict[str, ModelInfo]:
         with self._lock:
@@ -375,13 +395,16 @@ class ModelSelector:
                 return hit[1], hit[2]
         if self.llm is None:
             return True, "not probed"
+        from .spending import is_spent
         from .toolcheck import probe_tool_call
         p = probe_tool_call(self.probe_llm, name, self.cfg.runner.parse_text_tool_calls)
         ok = p.works
         why = "tool call works" if p.status == "ok" else ("tool calls only as text" if ok else
                                                            f"probe failed: {p.detail[:160]}")
-        with self._lock:
-            self._probes[name] = (now, ok, why)
+        # Never poison the probe cache with a temporary budget-exhausted refusal.
+        if ok or not is_spent(p.detail):
+            with self._lock:
+                self._probes[name] = (now, ok, why)
         return ok, why
 
     # ------------------------------------------------------------------ choosing

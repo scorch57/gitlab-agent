@@ -23,8 +23,10 @@ The signals, checked in order (``grouping.mode``):
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
+import threading
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Iterable
@@ -35,8 +37,9 @@ from .llm import LLMClient
 
 log = logging.getLogger(__name__)
 
-LINKED_ISSUE_RX = re.compile(r"(?:Closes|Fixes|Resolves|Refs)\s+([\w.\-/]+)?#(\d+)", re.I)
+LINKED_ISSUE_RX = re.compile(r"(?:Closes|Fixes|Resolves|Refs|Part\s+of)\s+([\w.\-/]+)?#(\d+)", re.I)
 _CONFIDENCE = {"low": 0, "medium": 1, "high": 2}
+_MAX_DECIDED_CACHE = 200
 
 GROUPING_SYSTEM = """\
 You manage a software developer's work queue. A new issue has been assigned. Decide whether it should be \
@@ -129,7 +132,7 @@ def not_ready(cfg: Config, mr: MergeRequest) -> str:
             age = (datetime.now(timezone.utc) - changed).total_seconds()
         except (ValueError, TypeError):
             return ""
-        return "its pipeline hasn't started yet" if 0 <= age < _PIPELINE_GRACE_SECONDS else ""
+        return "its pipeline hasn't started yet" if -300 <= age < _PIPELINE_GRACE_SECONDS else ""
     if p.status in BUSY_PIPELINE_STATUSES:
         return f"its pipeline #{p.id} is still {p.status.replace('_', ' ')}"
     if p.status in ("failed", "canceled") and cfg.grouping.skip_failed_pipelines:
@@ -175,8 +178,15 @@ class IssueGrouper:
         self.cfg = config
         self.forge = forge
         self.llm = llm
+        self._lock = threading.Lock()
         # What the model decided, per issue text and set of merge requests: a waiting issue is looked at every poll.
         self._decided: dict[Any, tuple[int, bool, str] | None] = {}
+
+    def _cache_put(self, key: Any, value: tuple[int, bool, str] | None) -> None:
+        with self._lock:
+            self._decided[key] = value
+            while len(self._decided) > _MAX_DECIDED_CACHE:
+                self._decided.pop(next(iter(self._decided)))
 
     # ------------------------------------------------------------------ candidates
     def _issues_of(self, mr: MergeRequest) -> list[Issue]:
@@ -274,10 +284,13 @@ class IssueGrouper:
         G, stacking = self.cfg.grouping, stacking_on(self.cfg)
         if self.llm is None:
             return None
-        key = (issue.ref, issue.title, issue.description,
+        text_hash = hashlib.sha256(f"{issue.title}\0{issue.description or ''}".encode()).hexdigest()
+        key = (issue.ref, text_hash,
                tuple((mr.iid, tuple(i.iid for i in issues)) for mr, issues in cands))
-        if key in self._decided:
-            decided = self._decided[key]
+        with self._lock:
+            cached = key in self._decided
+            decided = self._decided.get(key)
+        if cached:
             if decided is None:
                 return None
             mr, issues = next(c for c in cands if c[0].iid == decided[0])
@@ -298,10 +311,10 @@ class IssueGrouper:
         except Exception:
             log.exception("Grouping check for %s failed; starting a new branch", issue.ref)
             return None
-        self._decided[key] = None
         args = self._choice(turn)
         if args is None:
             log.info("Grouping check for %s gave no usable answer; starting a new branch", issue.ref)
+            self._cache_put(key, None)
             return None
         try:
             pick = int(str(args.get("merge_request") or 0).strip().lstrip("!"))
@@ -314,16 +327,18 @@ class IssueGrouper:
             if pick:
                 log.warning("Grouping check for %s named !%d, which isn't one of the choices", issue.ref, pick)
             log.info("Grouping: %s gets its own branch (%s)", issue.ref, reason)
+            self._cache_put(key, None)
             return None
         if _CONFIDENCE.get(confidence, 0) < _CONFIDENCE[G.min_confidence]:
             log.info("Grouping: %s might belong with %s, but confidence is only %s (%s)", issue.ref,
                      chosen[0].ref, confidence, reason)
+            self._cache_put(key, None)
             return None
         mr, issues = chosen
         stack = stacking and str(args.get("how") or "").strip().lower() == "stack"
         log.info("Grouping: %s %s %s (%s)", "stacking" if stack else "adding", issue.ref,
                  f"on {mr.ref}" if stack else f"to {mr.ref}", reason)
-        self._decided[key] = (mr.iid, stack, reason)
+        self._cache_put(key, (mr.iid, stack, reason))
         return Home(mr, issues, reason, "model", stack=stack)
 
     @staticmethod

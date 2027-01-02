@@ -100,8 +100,13 @@ def check_evidence(evidence: Any, root: Path, max_items: int = 5) -> tuple[bool,
             continue
         path = _LINE_SUFFIX_RX.sub("", str(item.get("path") or "").strip()).removeprefix("./")
         quote = _norm(str(item.get("text") or ""))
-        target = (root / path).resolve()
-        if not path or root not in target.parents:
+        try:
+            target = (root / path).resolve() if path else root
+            rel_parts = target.relative_to(root).parts
+        except (OSError, ValueError):
+            problems.append(f"`{path or '?'}` is not a file in the repository")
+            continue
+        if not path or root not in target.parents or (rel_parts and rel_parts[0] == ".git"):
             problems.append(f"`{path or '?'}` is not a file in the repository")
         elif not target.is_file():
             problems.append(f"`{path}` does not exist on this branch")

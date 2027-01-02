@@ -127,7 +127,7 @@ def build_input(title: str, description: str, issues: list[Issue]) -> str:
 
 def _arguments(turn: Any, tool: str = "report_overlap") -> dict[str, Any] | None:
     for call in turn.tool_calls or []:
-        if call.name == tool and isinstance(call.arguments, dict) and call.arguments:
+        if call.name == tool and not getattr(call, "parse_error", None) and isinstance(call.arguments, dict) and call.arguments:
             return call.arguments
     from ..agent.loop import parse_text_tool_calls  # models that write the call as text
     calls = parse_text_tool_calls(turn.content or "", {tool})
@@ -175,21 +175,24 @@ class DuplicateCheck:
         if args is None:
             raise NoAnswer("the model did not answer the question")
         relation = str(args.get("relation") or "").strip().lower()
+        if relation not in ("different", "covered", "overlaps"):
+            raise NoAnswer(f"unknown relation {relation!r}")
+        issue = None
+        if relation != "different":
+            try:
+                iid = int(str(args.get("issue") or "").strip().lstrip("#"))
+            except ValueError:
+                iid = 0
+            issue = next((i for i in issues if i.iid == iid), None)
+            if issue is None:
+                raise NoAnswer(f"it named #{iid}, which is not one of the issues")
         named = args.get("builds_on")
         known = {str(i.iid) for i in issues if i.state == "opened"}
-        self.needs = sorted({*self.needs, *(int(n) for n in (str(x).strip().lstrip("#") for x in named) if n in known)}
-                            if isinstance(named, list) else self.needs)
+        if isinstance(named, list):
+            self.needs = sorted({*self.needs, *(int(n) for n in (str(x).strip().lstrip("#") for x in named) if n in known)})
         if relation == "different":
             return None
-        if relation not in ("covered", "overlaps"):
-            raise NoAnswer(f"unknown relation {relation!r}")
-        try:
-            iid = int(str(args.get("issue")).lstrip("#"))
-        except ValueError:
-            iid = 0
-        issue = next((i for i in issues if i.iid == iid), None)
-        if issue is None:
-            raise NoAnswer(f"it named #{iid}, which is not one of the issues")
+        assert issue is not None
         return Match(issue, relation, _clip(str(args.get("reason") or ""), 400) or "it asks for the same work")
 
 
@@ -262,10 +265,10 @@ class DuplicateReview:
 
 
 def linked_mr(iid: int, mrs: list[MergeRequest]) -> MergeRequest | None:
-    """The merge request that works on issue ``iid``, by its branch name or description."""
+    """The merge request that works on issue ``iid``, by its branch name or closing/ref link."""
+    from ..grouping import implements
     branch = re.compile(rf"(?:^|/)(?:wip/issue-)?{iid}(?:-|$)")
-    ref = re.compile(rf"(?<![\w/])#{iid}(?!\d)")
-    return next((mr for mr in mrs if branch.search(mr.source_branch or "") or ref.search(mr.description or "")), None)
+    return next((mr for mr in mrs if branch.search(mr.source_branch or "") or iid in implements(mr)), None)
 
 
 def find_reviews(cfg: Config, store: ManagerState, goals: list[Goal], issues: list[Issue]) -> list[DuplicateReview]:

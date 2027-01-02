@@ -25,7 +25,8 @@ def permission_reviewers(cfg: Config, forge: Any, project_id: int | str) -> tupl
     try:
         if m.test_permission_reviewers:
             names = [u.lstrip("@") for u in m.test_permission_reviewers]
-            return forge.user_ids(names), names
+            ids = forge.user_ids(names)
+            return (ids, names) if ids else ([], [])
         me = forge.whoami().username.lower()
         found = [(i, n) for i, n in forge.project_maintainers(project_id) if n.lower() not in skip | {me}]
     except Exception:
@@ -66,6 +67,8 @@ class ManagerSource:
             if self.cfg.labels.human_override in issue.labels:
                 continue
             deps = depends_on(issue)
+            if not deps:
+                continue
             waiting = [d for d in deps if d in by_iid and by_iid[d].state != "closed"]
             base = None
             if waiting:
@@ -106,7 +109,7 @@ class ManagerSource:
     def _developer_mrs(self, project_id: int) -> list[MergeRequest]:
         """The project's open merge requests that a developer agent could stack on: its own."""
         team = {u.lstrip("@").lower() for u in self.cfg.manager.assign_to}
-        return [mr for mr in self.forge.list_open_merge_requests()
+        return [mr for mr in self.forge.list_open_merge_requests(project=project_id)
                 if mr.project_id == project_id and mr.author_username.lower() in team
                 and mr.source_branch.startswith(self.cfg.submission.branch_prefix)]
 
@@ -135,6 +138,7 @@ class ManagerSource:
         ready: list[Goal] = []
         questions: list[Question] = []
         reviews: list[DuplicateReview] = []
+        me = self.forge.whoami().username
         t = now()
         for project in self.cfg.manager.projects:
             try:
@@ -157,12 +161,12 @@ class ManagerSource:
             for goal in goals:
                 if goal.ref in active:
                     continue
-                status = next((i for i in issues if goal.is_status_issue(i)), None)
+                status = next((i for i in issues if goal.is_status_issue(i, me)), None)
                 if status and self.cfg.labels.human_override in status.labels:
                     log.info("%s: paused (%s on the status issue %s)", goal.ref, self.cfg.labels.human_override,
                              status.ref)
                     continue
-                why = self.store.due(goal.state_key, fingerprint(goal, issues, status), t, self.cfg)
+                why = self.store.due(goal.state_key, fingerprint(goal, issues, status, me=me), t, self.cfg)
                 if why:
                     log.info("%s: planning cycle due (%s)", goal.ref, why)
                     ready.append(goal)
